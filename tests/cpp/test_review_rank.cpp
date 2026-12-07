@@ -1,8 +1,14 @@
 #include <plan_env/review_rank.h>
 #include <cassert>
 #include <limits>
+#include <initializer_list>
 using apexnav_planner::reviewRank;
 int main() {
+  using apexnav_planner::stepBudgetFallback;
+  for (int step : {0, 399, 400, 500, 1000000}) {
+    assert(!stepBudgetFallback(true, step >= 400));
+    assert(stepBudgetFallback(false, step >= 400) == (step >= 400));
+  }
   // Late unconfirmed ranking reverses fusion-only order.
   assert(reviewRank(.8,true,true,2,true,.1) < reviewRank(.6,true,true,2,true,.9));
   assert(reviewRank(.8,true,false,2,true,.1) == .8);

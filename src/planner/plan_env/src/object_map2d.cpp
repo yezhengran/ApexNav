@@ -19,6 +19,8 @@ ObjectMap2D::ObjectMap2D(SDFMap2D* sdf_map, rclcpp::Node::SharedPtr node)
   // Initialize core mapping components
   this->sdf_map_ = sdf_map;
   this->node_ = node;
+  real_world_ = node_->has_parameter("is_real_world") &&
+      node_->get_parameter("is_real_world").as_bool();
   int voxel_num = sdf_map_->getVoxelNum();
   object_buffer_ = vector<char>(voxel_num, 0);  // Object occupancy flags per grid cell
   object_indexs_ = vector<int>(voxel_num, -1);  // Object ID mapping per grid cell
@@ -65,6 +67,11 @@ void ObjectMap2D::setConfidenceThreshold(double val)
 {
   min_confidence_ = val;
   RCLCPP_INFO(node_->get_logger(), "Set Confidence Threshold = %f", val);
+}
+
+void ObjectMap2D::setLateReviewEligibility(bool enabled)
+{
+  review_late_eligible_ = stepBudgetFallback(real_world_, enabled);
 }
 
 /**

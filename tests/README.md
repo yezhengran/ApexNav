@@ -6,9 +6,9 @@
 
 | 分组 | 文件数 | 覆盖 | 运行影响 |
 | --- | ---: | --- | --- |
-| `unit/` | 16 | Qwen严格响应/费用/重试、prompt兼容、对象来源、复查/观测/比较状态、离线审计、批处理与有界恢复 | API使用mock或本机loopback；预算、模拟输出在临时目录；不加载模型或执行导航 |
+| `unit/` | 18 | Qwen严格响应/费用/重试、prompt兼容、对象来源、复查/观测/比较状态、离线审计、批处理与有界恢复、实机有界移动及自由文本目标 | API使用mock或本机loopback；预算、模拟输出在临时目录；不加载模型或执行导航 |
 | `cpp/` | 4 | 主/环带/备用观测几何、观测顺序、排序与候选池 | 临时编译纯逻辑断言，不替换安装或构建overlay |
-| `integration/` | 3 | 真实ROS节点参数/消息、mapper同步回执、Habitat相机动作兼容 | 要求无活动评测；短时启动规划器并清理，不启动模型或正式导航 |
+| `integration/` | 4 | 真实ROS节点参数/消息、mapper同步回执、Habitat相机动作兼容、实机目标RGB-D/TF与规划入口 | 要求无活动评测；短时启动规划器并清理，不启动模型或正式导航 |
 | `fixtures/` | 1 | legacy/v1的48组提示词哈希 | 兼容基准，不能为让新测试通过而更新旧哈希 |
 
 统一使用`run.py`。加载器仅收集定义在当前模块的TestCase，避免导入的夹具类被再跑一遍；继承用例在不同配置子类上的检查仍保留。默认只运行unit，不会隐式启动ROS。
@@ -60,6 +60,22 @@ docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
 历史实验记录中的旧命令/路径是当时的事实，未批量改写；需要复现对应来源时使用历史提交或源码快照。新结构下不再使用`python -m vlm.test_…`等旧入口。
 
 ## 后续维护
+
+2026-12-07自由文本目标迁移新增 `unit/test_real_world_target.py` 与
+`integration/test_real_world_target_node.py`。前者检查中文/英文目标、完整描述核验、
+无证据不接受、投影与去畸变；后者通过合成RGB-D/TF和mock模型检查实际ROS节点，
+以及实机规划入口、不同分辨率和无效深度清理。保留原48组仿真prompt哈希。
+集成测试改用本次源码构建的独立overlay：
+
+```bash
+docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
+  -e ROS_DOMAIN_ID=187 -e ROS_LOG_DIR=/tmp/apexnav-target-ros-tests \
+  apexnav-jazzy-egl bash -c \
+  'source /opt/ros/jazzy/setup.bash && source outputs/build/tracer-target-20261207/install/setup.bash && /opt/apexnav_venv/bin/python tests/run.py integration'
+```
+
+不启动真实相机、底盘控制节点或付费API。不要把该测试命令替换为真实感知的`--run`。
+该版本实测：**271项unit、6项integration、4个C++程序通过**，六包独立构建成功。
 
 Tracer Mini 接口与有界移动脚本的离线测试可直接在主机运行：
 

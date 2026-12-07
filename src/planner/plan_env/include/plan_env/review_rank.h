@@ -4,6 +4,11 @@
 #include <cstdint>
 #include <stdexcept>
 namespace apexnav_planner {
+// Real robots have no simulator step budget that can turn an uncertain object
+// into a late-stage navigation target. Keep the simulation contract unchanged.
+inline bool stepBudgetFallback(bool real_world, bool budget_reached) {
+  return !real_world && budget_reached;
+}
 inline bool validReviewReceipt(bool enabled, int pending, int candidate,
     uint64_t token, uint64_t expected_token, uint32_t observation, uint32_t step,
     int decision, double confidence) {

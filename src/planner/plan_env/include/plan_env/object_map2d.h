@@ -140,7 +140,7 @@ public:
   bool setReviewState(int object_id, int state, bool preserve_stop = false);
   bool reviewInfo(int object_id, vector<double>& data) const;
   bool candidateCloud(int id, pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>& cloud) const;
-  void setLateReviewEligibility(bool enabled) { review_late_eligible_ = enabled; }
+  void setLateReviewEligibility(bool enabled);
   void getObjects(
       vector<vector<Vector2d>>& clusters, vector<Vector2d>& averages, vector<int>& labels);
   void getObjectBoxes(vector<pair<Vector2d, Vector2d>>& boxes);
@@ -199,6 +199,7 @@ private:
   std::unordered_map<int, int> review_states_;
   std::unordered_set<int> review_stop_preserved_;
   bool review_late_eligible_ = false;
+  bool real_world_ = false;
   vector<ObjectCluster> objects_;  ///< Collection of all object clusters
 
   // Algorithm parameters

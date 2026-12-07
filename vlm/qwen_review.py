@@ -340,6 +340,9 @@ def transport_diagnostic(exc):
 # Fixed validation labels avoid leaking arbitrary exception/request text. The
 # response body is saved only for response-stage failures, never HTTP headers.
 _RESPONSE_ERRORS = {
+    'Incomplete target interpretation': 'incomplete_target',
+    'Invalid target interpretation schema': 'target_schema',
+    'Detector query must be one short English noun phrase': 'detector_query',
     'Usage outside the reserved request bounds': 'usage_bounds',
     'Cost exceeds reservation': 'reservation_exceeded',
     'Incomplete candidate comparison': 'incomplete_comparison',
@@ -382,7 +385,13 @@ class QwenTransportError(RuntimeError):
 
 class QwenReviewer:
     def __init__(self, ledger, model=MODEL, target_confidence=False,
-                 plant_confirm_threshold=None, prompt_policy='legacy', choice_id_policy='global_v1'):
+                 plant_confirm_threshold=None, prompt_policy='legacy', choice_id_policy='global_v1',
+                 target_mode='objectnav'):
+        if target_mode not in ('objectnav', 'description'):
+            raise ValueError('Unknown target mode')
+        if target_mode == 'description' and (not target_confidence or plant_confirm_threshold is not None):
+            raise ValueError('Description review requires confidence and no category-only overrides')
+        self.target_mode = target_mode
         if prompt_policy not in PROMPT_POLICIES:
             raise ValueError('Unknown Qwen prompt policy')
         if choice_id_policy not in CHOICE_ID_POLICIES:
@@ -445,8 +454,16 @@ class QwenReviewer:
             raise ValueError('Comparison requires 2 to 5 distinct positive candidate IDs')
         return self._request(images, target, multiview=True, candidate_ids=list(candidate_ids))
 
-    def _request(self, images, target, multiview, candidate_ids=None):
-        if target not in ('chair', 'bed', 'couch', 'tv', 'potted plant', 'toilet'):
+    def resolve_target(self, target):
+        if self.target_mode != 'description':
+            raise ValueError('Target interpretation is only available in real-world description mode')
+        return self._request([], target, multiview=False, resolve_target=True)
+
+    def _request(self, images, target, multiview, candidate_ids=None, resolve_target=False):
+        if self.target_mode == 'description':
+            from .real_world_target import target_text
+            target = target_text(target)
+        elif target not in ('chair', 'bed', 'couch', 'tv', 'potted plant', 'toilet'):
             raise ValueError('Unknown ObjectNav target')
         pngs = []
         for rgb in images:
@@ -455,11 +472,16 @@ class QwenReviewer:
             image = io.BytesIO()
             Image.fromarray(rgb).save(image, format='PNG')
             pngs.append(image.getvalue())
-        prompt = build_prompt(target, target_confidence=self.target_confidence, multiview=multiview,
-                              count=len(images), candidate_ids=candidate_ids, policy=self.prompt_policy,
-                              choice_id_policy=self.choice_id_policy)
         local_ids = candidate_ids is not None and self.choice_id_policy == 'image_order_v1'
         wire_ids = list(range(1, len(images) + 1)) if local_ids else candidate_ids
+        if self.target_mode == 'description':
+            from .real_world_target import description_prompt, resolver_prompt
+            prompt = (resolver_prompt(target) if resolve_target else
+                      description_prompt(target, len(images), wire_ids))
+        else:
+            prompt = build_prompt(target, target_confidence=self.target_confidence, multiview=multiview,
+                                  count=len(images), candidate_ids=candidate_ids, policy=self.prompt_policy,
+                                  choice_id_policy=self.choice_id_policy)
         content = [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' +
                    base64.b64encode(png).decode()}} for png in pngs]
         content.append({'type': 'text', 'text': prompt})
@@ -475,16 +497,24 @@ class QwenReviewer:
             self._update(call_id)
             attempt_ids.append(call_id)
             started = time.monotonic()
-            metadata = {'image_sha256': hashlib.sha256(pngs[0]).hexdigest(), 'target': target,
+            metadata = {'target': target,
                         'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
                         'request_id': request_id, 'transport_attempt': attempt + 1,
                         'transport_attempt_ids': list(attempt_ids)}
+            if pngs:
+                metadata['image_sha256'] = hashlib.sha256(pngs[0]).hexdigest()
+            if self.target_mode == 'description':
+                metadata.update(target_mode='description',
+                                real_world_prompt_policy='full_description_v1',
+                                request_kind='target_interpretation' if resolve_target else 'visual_match')
             if self.prompt_policy != 'legacy':
                 metadata['prompt_policy'] = self.prompt_policy
             if multiview:
                 metadata.update(image_count=len(pngs),
                                 image_sha256s=[hashlib.sha256(png).hexdigest() for png in pngs],
                                 image_selection='candidate_best_comparison_v1' if candidate_ids is not None else 'candidate_top5_joint_v1')
+                if self.target_mode == 'description' and candidate_ids is None:
+                    metadata['image_selection'] = 'candidate_crop_and_context_v1'
             if candidate_ids is not None:
                 metadata['candidate_ids'] = candidate_ids
                 if local_ids:
@@ -521,16 +551,21 @@ class QwenReviewer:
                 cost = (inp + 10 * out) / 1e6
                 if cost > RESERVE_CNY:
                     raise ValueError('Cost exceeds reservation')
-                validation_step = 'candidate_choice' if candidate_ids is not None else 'category_answer'
-                answer = (parse_choice(data, wire_ids) if candidate_ids is not None
-                          else parse_answer(data, self.target_confidence))
+                validation_step = ('target_interpretation' if resolve_target else
+                                   'candidate_choice' if candidate_ids is not None else 'category_answer')
+                if resolve_target:
+                    from .real_world_target import parse_resolved_target
+                    answer = parse_resolved_target(data)
+                else:
+                    answer = (parse_choice(data, wire_ids) if candidate_ids is not None
+                              else parse_answer(data, self.target_confidence))
                 if local_ids:
                     # Validate in the API's local domain, then map exactly once.
                     # Preserve the original reply; never interpret its free text
                     # or guess that an out-of-range ID meant another candidate.
                     metadata['raw_answer'] = dict(answer)
                     answer = {**answer, 'candidate_id': candidate_ids[answer['candidate_id'] - 1]}
-                decision = (answer['outcome'] if candidate_ids is not None else
+                decision = ('resolved' if resolve_target else answer['outcome'] if candidate_ids is not None else
                             answer['decision'] if answer['quality'] == 'adequate' else 'uncertain')
                 if candidate_ids is None and target == 'potted plant' and self.plant_confirm_threshold is not None:
                     # Q6 plant policy: category score is the acceptance criterion,

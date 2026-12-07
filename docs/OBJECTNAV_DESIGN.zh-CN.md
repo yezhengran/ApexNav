@@ -106,7 +106,7 @@ Habitat目标真值只用于评测指标与离线检查，不进入在线Qwen请
 | 结果 | `basic_utils/record_episode/experiment.py` | 唯一身份与事件 → CSV、视频、provenance和恢复边界 |
 | 离线验收 | `docker/audit_annular.py`及各冻结批次审计器 | 原件 → 像素/几何/调用/费用/视频检查，不修改在线分数 |
 
-`llm/answers/`是已有语义先验缓存；最终配置不需要另启在线Ollama。ROS2连续速度控制/轨迹模块和`real_world_test_example/`示例不属于本次离散评测主链，保留供未来Tracer Mini适配；目前没有实机运行结果。
+`llm/answers/`是已有语义先验缓存；最终配置不需要另启在线Ollama。ROS2连续速度控制/轨迹模块和原`real_world_test_example/` Habitat示例不属于本次离散评测主链。2026-12-07迁移分支已完成Tracer Mini有界10 cm前进验证，并新增[实机自由文本目标接口](../real_world_test_example/TARGET_SEARCH.zh-CN.md)：完整描述核验、RGB-D/TF适配、连续规划入口与禁止时间步兜底。尚未完成自主找物实测，也未将最终版C2 Top5/环带主动复查链整体移入连续FSM；不得与仿真已验收结果合并统计。
 
 ## 3. 一回合实际流程
 

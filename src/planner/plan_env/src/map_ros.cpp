@@ -483,11 +483,19 @@ void MapROS::processDepthImage()
   Eigen::Matrix3d camera_r = camera_q_.toRotationMatrix();
   Eigen::Vector3d pt_cur, pt_world;
   const double inv_factor = 1.0 / k_depth_scaling_factor_;
+  const bool real_world = node_->has_parameter("is_real_world") &&
+      node_->get_parameter("is_real_world").as_bool();
+  if (real_world) depth_cloud_->resize(static_cast<size_t>(rows) * cols);
 
   // Iterate through depth image pixels with margin and skipping for efficiency
   for (int v = depth_filter_margin_; v < rows - depth_filter_margin_; v += skip_pixel_) {
     row_ptr = depth_image_->ptr<uint16_t>(v) + depth_filter_margin_;
     for (int u = depth_filter_margin_; u < cols - depth_filter_margin_; u += skip_pixel_) {
+      // A physical RGB-D invalid return is unknown, not an obstacle at the camera.
+      if (real_world && *row_ptr == 0) {
+        row_ptr += skip_pixel_;
+        continue;
+      }
       // Convert pixel depth value to metric distance
       depth = (*row_ptr) * inv_factor * (depth_filter_maxdist_ - depth_filter_mindist_) +
               depth_filter_mindist_;
@@ -512,6 +520,8 @@ void MapROS::processDepthImage()
       pt.z = pt_world[2];
     }
   }
+  // Discard unused/stale entries and support physical resolutions beyond 640x480.
+  if (real_world) depth_cloud_->resize(proj_points_cnt_);
   publishPointCloud(depth_cloud_pub_, depth_cloud_);
 }
 

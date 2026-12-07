@@ -1,0 +1,89 @@
+# Tracer Mini：指定目标与实机感知接口
+
+本入口接受单名词或详细描述，不限于 Habitat 的六类目标。实机规划使用连续状态机；不会在第 350/400/500 步转入“选分数最高的候选并靠近”的阶段。仿真默认策略和已验收结果保持原样。
+
+## 输入目标
+
+在项目根目录执行。默认只检查并显示输入，不启动 ROS、模型或底盘：
+
+```bash
+python3 -m real_world_test_example.target_node --target '椅子'
+python3 -m real_world_test_example.target_node --target '靠窗的红色椅子，带黑色扶手'
+python3 -m real_world_test_example.target_node --target 'a blue mug on the wooden desk'
+```
+
+`--target` 是本次任务的完整目标，支持中文、英文，长度 1–512 字符。
+
+- GroundingDINO 用简短英文词组提议候选，例如 `red chair`。
+- 原始完整描述始终传给 Qwen；物体类别、颜色、材质及位置关系都参与核验。输入单名词时只要求该名词对应的物体。
+- 每个候选提供物体裁剪图与标出该物体的场景图，避免把背景中另一个符合描述的物体当作当前候选。
+- 只有 `confirmed + adequate` 的结果进入目标点云；属性不符被拒绝、无法观察的位置关系保持不确定。高分不替代确认，运行时间也不会降低门槛。
+- 每帧最多核验 3 个检测候选；这个计算上限不等于“找不到就接受前三名”。
+
+默认由同一个 Qwen 模型将目标转换成检测词组；可用 `--detector-text 'red chair'` 直接指定词组、省去启动时的文字转换。该选项不会覆盖 `--target` 的完整核验条件。检测词组是简短英文名词短语，不接受中文或多条句子。
+
+## 启动感知
+
+在既有 Jazzy 容器环境中运行，并 source 与源码匹配的 overlay：
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source outputs/build/tracer-target-20261207/install/setup.bash
+
+/opt/apexnav_venv/bin/python -m real_world_test_example.target_node \
+  --target '靠窗的红色椅子，带黑色扶手' \
+  --detector-text 'red chair with black armrests' \
+  --budget-cny 1 \
+  --output outputs/real_world/red-chair-001 \
+  --run
+```
+
+该命令启动感知，不启动底盘驱动、轨迹执行器或探索触发器。`--output` 必须是新目录，保存 `target.json`、逐帧候选审计和独立费用账本；每次换目标须停止本次任务，重启 mapper/planner 后使用新目录。任务 token 防止旧目标点云混入另一任务。
+
+运行前需要已有的 GroundingDINO、MobileSAM、BLIP2 HTTP 服务及 Qwen 凭据。复用 `vlm/server_wrapper.py` 的 `APEXNAV_GDINO_URL`、`APEXNAV_SAM_URL`、`APEXNAV_BLIP2_URL` 配置，默认连接本机端口 12181/12183/12182；Qwen 仍使用现有 `qwen3-vl-plus` 与费用/重试/脱敏逻辑，不更换模型。`--run` 会真实调用这些服务；默认 Qwen 总预算为 1 元，可通过参数设置为大于 0 且不超过 20 元。
+
+相机 ROS 驱动必须发布配准到彩色图像的深度和对应 `CameraInfo`，并提供曝光时刻从相机光学坐标系到 `world` 的 TF。相机离地约 1 m 及“朝前”不足以代替外参标定。节点不写死高度，不套用 Habitat 坐标变换。
+
+| 方向 | 默认接口 | 约定 |
+| --- | --- | --- |
+| 输入 | `/camera/camera/color/image_raw` | 彩色图像，内部转换为 RGB8 |
+| 输入 | `/camera/camera/aligned_depth_to_color/image_raw` | `16UC1` 毫米或 `32FC1` 米；与彩色同分辨率、同光学 frame |
+| 输入 | `/camera/camera/color/camera_info` | 当前分辨率的内参和畸变参数，不接受未处理的 binning/偏移 ROI |
+| 输入 | TF：`world` → 彩色光学 frame | 包含实时定位和标定外参，取图像时间戳 |
+| 输出 | `/detector/clouds_with_scores` | 通过完整描述核验的世界坐标点云；目标 label 为 0 |
+| 输出 | `/detector/confidence_threshold` | 固定 0.5，不随帧数降低 |
+| 输出 | `/blip2/cosine_score` | 检测词组对应的探索语义分数；不能据此宣布找到目标 |
+| 输出 | `/real_world/sensor_pose` | 图像曝光时刻的相机光学位姿 |
+| 输出 | `/real_world/normalized_depth` | 去畸变的 uint16 深度，0 无效、65535 对应 4.99 m |
+| 输出 | `/real_world/target_status` | 完整目标、检测词组、任务 token、状态/错误 |
+
+输入话题可用 `--rgb-topic`、`--depth-topic`、`--info-topic` 覆盖。若单独使用感知，可通过 `--world-frame` 改变目标坐标系；下方规划 launch 固定使用 `world`，两者必须一致。
+
+RGB/深度配对容差为 40 ms，处理前图像年龄不得超过 0.5 s；模型结果超过 30 s 则丢弃。原始图像和深度采用同一去畸变映射，使用实际内参投影。有效深度范围为 0.15–4.9 m；无效像素保留为未知，实机 mapper 不把 0 深度当成相机位置的障碍物。点云使用采集时的位姿，不能用模型返回时的新位姿替换。
+
+服务错误、预算不足或结果格式错误会停止感知定时器，发布错误状态和 `/traj_server/stop`；不退回到仅按类别/分数接受目标。相机和定位的持续故障联锁仍须在正式控制集成中处理，不能把本感知节点当成完整底盘看门狗。
+
+## 对接规划器
+
+新增 `target_search_planner.launch.py` 固定 `is_real_world=true`，连接上述实机深度和位姿输出，要求显式提供定位话题与实测内参：
+
+```bash
+# FX/FY/CX/CY 分别取当前彩色 CameraInfo.k 的 [0]/[4]/[2]/[5]。
+ros2 launch exploration_manager target_search_planner.launch.py \
+  odom_topic:=/localization/odom \
+  fx:="$FX" fy:="$FY" cx:="$CX" cy:="$CY"
+```
+
+这里的 `/localization/odom` 是接口示例，须替换为实际的 `world` 坐标系机器人定位输出；不能拿相机位姿冒充底盘位姿。此 launch 只启动规划器与 TSP 服务，等待既有触发接口，不启动轨迹执行器/CAN 节点。若已有其他执行器订阅 `/planning/trajectory`，仍应按完整控制链理解其作用。
+
+**当前实现范围**：完成自由文本目标、真实 RGB-D 适配、连续规划入口及禁用按步数兜底。连续 FSM 尚未移植仿真最终版完整的 C2 Top5/环带主动复查链；此接口在感知阶段执行完整描述核验。定位、外参、地图高度过滤、相机视场和底盘控制闭环仍需实测配置。当前感知同步调用模型，吞吐受服务延迟影响，尚未验收为实时动态避障链。
+
+旧 `real_world_test_habitat.py` 和原 README 下方示例仍用于 Habitat。不要给它发布详细描述后当作实机入口，也不要把本次接口测试当作自主找物成功率实验。
+
+## 验证与源码
+
+- 文本协议与提示词：`vlm/real_world_target.py`、`vlm/qwen_review.py` 的显式 `target_mode='description'`。
+- 候选核验、分割、几何：`real_world_test_example/target_perception.py`。
+- ROS 输入与输出：`real_world_test_example/target_node.py`。
+- 实机时间步隔离：`ObjectMap2D::setLateReviewEligibility()`；仿真保持原判断。
+- 测试入口和命令见 [tests/README.md](../tests/README.md)，本次记录见 [目标输入迁移验证](../docs/experiments/2026-12-07-real-world-target-input.zh-CN.md)。
