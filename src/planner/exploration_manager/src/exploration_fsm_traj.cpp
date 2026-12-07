@@ -1,6 +1,7 @@
 #include <exploration_manager/exploration_manager.h>
 #include <exploration_manager/exploration_fsm_traj.h>
 #include <exploration_manager/exploration_data.h>
+#include <exploration_manager/trajectory_safety.h>
 #include <vis_utils/planning_visualization.h>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <tf2/LinearMath/Quaternion.h>
@@ -618,27 +619,18 @@ void ExplorationFSMReal::safetyCallback()
     return;
   }
 
-  // Time-sampled safety check - use inflated map to detect obstacles
-  double time_horizon = 2.5;  // Check trajectory for next 2.5 seconds
-  double sample_dt = 0.1;     // Sample every 0.1 seconds
-
-  for (double t_check = t_cur;
-      t_check <= std::min(t_cur + time_horizon, expl_manager_->gcopter_->local_trajectory_.duration);
-      t_check += sample_dt) {
-    Eigen::Vector3d check_pos = expl_manager_->gcopter_->local_trajectory_.traj.getPos(t_check);
-    Eigen::Vector2d check_pos_2d = check_pos.head(2);
-
-    // Skip positions too close to origin
-    if ((check_pos_2d - Eigen::Vector2d(0.0, 0.0)).norm() < 1.5)
-      continue;
-
-    if (expl_manager_->sdf_map_->getInflateOccupancy(check_pos_2d)) {
-      RCLCPP_ERROR(node_->get_logger(), "[Real] Safety Stop!!! Obstacle detected (%.2f, %.2f) at time %.2f",
-          check_pos_2d(0), check_pos_2d(1), t_check);
-      emergencyStop();
-      transitState(RealFSM::State::PLAN_TRAJ, "Trajectory Safety Stop");
-      break;
-    }
+  auto map = expl_manager_->sdf_map_;
+  const bool safe = trajectoryWindowSafe(
+      [&](double t) -> Eigen::Vector2d {
+        return expl_manager_->gcopter_->local_trajectory_.traj.getPos(t).head(2);
+      },
+      [&](const Eigen::Vector2d& point) {
+        return map->getOccupancy(point) == SDFMap2D::FREE && map->getInflateOccupancy(point) == 0;
+      }, t_cur, expl_manager_->gcopter_->local_trajectory_.duration);
+  if (!safe) {
+    RCLCPP_ERROR(node_->get_logger(), "[Real] Safety stop: trajectory enters occupied/unknown space or is invalid");
+    emergencyStop();
+    transitState(RealFSM::State::PLAN_TRAJ, "Trajectory Safety Stop");
   }
 }
 
