@@ -8,8 +8,10 @@
 
 相机重新固定后，已用物理配置完成[新一次静止书包与障碍地图检查](../docs/experiments/2026-12-07-tracer-target-search.zh-CN.md)：
 本机候选约在前方2.60m、右侧0.44m，前方凳子已进入障碍地图，CAN无发送。
-本次新图片的完整描述核验与绕行执行尚未完成。近原点障碍免检已删除，新实机规划构建为
-`outputs/build/tracer-search-20261207/install/`，仍需保留其下层`tracer-stop`和`tracer-target`依赖。
+本次新图片已获单独授权并通过完整描述核验；绕行执行尚未完成。冻结实景检查发现起点
+车身后角仍在未知区域，连续规划失败，已修复失败时仍发布空轨迹的问题。
+近原点障碍免检已删除，最新实机规划构建为`outputs/build/tracer-point-20261207/install/`，
+仍需保留其下层`tracer-search`、`tracer-stop`和`tracer-target`依赖。
 
 ## 输入目标
 

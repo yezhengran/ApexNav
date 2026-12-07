@@ -145,3 +145,9 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 `outputs/build/tracer-search-20261207/install/`，继承`tracer-stop-20261207`下层依赖，
 实际新二进制的4项`tests.integration.test_real_world_target_node`通过。
 这组测试使用合成传感器与mock模型，不连接设备、不开执行器、不调用云端。
+
+冻结实景点到点规划发现失败后仍发布空轨迹，新增
+`test_physical_point_goal_failure_stops_without_empty_or_stale_trajectory`：
+空地图导致规划失败，以及非有限目标、错误坐标系、非法四元数均应停车且不发布轨迹。
+旧二进制已重现缺陷；新`tracer-point-20261207`独立overlay的5项目标节点/地图集成通过，
+同一冻结实景回放也只收到停车。该回放未找到路线，不能据测试通过声称导航可用。

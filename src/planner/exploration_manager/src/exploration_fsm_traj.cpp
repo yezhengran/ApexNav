@@ -569,6 +569,15 @@ void ExplorationFSMReal::goalCallback(const geometry_msgs::msg::PoseWithCovarian
   double x = msg->pose.pose.position.x;
   double y = msg->pose.pose.position.y;
 
+  const auto& orientation = msg->pose.pose.orientation;
+  const Eigen::Vector4d quaternion(orientation.x, orientation.y, orientation.z, orientation.w);
+  if (!fd_->have_odom_ || msg->header.frame_id != "world" || !std::isfinite(x) ||
+      !std::isfinite(y) || !quaternion.allFinite() || std::abs(quaternion.norm() - 1.0) > 1e-3) {
+    RCLCPP_ERROR(node_->get_logger(), "[Real] Reject invalid point goal or missing odometry");
+    emergencyStop();
+    return;
+  }
+
   tf2::Quaternion q(msg->pose.pose.orientation.x, msg->pose.pose.orientation.y,
       msg->pose.pose.orientation.z, msg->pose.pose.orientation.w);
 
@@ -581,7 +590,18 @@ void ExplorationFSMReal::goalCallback(const geometry_msgs::msg::PoseWithCovarian
   goal_state << x, y, yaw, 0.0, 0.0;
   if ((current_state.head(2) - goal_state.head(2)).norm() > 0.2) {
     current_control << 0.0, 0.0, 0.0;
-    expl_manager_->planTrajectory(current_state, goal_state, current_control);
+    if (!expl_manager_->planTrajectory(current_state, goal_state, current_control)) {
+      RCLCPP_WARN(node_->get_logger(), "[Real] Point goal planning failed; stop without publishing a trajectory");
+      emergencyStop();
+      return;
+    }
+    const auto& trajectory = expl_manager_->gcopter_->local_trajectory_;
+    if (trajectory.traj.getPieceNum() == 0 || !std::isfinite(trajectory.duration) ||
+        trajectory.duration <= 0.0) {
+      RCLCPP_ERROR(node_->get_logger(), "[Real] Reject empty/invalid planned trajectory");
+      emergencyStop();
+      return;
+    }
     trajectory_manager::msg::PolyTraj poly_msg;
     polyTraj2ROSMsg(expl_manager_->gcopter_->local_trajectory_, poly_msg);
     poly_traj_pub_->publish(poly_msg);

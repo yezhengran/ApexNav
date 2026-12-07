@@ -12,12 +12,13 @@ import unittest
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
-from geometry_msgs.msg import TransformStamped, PoseStamped
+from geometry_msgs.msg import TransformStamped, PoseStamped, PoseWithCovarianceStamped
 from sensor_msgs.msg import Image, CameraInfo, PointCloud2
 from nav_msgs.msg import Odometry
 from rcl_interfaces.srv import GetParameters
 from std_msgs.msg import String, Float64, Empty, Int32
 from plan_env.msg import MultipleMasksWithConfidence
+from trajectory_manager.msg import PolyTraj
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from rclpy.duration import Duration
@@ -59,6 +60,51 @@ main(['--target','靠窗的红色椅子','--detector-text','red chair','--run','
 
 
 class TestRealTargetNode(unittest.TestCase):
+    def test_physical_point_goal_failure_stops_without_empty_or_stale_trajectory(self):
+        with tempfile.TemporaryDirectory(prefix='apexnav-point-failure-') as tmp:
+            with (Path(tmp)/'planner.log').open('w+') as log:
+                child = subprocess.Popen(['ros2', 'launch', 'exploration_manager',
+                    'target_search_planner.launch.py', 'odom_topic:=/test/point/odom',
+                    'fx:=20.0', 'fy:=20.0', 'cx:=16.0', 'cy:=12.0'],
+                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                rclpy.init(); node=rclpy.create_node('test_physical_point_failure')
+                try:
+                    stops, states, trajectories = [], [], []
+                    node.create_subscription(Empty, '/traj_server/stop', stops.append, 10)
+                    node.create_subscription(Int32, '/ros/state', lambda msg: states.append(msg.data), 10)
+                    node.create_subscription(PolyTraj, '/planning/trajectory', trajectories.append, 10)
+                    odom_pub=node.create_publisher(Odometry, '/test/point/odom', 10)
+                    confidence=node.create_publisher(Float64, '/detector/confidence_threshold', 10)
+                    goal_pub=node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
+                    deadline=time.monotonic()+10
+                    while 1 not in states and time.monotonic()<deadline:
+                        self.assertIsNone(child.poll())
+                        msg=Odometry(); msg.header.stamp=node.get_clock().now().to_msg()
+                        msg.header.frame_id='world'; msg.child_frame_id='base_link'
+                        msg.pose.pose.orientation.w=1.; odom_pub.publish(msg)
+                        confidence.publish(Float64(data=.5)); rclpy.spin_once(node, timeout_sec=.05)
+                    self.assertIn(1, states)
+                    # Empty/unknown map must fail planning, not emit an empty or old trajectory.
+                    for kind in ('unreachable', 'nonfinite', 'wrong_frame', 'invalid_quaternion'):
+                        with self.subTest(kind=kind):
+                            before=len(stops)
+                            goal=PoseWithCovarianceStamped(); goal.header.frame_id='world'
+                            goal.header.stamp=node.get_clock().now().to_msg()
+                            goal.pose.pose.position.x=float('nan') if kind=='nonfinite' else 1.
+                            goal.pose.pose.orientation.w=0. if kind=='invalid_quaternion' else 1.
+                            if kind=='wrong_frame': goal.header.frame_id='camera_optical'
+                            goal_pub.publish(goal); deadline=time.monotonic()+5
+                            while len(stops)==before and not trajectories and time.monotonic()<deadline:
+                                self.assertIsNone(child.poll()); rclpy.spin_once(node, timeout_sec=.05)
+                            self.assertFalse(trajectories, 'Failed/invalid goal published a trajectory')
+                            self.assertGreater(len(stops), before, 'Failed/invalid goal did not stop')
+                    self.assertNotIn('trajectory_server_node', node.get_node_names())
+                finally:
+                    node.destroy_node(); rclpy.shutdown()
+                    if child.poll() is None: os.killpg(child.pid, signal.SIGINT)
+                    try: child.wait(timeout=8)
+                    except subprocess.TimeoutExpired: os.killpg(child.pid, signal.SIGKILL); child.wait()
+
     def test_physical_fsm_finish_publishes_stop_without_an_executor(self):
         with tempfile.TemporaryDirectory(prefix='apexnav-real-finish-') as tmp:
             with (Path(tmp)/'planner.log').open('w+') as log:
