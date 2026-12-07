@@ -23,6 +23,7 @@ PERIOD = 0.02
 MAX_SPEED_MM_S = 30
 TARGET_MM = 100
 TIMEOUT_S = 8.0
+STOP_TIMEOUT_S = 3.0
 FRESH_S = 0.25
 REQUIRED = (0x211, 0x221, 0x311)
 WIRE = struct.Struct('=IB3x8s')
@@ -204,7 +205,7 @@ def stop_and_check(io):
     still_since = None
     start = time.monotonic()
     previous = None
-    while time.monotonic() - start < 1.0:
+    while time.monotonic() - start < STOP_TIMEOUT_S:
         tick = time.monotonic()
         try:
             io.send(0x111, motion_payload(0))
@@ -219,8 +220,12 @@ def stop_and_check(io):
             still_since = None
             previous = None
         time.sleep(max(0.0, PERIOD - (time.monotonic() - tick)))
+        if (time.monotonic() - start >= 1.0 and still_since is not None
+                and time.monotonic() - still_since >= 0.3):
+            break
     verified = still_since is not None and time.monotonic() - still_since >= 0.3
-    return {'stationary_feedback_verified': verified, 'errors': sorted(set(errors))}
+    return {'stationary_feedback_verified': verified, 'errors': sorted(set(errors)),
+            'zero_command_duration_s': time.monotonic() - start}
 
 
 def run_probe(io):

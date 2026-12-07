@@ -233,6 +233,36 @@ class TestProbeLifecycle(unittest.TestCase):
         self.assertFalse(report['completed'])
         self.assertFalse(report['stop']['stationary_feedback_verified'])
 
+    def test_stop_waits_for_settling_without_relaxing_thresholds(self):
+        clock = Clock()
+        can = FakeCan(clock)
+        receive = can.receive
+
+        def settling(wait=probe.PERIOD):
+            receive(wait)
+            if clock.now < 1.5:
+                can.feedback.latest[0x221] = (0, 35, 0, 0), clock.now
+
+        can.receive = settling
+        with patch.object(probe, 'time', clock):
+            report = probe.stop_and_check(can)
+        self.assertTrue(report['stationary_feedback_verified'])
+        self.assertGreaterEqual(report['zero_command_duration_s'], 1.8)
+        self.assertLess(report['zero_command_duration_s'], probe.STOP_TIMEOUT_S)
+        self.assertTrue(all(event == (0x111, bytes(8)) for event in can.events))
+        self.assertIn('Chassis is not stationary', report['errors'])
+
+    def test_stop_remains_bounded_when_motion_feedback_persists(self):
+        clock = Clock()
+        can = FakeCan(clock, 'bad-stop')
+        can.ever_moved = True
+        with patch.object(probe, 'time', clock):
+            report = probe.stop_and_check(can)
+        self.assertFalse(report['stationary_feedback_verified'])
+        self.assertGreaterEqual(clock.now, probe.STOP_TIMEOUT_S)
+        self.assertLess(clock.now, probe.STOP_TIMEOUT_S + 0.03)
+        self.assertTrue(all(event == (0x111, bytes(8)) for event in can.events))
+
     def test_default_does_not_open_socket(self):
         with patch.object(probe, 'CanIO') as can, contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(probe.main([]), 0)
