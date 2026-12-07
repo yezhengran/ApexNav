@@ -26,6 +26,7 @@ MAX_ANGULAR_MRAD_S = 100
 TRACK_MM = 269.0
 TIMEOUT_S = 4.0
 MAX_COMMAND_RAD = math.radians(12)
+WHEEL_ORDERS = ('left-right', 'right-left')
 
 
 def motion_payload(angular_mrad_s):
@@ -75,7 +76,10 @@ class TurnCanIO(forward.CanIO):
 
 
 class TurnGuard:
-    def __init__(self, feedback, now):
+    def __init__(self, feedback, now, wheel_order='left-right'):
+        if wheel_order not in WHEEL_ORDERS:
+            raise ValueError('Wheel order must explicitly be left-right or right-left')
+        self.wheel_order = wheel_order
         self.origin = feedback.wheels()
         self.origin_angle = feedback.angle_rad
         self.started = self.previous_tick = self.last_progress = now
@@ -85,17 +89,24 @@ class TurnGuard:
         self.previous_command = 0
 
     def measure(self, feedback):
-        left, right = [forward.delta32(v, o) for v, o in zip(feedback.wheels(), self.origin)]
+        """Return both raw channels and interpreted wheels, even for an aborted turn."""
+        raw = [forward.delta32(v, o) for v, o in zip(feedback.wheels(), self.origin)]
+        left, right = raw if self.wheel_order == 'left-right' else raw[::-1]
         angle = feedback.angle_rad - self.origin_angle
         wheel_angle = (right - left) / TRACK_MM
-        if (max(abs(left), abs(right)) > 35 or abs((left + right) / 2) > 8
-                or min(angle, wheel_angle) < math.radians(-1)
-                or max(angle, wheel_angle) > math.radians(13)
-                or abs(angle - wheel_angle) > math.radians(4)):
-            raise StopProbe('Turn direction, translation, wheel distance or angle disagreement')
         return dict(angular_feedback_deg=math.degrees(angle),
-                    wheel_angle_deg=math.degrees(wheel_angle),
+                    wheel_angle_deg=math.degrees(wheel_angle), raw_channel_delta_mm=raw,
                     wheel_delta_mm=[left, right], center_distance_mm=(left + right) / 2)
+
+    @staticmethod
+    def validate_measurement(measurement):
+        left, right = measurement['wheel_delta_mm']
+        angle, wheel_angle = measurement['angular_feedback_deg'], measurement['wheel_angle_deg']
+        if (max(abs(left), abs(right)) > 35 or abs((left + right) / 2) > 8
+                or min(angle, wheel_angle) < -1
+                or max(angle, wheel_angle) > 13
+                or abs(angle - wheel_angle) > 4):
+            raise StopProbe('Turn direction, translation, wheel distance or angle disagreement')
 
     def command(self, feedback, now):
         dt = now - self.previous_tick
@@ -111,6 +122,7 @@ class TurnGuard:
         if max(self.travel_mm) > 40:
             raise StopProbe('Accumulated wheel travel exceeded 40 mm')
         measurement = self.measure(feedback)
+        self.validate_measurement(measurement)
         # Either estimate reaching the target stops motion. Success requires both.
         progress = math.radians(max(measurement['angular_feedback_deg'], measurement['wheel_angle_deg']))
         if progress >= TARGET_RAD:
@@ -124,9 +136,11 @@ class TurnGuard:
         return self.previous_command, measurement
 
 
-def run_probe(io):
+def run_probe(io, wheel_order='left-right'):
+    if wheel_order not in WHEEL_ORDERS:
+        raise ValueError('Wheel order must explicitly be left-right or right-left')
     report = dict(completed=False, nonzero_command_sent=False,
-                  physical_direction_independently_verified=False)
+                  physical_direction_independently_verified=False, wheel_order=wheel_order)
     activated, guard = False, None
     try:
         until = time.monotonic() + 3
@@ -151,8 +165,8 @@ def run_probe(io):
             io.feedback.check(time.monotonic(), stationary=True)
             time.sleep(max(0., PERIOD - (time.monotonic() - tick)))
         io.feedback.check(time.monotonic(), commanded=True, stationary=True)
-        guard = TurnGuard(io.feedback, time.monotonic())
-        report['origin_wheel_mm'] = list(guard.origin)
+        guard = TurnGuard(io.feedback, time.monotonic(), wheel_order)
+        report['origin_raw_channel_mm'] = list(guard.origin)
         while True:
             tick = time.monotonic()
             if io.cancelled:
@@ -186,6 +200,7 @@ def run_probe(io):
             try:
                 final = guard.measure(io.feedback)
                 report['final_measurement'] = final
+                guard.validate_measurement(final)
                 if min(final['angular_feedback_deg'], final['wheel_angle_deg']) < 7:
                     report['completed'] = False
                     report.setdefault('error', 'Final turn was below 7 degrees')
@@ -212,10 +227,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--wheel-order', choices=WHEEL_ORDERS, default='left-right',
+                        help='Physical wheel order of 0x311 first/second int32; never auto-detected')
     args = parser.parse_args(argv)
     plan = dict(target_deg=10, direction='positive yaw / left / counterclockwise from above',
                 max_angular_rad_s=.1, linear_m_s=0, motion_timeout_s=TIMEOUT_S,
-                max_command_integral_deg=12, track_mm=TRACK_MM)
+                max_command_integral_deg=12, track_mm=TRACK_MM, wheel_order=args.wheel_order)
     if not args.execute:
         print(json.dumps(dict(plan, mode='offline-plan', no_can_socket_opened=True), indent=2))
         return 0
@@ -240,7 +257,7 @@ def main(argv=None):
                     io.cancelled = True
                 for signum in (signal.SIGINT, signal.SIGTERM):
                     handlers[signum] = signal.signal(signum, cancel)
-                report.update(run_probe(io))
+                report.update(run_probe(io, args.wheel_order))
             finally:
                 io.sock.close()
                 for signum, handler in handlers.items():

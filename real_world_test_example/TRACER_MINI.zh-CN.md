@@ -113,6 +113,14 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m real_world_test_example.tracer_tur
 旧前进入口仍禁止角速度；新转向入口仍禁止任何线速度。原始收发记录与源码哈希写入新输出目录。
 这些是有人看护的固定动作探测，不订阅ROS速度、不做相机避障，也尚未接通规划器到CAN的控制链。
 
+首次实测正角速度实际向左约1.89°（现场与本机视觉确认），但0x311两个原始通道增量为
+`+4/-3mm`，按手册默认“左、右”解释时为负转角，因此保护提前停车。
+本机后续转向探测应显式传 `--wheel-order right-left`；该选项只解释反馈字段，
+不翻转发送的角速度、不自动猜测顺序，也不放宽保护。默认仍为手册顺序 `left-right`。
+两种原始通道、解释后的左右轮及所选顺序均写入报告，终止后也保留最终测量值。
+这只是当前设备的观测结论；完整10°转向仍待新一次实测，详见
+[转向记录](../docs/experiments/2026-12-07-tracer-turn-guard.zh-CN.md)。
+
 ## 协议依据
 
 - [AgileX 官方协议定义](https://github.com/agilexrobotics/ugv_sdk/blob/main/src/protocol_v2/agilex_protocol_v2.h)：CAN ID、字段和字节序。

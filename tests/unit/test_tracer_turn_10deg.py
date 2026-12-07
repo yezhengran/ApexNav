@@ -83,6 +83,29 @@ class TestTurnProtocol(unittest.TestCase):
 
 
 class TestTurnGuard(unittest.TestCase):
+    def test_observed_channel_order_requires_explicit_selection(self):
+        # Recorded first probe: channel deltas +4/-3 mm, positive angular yaw.
+        for order in turn.WHEEL_ORDERS:
+            data = feedback(wheels=(299, 284))
+            guard = turn.TurnGuard(data, 10, order)
+            data.latest[0x311] = (303, 281), 10.02
+            data.angle_rad = math.radians(1.3929)
+            measured = guard.measure(data)
+            self.assertEqual(measured['raw_channel_delta_mm'], [4, -3])
+            if order == 'left-right':
+                with self.assertRaises(turn.StopProbe):
+                    guard.command(data, 10.02)
+            else:
+                guard.command(data, 10.02)
+                self.assertEqual(measured['wheel_delta_mm'], [-3, 4])
+                self.assertAlmostEqual(measured['wheel_angle_deg'], 1.49096824)
+
+    def test_invalid_order_never_activates(self):
+        can = FakeCan(Clock())
+        with self.assertRaises(ValueError):
+            turn.run_probe(can, 'auto')
+        self.assertEqual(can.events, [])
+
     def test_slowdown_and_either_estimate_stops(self):
         data = feedback()
         guard = turn.TurnGuard(data, 10)
@@ -140,8 +163,9 @@ class TestTurnGuard(unittest.TestCase):
 
 
 class FakeCan:
-    def __init__(self, clock, fault=None):
+    def __init__(self, clock, fault=None, raw_order='left-right'):
         self.clock, self.fault = clock, fault
+        self.raw_order = raw_order
         self.feedback = turn.TurnFeedback()
         self.cancelled, self.events = False, []
         self.command = self.mode = 0
@@ -180,16 +204,35 @@ class FakeCan:
         state = 1 if self.fault == 'chassis-fault' and self.command else 0
         self.feedback.update(0x211, struct.pack('>BBHHBB', state, self.mode, 250, 0, 0, 0), now)
         self.feedback.update(0x221, struct.pack('>hhhh', 0, reported, 0, 0), now)
-        self.feedback.update(0x311, struct.pack('>ii', -wheel, wheel), now)
+        channels = (-wheel, wheel) if self.raw_order == 'left-right' else (wheel, -wheel)
+        self.feedback.update(0x311, struct.pack('>ii', *channels), now)
 
 
 class TestTurnLifecycle(unittest.TestCase):
-    def run_fake(self, fault=None):
+    def run_fake(self, fault=None, raw_order='left-right', wheel_order='left-right'):
         clock = Clock()
-        can = FakeCan(clock, fault)
+        can = FakeCan(clock, fault, raw_order)
         with patch.object(turn, 'time', clock), patch.object(forward, 'time', clock):
-            result = turn.run_probe(can)
+            result = turn.run_probe(can, wheel_order)
         return result, can
+
+    def test_right_left_hardware_passes_only_with_matching_order(self):
+        wrong, _ = self.run_fake(raw_order='right-left')
+        self.assertFalse(wrong['completed'])
+        self.assertLess(wrong['final_measurement']['wheel_angle_deg'], 0)
+        correct, _ = self.run_fake(raw_order='right-left', wheel_order='right-left')
+        self.assertTrue(correct['completed'], correct)
+        self.assertEqual(correct['wheel_order'], 'right-left')
+        self.assertGreater(correct['final_measurement']['raw_channel_delta_mm'][0], 0)
+        self.assertLess(correct['final_measurement']['wheel_delta_mm'][0], 0)
+        self.assertAlmostEqual(correct['final_measurement']['wheel_angle_deg'], 10, delta=.5)
+
+    def test_right_left_mapping_preserves_fault_stops(self):
+        for fault in ('reverse', 'loss', 'cancel', 'delayed', 'stall', 'bad-stop'):
+            with self.subTest(fault=fault):
+                result, can = self.run_fake(fault, 'right-left', 'right-left')
+                self.assertFalse(result['completed'])
+                self.assertEqual(can.events[-1][1:], (0x111, bytes(8)))
 
     def test_nominal_left_turn_bounded_zero_and_independent_estimates(self):
         result, can = self.run_fake()
@@ -241,6 +284,7 @@ class TestTurnLifecycle(unittest.TestCase):
         can.assert_not_called()
         info.assert_not_called()
         self.assertTrue(json.loads(output.getvalue())['no_can_socket_opened'])
+        self.assertEqual(json.loads(output.getvalue())['wheel_order'], 'left-right')
 
     def test_invalid_interface_and_conflicting_process_never_open_can(self):
         for valid in (False, True):
