@@ -75,9 +75,10 @@ class WheelOdometry:
         self.history = deque(maxlen=500)
         self.previous = None
 
-    def update(self, stamp, wheels, angular):
+    def update(self, stamp, wheels, angular, *, integrated_yaw=None):
         if (len(wheels) != 2 or any(type(v) is not int or not -2**31<=v<2**31 for v in wheels)
-                or not math.isfinite(stamp) or not math.isfinite(angular) or abs(angular)>.8):
+                or not math.isfinite(stamp) or not math.isfinite(angular) or abs(angular)>.8
+                or (integrated_yaw is not None and not math.isfinite(integrated_yaw))):
             raise ValueError('Invalid wheel/angular feedback')
         x, y, yaw, linear = 0., 0., 0., 0.
         if self.previous is not None:
@@ -90,7 +91,10 @@ class WheelOdometry:
                 raise ValueError('Wheel odometry jump')
             _, x, y, yaw, _, _ = self.history[-1]
             distance = sum(increments)/2
-            delta_yaw = (angular+old_angular)*.5*dt
+            delta_yaw = ((angular+old_angular)*.5*dt if integrated_yaw is None
+                         else integrated_yaw-yaw)
+            if abs(delta_yaw) > .8*dt+1e-9:
+                raise ValueError('Integrated angular feedback jump')
             x += distance*math.cos(yaw+delta_yaw/2)
             y += distance*math.sin(yaw+delta_yaw/2)
             yaw += delta_yaw
@@ -108,3 +112,68 @@ class WheelOdometry:
                 f = (stamp-a[0])/(b[0]-a[0])
                 return (stamp, *(a[i]+f*(b[i]-a[i]) for i in range(1, 6)))
         return self.history[-1]
+
+
+class TimeAlignedOdometry:
+    """Integrate every 0x221 at its kernel timestamp, then sample at 0x311.
+
+    Wheel packets wait for the next angular packet, avoiding held-rate aliasing
+    and extrapolation. Heading is reported chassis yaw; wheel differences are
+    not used to correct it. The first covered wheel packet defines local zero.
+    """
+    def __init__(self):
+        self.rates = deque(maxlen=500)  # stamp, angular velocity, integral
+        self.pending = deque()
+        self.wheels = WheelOdometry()
+        self.origin_yaw = None
+        self.previous_wheel_stamp = None
+
+    @property
+    def history(self):
+        return self.wheels.history
+
+    def at(self, stamp):
+        return self.wheels.at(stamp)
+
+    def update_angular(self, stamp, angular):
+        if not math.isfinite(stamp) or not math.isfinite(angular) or abs(angular) > .8:
+            raise ValueError('Invalid angular feedback')
+        integral = 0.
+        if self.rates:
+            then, previous, integral = self.rates[-1]
+            if not 0 < stamp-then <= .25:
+                raise ValueError('Angular feedback gap or non-increasing timestamp')
+            integral += (previous+angular)*(stamp-then)/2
+        self.rates.append((stamp, angular, integral))
+        self._drain()
+
+    def update_wheels(self, stamp, wheels):
+        if (not math.isfinite(stamp) or len(wheels) != 2
+                or any(type(v) is not int or not -2**31<=v<2**31 for v in wheels)):
+            raise ValueError('Invalid wheel feedback')
+        if self.previous_wheel_stamp is not None and not 0 < stamp-self.previous_wheel_stamp <= .25:
+            raise ValueError('Wheel feedback gap or non-increasing timestamp')
+        self.previous_wheel_stamp = stamp
+        self.pending.append((stamp, list(wheels)))
+        if len(self.pending) > 32 or stamp-self.pending[0][0] > .25:
+            raise ValueError('Angular feedback does not cover wheel timestamps')
+        self._drain()
+
+    def _drain(self):
+        while self.pending and self.rates and self.pending[0][0] <= self.rates[-1][0]:
+            stamp, wheels = self.pending.popleft()
+            if stamp < self.rates[0][0]:
+                if self.origin_yaw is not None:
+                    raise ValueError('Wheel timestamp outside angular history')
+                continue  # Startup packet preceding the first angular sample.
+            yaw, angular = self.rates[-1][2], self.rates[-1][1]
+            for a, b in zip(self.rates, list(self.rates)[1:]):
+                if a[0] <= stamp <= b[0]:
+                    dt = stamp-a[0]
+                    acceleration = (b[1]-a[1])/(b[0]-a[0])
+                    angular = a[1]+acceleration*dt
+                    yaw = a[2]+a[1]*dt+acceleration*dt*dt/2
+                    break
+            if self.origin_yaw is None:
+                self.origin_yaw = yaw
+            self.wheels.update(stamp, wheels, angular, integrated_yaw=yaw-self.origin_yaw)

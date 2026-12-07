@@ -57,7 +57,7 @@ def run(args):
         if name == 'filtered_depth_cloud': state['processed_stamp'] = time.time()
     def paired(depth, pose):
         state['depth_stamp'] = stamp(depth)
-        if stamp(depth)-state['last_saved'] < 1.: return
+        if stamp(depth)-state['last_saved'] < .2: return
         state['last_saved'] = stamp(depth)
         p, q = pose.pose.pose.position, pose.pose.pose.orientation
         observations.append((stamp(depth), bridge.imgmsg_to_cv2(depth, '16UC1').copy(),

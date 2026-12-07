@@ -1,4 +1,4 @@
-"""Supervised one-revolution mapping scan; no translation or navigation trigger.
+"""Supervised 60-degree check or one-revolution scan; no translation/navigation.
 
 The caller must keep a live mapper health record and an operator-clear swept
 area. This does not infer free space from an absence of depth returns. Default
@@ -24,6 +24,8 @@ TARGET_RAD = 2 * math.pi
 TIMEOUT_S = 45.
 MAX_ANGULAR_MRAD_S = 200
 MAX_COMMAND_RAD = math.radians(420)
+# These are experimental fault tolerances, not calibrated accuracy claims.
+WHEEL_RELATIVE_TOLERANCE = .15
 StopProbe = forward.StopProbe
 
 
@@ -57,7 +59,13 @@ class ScanCanIO(forward.CanIO):
 
 
 class ScanGuard:
-    def __init__(self, feedback, now):
+    def __init__(self, feedback, now, target_deg=360):
+        if target_deg not in (60, 360):
+            raise ValueError('Only a 60-degree check or 360-degree scan is supported')
+        self.target_rad = math.radians(target_deg)
+        self.timeout_s = 12. if target_deg == 60 else TIMEOUT_S
+        self.command_limit_rad = math.radians(80) if target_deg == 60 else MAX_COMMAND_RAD
+        self.travel_limit_mm = 200 if target_deg == 60 else 950
         self.origin = self.previous_wheels = feedback.wheels()
         self.origin_angle = feedback.angle_rad
         self.started = self.previous_tick = self.last_progress = now
@@ -74,46 +82,47 @@ class ScanGuard:
                     wheel_angle_rad=(right-left)/turn.TRACK_MM,
                     center_mm=(left+right)/2, raw_channel_delta_mm=raw)
 
-    @staticmethod
-    def validate(measurement):
+    def validate(self, measurement):
         angle, wheel = measurement['angle_rad'], measurement['wheel_angle_rad']
         if (not all(math.isfinite(measurement[k]) for k in ('angle_rad', 'wheel_angle_rad', 'center_mm'))
                 or abs(measurement['center_mm']) > 20
                 or min(angle, wheel) < math.radians(-1)
-                or max(angle, wheel) > math.radians(365)
-                or abs(angle-wheel) > math.radians(4) + .08*max(angle, wheel)):
+                or angle > self.target_rad+math.radians(5)
+                or wheel > self.target_rad*(1+WHEEL_RELATIVE_TOLERANCE)+math.radians(5)
+                or abs(angle-wheel) > math.radians(4) + WHEEL_RELATIVE_TOLERANCE*max(angle, 0)):
             raise StopProbe('Scan translation, reverse, overshoot or yaw disagreement')
 
     def command(self, feedback, now):
         dt = now-self.previous_tick
-        if not 0 <= dt <= .10 or now-self.started >= TIMEOUT_S:
-            raise StopProbe('Scan loop delay or 45-second deadline')
+        if not 0 <= dt <= .10 or now-self.started >= self.timeout_s:
+            raise StopProbe('Scan loop delay or motion deadline')
         self.previous_tick = now
         self.command_rad += self.previous_command/1000*dt
-        if self.command_rad > MAX_COMMAND_RAD:
+        if self.command_rad > self.command_limit_rad:
             raise StopProbe('Scan command angle budget exceeded')
         current = feedback.wheels()
         self.travel_mm = [total+abs(forward.delta32(v, old))
                          for total, v, old in zip(self.travel_mm, current, self.previous_wheels)]
         self.previous_wheels = current
-        if max(self.travel_mm) > 950:
+        if max(self.travel_mm) > self.travel_limit_mm:
             raise StopProbe('Scan accumulated wheel travel exceeded')
         measurement = self.measure(feedback)
         self.validate(measurement)
         angle, wheel = measurement['angle_rad'], measurement['wheel_angle_rad']
         then, old_angle, old_wheel = self.window
         if now-then >= 5:
-            if abs((angle-old_angle)-(wheel-old_wheel)) > math.radians(4):
+            delta_angle, delta_wheel = angle-old_angle, wheel-old_wheel
+            if abs(delta_angle-delta_wheel) > math.radians(2)+WHEEL_RELATIVE_TOLERANCE*abs(delta_angle):
                 raise StopProbe('Scan rolling yaw disagreement')
             self.window = now, angle, wheel
         if min(angle, wheel) >= self.best + math.radians(.2):
             self.best, self.last_progress = min(angle, wheel), now
         if now-self.last_progress > 2:
             raise StopProbe('Scan stalled; no automatic retry')
-        # Stop when either estimate reaches one turn; never force the slower
-        # estimate to 360 degrees by overrunning the faster one.
-        desired = 0 if max(angle, wheel) >= TARGET_RAD-math.radians(.5) else (
-            50 if max(angle, wheel) >= math.radians(350) else MAX_ANGULAR_MRAD_S)
+        # Chassis angular feedback is the heading reference. Wheel yaw remains
+        # an independent fault check; it neither rescales nor completes heading.
+        desired = 0 if angle >= self.target_rad-math.radians(.5) else (
+            50 if angle >= self.target_rad-math.radians(10) else MAX_ANGULAR_MRAD_S)
         command = min(desired, self.previous_command+20)
         self.previous_command = command
         return command, measurement
@@ -134,8 +143,11 @@ def check_health(path, session, now):
     return record
 
 
-def run_scan(io, health):
-    report = dict(completed=False, nonzero_command_sent=False)
+def run_scan(io, health, target_deg=360):
+    if target_deg not in (60, 360):
+        raise ValueError('Unsupported scan target')
+    report = dict(completed=False, nonzero_command_sent=False,
+                  heading_source='chassis_angular_feedback', wheel_yaw_role='fault_check')
     guard, activated = None, False
     try:
         started = time.monotonic()
@@ -160,7 +172,7 @@ def run_scan(io, health):
             io.feedback.check(time.monotonic(), stationary=True)
             time.sleep(max(0., .02-(time.monotonic()-tick)))
         io.feedback.check(time.monotonic(), commanded=True, stationary=True)
-        guard = ScanGuard(io.feedback, time.monotonic())
+        guard = ScanGuard(io.feedback, time.monotonic(), target_deg)
         while True:
             tick = time.monotonic()
             if io.cancelled:
@@ -191,7 +203,7 @@ def run_scan(io, health):
                 measurement = guard.measure(io.feedback)
                 report['final_measurement'] = measurement
                 guard.validate(measurement)
-                if max(measurement['angle_rad'], measurement['wheel_angle_rad']) < math.radians(357):
+                if measurement['angle_rad'] < guard.target_rad-math.radians(3):
                     report['completed'] = False
             except Exception as exc:
                 report['completed'] = False
@@ -205,9 +217,12 @@ def main(argv=None):
     parser.add_argument('--output', type=Path)
     parser.add_argument('--health', type=Path)
     parser.add_argument('--session')
+    parser.add_argument('--target-deg', type=int, choices=(60, 360), default=360)
     args = parser.parse_args(argv)
-    report = dict(target_deg=360, max_angular_rad_s=.2, linear_m_s=0, motion_timeout_s=TIMEOUT_S,
-                  wheel_order='right-left', max_command_integral_deg=420, navigation_success=False)
+    report = dict(target_deg=args.target_deg, max_angular_rad_s=.2, linear_m_s=0,
+                  motion_timeout_s=12. if args.target_deg == 60 else TIMEOUT_S,
+                  wheel_order='right-left', max_command_integral_deg=80 if args.target_deg == 60 else 420,
+                  wheel_yaw_relative_tolerance=WHEEL_RELATIVE_TOLERANCE, navigation_success=False)
     if not args.execute:
         print(json.dumps(dict(report, mode='offline-plan', opens_can=False), indent=2))
         return 0
@@ -227,7 +242,7 @@ def main(argv=None):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 handlers[sig] = signal.signal(sig, lambda *_: setattr(io, 'cancelled', True))
             try:
-                report.update(run_scan(io, health))
+                report.update(run_scan(io, health, args.target_deg))
             finally:
                 # Keep the shared CAN sender lock until the socket is closed.
                 io.sock.close()

@@ -152,7 +152,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 旧二进制已重现缺陷；新`tracer-point-20261207`独立overlay的5项目标节点/地图集成通过，
 同一冻结实景回放也只收到停车。该回放未找到路线，不能据测试通过声称导航可用。
 
-`unit/test_tracer_scan.py`新增8项受限一圈扫描检查，模拟时间/CAN验证全程限额、
+`unit/test_tracer_scan.py`最初新增8项受限一圈扫描检查，模拟时间/CAN验证全程限额、
 设备与地图失联、取消、停滞、反向、停车失败和默认不打开设备；与转向/前进共57项通过。
 `integration/test_scan_mapping.py`使用合成ROS传感器和实际mapper，验证健康文件、
 同戳深度/位姿记录与意外速度发布器拒绝；1项测试含2场景通过，不打开相机或CAN。
@@ -163,3 +163,8 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_tracer_sc
 # 容器内，先source Jazzy和tracer-point overlay，使用独立ROS_DOMAIN_ID：
 /opt/apexnav_venv/bin/python -m unittest tests.integration.test_scan_mapping -v
 ```
+
+底盘朝向优先改动另加3项扫描测试（60°预算、约11%轮角差仍按底盘角停车、
+大差异仍终止）和3项时间对齐测试（异步角速度积分、禁止外推、缺帧/回退）。
+扫描、原10°/10cm及真实传感器单元测试共73项通过；传感器与扫描地图的ROS合成
+集成共5项通过。旧001的离线CAN回放也核对了原生角速度积分，不启动真实设备。

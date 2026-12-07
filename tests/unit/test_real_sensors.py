@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from real_world_test_example.sensor_geometry import CameraMount, WheelOdometry, read_snapshot
+from real_world_test_example.sensor_geometry import CameraMount, WheelOdometry, TimeAlignedOdometry, read_snapshot
 from real_world_test_example.can_odometry import ReceiveOnlyOdometry, WIRE, interface_info, netlink_attributes
 from real_world_test_example import sensor_node
 
@@ -84,6 +84,40 @@ class TestSensorGeometry(unittest.TestCase):
             with self.subTest(stamp=stamp, wheels=wheels), self.assertRaises(ValueError):
                 odom.update(stamp, wheels, 0.)
 
+    def test_native_angular_integration_covers_rates_between_wheel_packets(self):
+        odom = TimeAlignedOdometry()
+        odom.update_angular(1., 0.)
+        odom.update_wheels(1.01, [0, 0])
+        self.assertFalse(odom.history)  # No extrapolation of the newest rate.
+        odom.update_angular(1.02, .4)
+        odom.update_angular(1.04, 0.)
+        odom.update_wheels(1.05, [10, 10])
+        odom.update_angular(1.06, .4)
+        # Native integral at 1.05=.009, local origin at 1.01=.001 radians.
+        self.assertAlmostEqual(odom.history[-1][3], .008)
+        self.assertAlmostEqual(odom.history[-1][5], .2)
+        self.assertAlmostEqual(odom.history[-1][1], .01*math.cos(.004))
+        with self.assertRaises(ValueError): odom.at(1.051)
+
+    def test_aligned_heading_does_not_use_wheel_difference(self):
+        odom = TimeAlignedOdometry()
+        odom.update_wheels(.99, [0, 0])  # Discard startup packet without rates.
+        odom.update_angular(1., .2)
+        odom.update_wheels(1., [0, 0])
+        odom.update_wheels(1.1, [10, -10])
+        odom.update_angular(1.1, .2)
+        self.assertAlmostEqual(odom.history[-1][3], .02)
+        self.assertEqual(odom.history[-1][1:3], (0., 0.))
+
+    def test_aligned_odometry_rejects_missing_rates_gaps_and_regressions(self):
+        for stamp in (1., .9, 1.251, float('nan')):
+            odom = TimeAlignedOdometry(); odom.update_angular(1., 0.)
+            with self.subTest(stamp=stamp), self.assertRaises(ValueError):
+                odom.update_angular(stamp, 0.)
+        odom = TimeAlignedOdometry(); odom.update_wheels(1., [0, 0])
+        odom.update_wheels(1.2, [0, 0])
+        with self.assertRaises(ValueError): odom.update_wheels(1.26, [0, 0])
+
     def test_node_preview_does_not_open_hardware(self):
         with patch('builtins.print') as output, patch('socket.socket') as socket:
             self.assertEqual(sensor_node.main([]), 0)
@@ -126,6 +160,7 @@ class TestReceiveOnlyCan(unittest.TestCase):
         messages = [(0x211, struct.pack('>BBHHBB', 0, 1, 270, 0, 0, 0), now-.03),
                     (0x221, bytes(8), now-.03)]
         messages += [(0x311, struct.pack('>ii', 100, 100), now-dt) for dt in (.03, .02, .01)]
+        messages += [(0x221, bytes(8), now-.005)]  # Covers queued wheel stamps.
         owner = self
         class Socket:
             def __enter__(self): return self

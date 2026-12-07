@@ -64,13 +64,13 @@ def interface_info():
 class ReceiveOnlyOdometry:
     def __init__(self):
         # Interface inspection is also used by stdlib-only motion probes.
-        from .sensor_geometry import WheelOdometry
+        from .sensor_geometry import TimeAlignedOdometry
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.ready = threading.Event()
         self.error = None
         self.latest = {}
-        self.odom = WheelOdometry()
+        self.odom = TimeAlignedOdometry()
         self.thread = threading.Thread(target=self._receive, daemon=True)
 
     def start(self):
@@ -122,14 +122,13 @@ class ReceiveOnlyOdometry:
                             if abs(values[0])>300 or abs(values[1])>800 or values[2] or values[3]:
                                 raise ValueError('Unexpected chassis velocity feedback')
                             self.latest[ident] = (stamp, values)
+                            self.odom.update_angular(stamp, values[1]/1000.)
                         else:
                             wheels = list(struct.unpack('>ii', payload))
                             self.latest[ident] = (stamp, wheels)
-                            angular = self.latest.get(0x221)
-                            if angular is not None and 0<=stamp-angular[0]<=.25:
-                                self.odom.update(stamp, wheels, angular[1][1]/1000.)
-                                if len(self.odom.history)>2 and all(k in self.latest for k in IDS):
-                                    self.ready.set()
+                            self.odom.update_wheels(stamp, wheels)
+                        if len(self.odom.history)>2 and all(k in self.latest for k in IDS):
+                            self.ready.set()
         except Exception as exc:
             with self.lock:
                 self.error = type(exc).__name__+': '+str(exc)

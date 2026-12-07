@@ -63,6 +63,47 @@ class TestScan(unittest.TestCase):
         scan.ScanFeedback.validate_value(0x221,(0,200,0,0))
         with self.assertRaises(scan.StopProbe):scan.ScanFeedback.validate_value(0x221,(0,281,0,0))
 
+    def scaled_wheels(self, scale, target=60):
+        class ScaledFeedback(scan.ScanFeedback):
+            def update(self, ident, payload, stamp):
+                if ident == 0x311:
+                    payload = struct.pack('>ii', *(round(v*scale) for v in struct.unpack('>ii', payload)))
+                super().update(ident, payload, stamp)
+        clock = Clock(); can = FakeScanCan(clock); can.feedback = ScaledFeedback()
+        with patch.object(scan, 'time', clock), patch.object(forward, 'time', clock):
+            result = scan.run_scan(can, lambda: None, target)
+        return result, can
+
+    def test_heading_controls_stop_with_bounded_wheel_scale_difference(self):
+        for target in (60, 360):
+            for scale in (.89, 1.08):
+                with self.subTest(target=target, scale=scale):
+                    result, can = self.scaled_wheels(scale, target)
+                    self.assertTrue(result['completed'], result)
+                    self.assertAlmostEqual(math.degrees(result['final_measurement']['angle_rad']), target, delta=1.)
+                    self.assertTrue(result['stop']['stationary_feedback_verified'])
+                    self.assertLess(result['motion_phase_s'], 13 if target == 60 else 46)
+                    self.assertEqual(can.events[-1][1:], (0x111, bytes(8)))
+
+    def test_large_wheel_mismatch_still_stops_and_never_retries(self):
+        for scale in (0., .6, 1.4, -1.):
+            with self.subTest(scale=scale):
+                result, can = self.scaled_wheels(scale)
+                self.assertFalse(result['completed'], result)
+                self.assertEqual(can.events[-1][1:], (0x111, bytes(8)))
+                last = max(i for i, (_, ident, payload) in enumerate(can.events) if ident==0x111 and payload!=bytes(8))
+                self.assertTrue(all(payload==bytes(8) for _, _, payload in can.events[last+1:]))
+
+    def test_short_turn_budgets_and_invalid_target_do_not_expand(self):
+        guard = scan.ScanGuard(feedback(), 10., 60)
+        self.assertEqual(guard.timeout_s, 12.)
+        self.assertEqual(guard.travel_limit_mm, 200)
+        self.assertAlmostEqual(math.degrees(guard.command_limit_rad), 80.)
+        with self.assertRaises(ValueError): scan.ScanGuard(feedback(), 10., 61)
+        clock = Clock(); can = FakeScanCan(clock)
+        with self.assertRaises(ValueError): scan.run_scan(can, lambda: None, float('nan'))
+        self.assertEqual(can.events, [])
+
     def test_feedback_faults_never_resume(self):
         for fault in ('loss', 'cancel', 'delayed', 'reverse', 'stall', 'wrong-byte-order', 'chassis-fault', 'bad-stop'):
             with self.subTest(fault=fault):
