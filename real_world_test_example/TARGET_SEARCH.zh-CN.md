@@ -6,6 +6,11 @@
 
 真实 D435i 与 CAN 已可通过[ROS2 传感器节点](SENSORS.zh-CN.md)接入，并通过静止地图检查；该节点的局部轮里程不是 SLAM。与它并行使用本感知入口时添加 `--external-map-publisher`，由独立传感器进程持续发布地图深度/位姿，模型等待不再阻塞这一数据源。
 
+相机重新固定后，已用物理配置完成[新一次静止书包与障碍地图检查](../docs/experiments/2026-12-07-tracer-target-search.zh-CN.md)：
+本机候选约在前方2.60m、右侧0.44m，前方凳子已进入障碍地图，CAN无发送。
+本次新图片的完整描述核验与绕行执行尚未完成。近原点障碍免检已删除，新实机规划构建为
+`outputs/build/tracer-search-20261207/install/`，仍需保留其下层`tracer-stop`和`tracer-target`依赖。
+
 ## 输入目标
 
 在项目根目录执行。默认只检查并显示输入，不启动 ROS、模型或底盘：
