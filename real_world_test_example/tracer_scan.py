@@ -1,0 +1,215 @@
+"""Supervised one-revolution mapping scan; no translation or navigation trigger.
+
+The caller must keep a live mapper health record and an operator-clear swept
+area. This does not infer free space from an absence of depth returns. Default
+invocation is offline. All feedback/transport checks from the 10-degree probe
+remain active; this separate guard provides the longer scan budgets.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+from pathlib import Path
+import signal
+import tempfile
+import time
+
+from . import tracer_move_10cm as forward
+from . import tracer_turn_10deg as turn
+from .can_odometry import interface_info
+
+TARGET_RAD = 2 * math.pi
+TIMEOUT_S = 80.
+MAX_COMMAND_RAD = math.radians(420)
+StopProbe = forward.StopProbe
+
+
+class ScanGuard:
+    def __init__(self, feedback, now):
+        self.origin = self.previous_wheels = feedback.wheels()
+        self.origin_angle = feedback.angle_rad
+        self.started = self.previous_tick = self.last_progress = now
+        self.command_rad = self.best = 0.
+        self.previous_command = 0
+        self.travel_mm = [0., 0.]
+        self.window = (now, 0., 0.)
+
+    def measure(self, feedback):
+        raw = [forward.delta32(v, o) for v, o in zip(feedback.wheels(), self.origin)]
+        # Explicit observed Tracer Mini ordering: first is right, second left.
+        right, left = raw
+        return dict(angle_rad=feedback.angle_rad-self.origin_angle,
+                    wheel_angle_rad=(right-left)/turn.TRACK_MM,
+                    center_mm=(left+right)/2, raw_channel_delta_mm=raw)
+
+    @staticmethod
+    def validate(measurement):
+        angle, wheel = measurement['angle_rad'], measurement['wheel_angle_rad']
+        if (not all(math.isfinite(measurement[k]) for k in ('angle_rad', 'wheel_angle_rad', 'center_mm'))
+                or abs(measurement['center_mm']) > 20
+                or min(angle, wheel) < math.radians(-1)
+                or max(angle, wheel) > math.radians(365)
+                or abs(angle-wheel) > math.radians(4) + .08*max(angle, wheel)):
+            raise StopProbe('Scan translation, reverse, overshoot or yaw disagreement')
+
+    def command(self, feedback, now):
+        dt = now-self.previous_tick
+        if not 0 <= dt <= .10 or now-self.started >= TIMEOUT_S:
+            raise StopProbe('Scan loop delay or 80-second deadline')
+        self.previous_tick = now
+        self.command_rad += self.previous_command/1000*dt
+        if self.command_rad > MAX_COMMAND_RAD:
+            raise StopProbe('Scan command angle budget exceeded')
+        current = feedback.wheels()
+        self.travel_mm = [total+abs(forward.delta32(v, old))
+                         for total, v, old in zip(self.travel_mm, current, self.previous_wheels)]
+        self.previous_wheels = current
+        if max(self.travel_mm) > 950:
+            raise StopProbe('Scan accumulated wheel travel exceeded')
+        measurement = self.measure(feedback)
+        self.validate(measurement)
+        angle, wheel = measurement['angle_rad'], measurement['wheel_angle_rad']
+        then, old_angle, old_wheel = self.window
+        if now-then >= 5:
+            if abs((angle-old_angle)-(wheel-old_wheel)) > math.radians(4):
+                raise StopProbe('Scan rolling yaw disagreement')
+            self.window = now, angle, wheel
+        if min(angle, wheel) >= self.best + math.radians(.2):
+            self.best, self.last_progress = min(angle, wheel), now
+        if now-self.last_progress > 2:
+            raise StopProbe('Scan stalled; no automatic retry')
+        # Stop when either estimate reaches one turn; never force the slower
+        # estimate to 360 degrees by overrunning the faster one.
+        command = 0 if max(angle, wheel) >= TARGET_RAD-math.radians(.5) else (
+            50 if max(angle, wheel) >= math.radians(350) else 100)
+        self.previous_command = command
+        return command, measurement
+
+
+def check_health(path, session, now):
+    record = json.loads(path.read_text())
+    if (record.get('session') != session or record.get('state') != 'mapping'
+            or record.get('motion_publishers') != [] or record.get('trajectory_count') != 0):
+        raise StopProbe('Scan mapper not healthy or unexpected control publisher')
+    for key, limit in (('wall_time', .4), ('depth_stamp', .5), ('odom_stamp', .25), ('map_stamp', .75)):
+        value = record.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or not -.02 <= now-value <= limit:
+            raise StopProbe('Stale/missing scan health: '+key)
+    clearance = record.get('nearest_obstacle_m')
+    if type(clearance) not in (int, float) or not math.isfinite(clearance) or clearance < .40:
+        raise StopProbe('Observed obstacle too close for rotation')
+    return record
+
+
+def run_scan(io, health):
+    report = dict(completed=False, nonzero_command_sent=False)
+    guard, activated = None, False
+    try:
+        started = time.monotonic()
+        while time.monotonic()-started < 3:
+            if io.cancelled:
+                raise StopProbe('Cancelled during passive reception')
+            health()
+            io.receive(.02)
+        io.feedback.check(time.monotonic(), stationary=True)
+        health()
+        activated = True
+        io.send(0x421, bytes([1])+bytes(7))
+        previous = started = time.monotonic()
+        while time.monotonic()-started < 1:
+            tick = time.monotonic()
+            if io.cancelled or tick-previous > .10:
+                raise StopProbe('Cancelled/delayed zero setup')
+            previous = tick
+            health()
+            io.send(0x111, turn.motion_payload(0))
+            io.receive(.02)
+            io.feedback.check(time.monotonic(), stationary=True)
+            time.sleep(max(0., .02-(time.monotonic()-tick)))
+        io.feedback.check(time.monotonic(), commanded=True, stationary=True)
+        guard = ScanGuard(io.feedback, time.monotonic())
+        while True:
+            tick = time.monotonic()
+            if io.cancelled:
+                raise StopProbe('Cancelled')
+            io.receive(0)
+            health()
+            if io.cancelled:
+                raise StopProbe('Cancelled during feedback/health check')
+            io.feedback.check(time.monotonic(), commanded=True)
+            command, report['last_measurement'] = guard.command(io.feedback, time.monotonic())
+            if command == 0:
+                report['completed'] = True
+                break
+            io.send(0x111, turn.motion_payload(command))
+            report['nonzero_command_sent'] = True
+            time.sleep(max(0., .02-(time.monotonic()-tick)))
+    except Exception as exc:
+        report['error'] = type(exc).__name__+': '+str(exc)
+    finally:
+        report['stop'] = forward.stop_and_check(io) if activated else {'not_activated': True}
+        if not report['stop'].get('stationary_feedback_verified', False):
+            report['completed'] = False
+        if guard is not None:
+            report.update(motion_phase_s=time.monotonic()-guard.started,
+                          command_integral_deg=math.degrees(guard.command_rad),
+                          accumulated_wheel_mm=guard.travel_mm)
+            try:
+                measurement = guard.measure(io.feedback)
+                report['final_measurement'] = measurement
+                guard.validate(measurement)
+                if max(measurement['angle_rad'], measurement['wheel_angle_rad']) < math.radians(357):
+                    report['completed'] = False
+            except Exception as exc:
+                report['completed'] = False
+                report['final_error'] = str(exc)
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--execute', action='store_true')
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--health', type=Path)
+    parser.add_argument('--session')
+    args = parser.parse_args(argv)
+    report = dict(target_deg=360, max_angular_rad_s=.1, linear_m_s=0, motion_timeout_s=80,
+                  wheel_order='right-left', max_command_integral_deg=420, navigation_success=False)
+    if not args.execute:
+        print(json.dumps(dict(report, mode='offline-plan', opens_can=False), indent=2))
+        return 0
+    if not all((args.output, args.health, args.session)):
+        parser.error('--execute requires new --output, live --health and unique --session')
+    args.output.mkdir(parents=True, exist_ok=False)
+    report['sources'] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
+                         (Path(__file__), Path(forward.__file__), Path(turn.__file__))}
+    io, handlers = None, {}
+    try:
+        with (Path(tempfile.gettempdir())/'apexnav-tracer-can0.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            forward.validate_interface(interface_info())
+            health = lambda: check_health(args.health, args.session, time.time())
+            health()
+            io = turn.TurnCanIO()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                handlers[sig] = signal.signal(sig, lambda *_: setattr(io, 'cancelled', True))
+            try:
+                report.update(run_scan(io, health))
+            finally:
+                # Keep the shared CAN sender lock until the socket is closed.
+                io.sock.close()
+    except Exception as exc:
+        report.update(completed=False, error=type(exc).__name__+': '+str(exc))
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+        if io is not None:
+            (args.output/'can-events.json').write_text(json.dumps(io.events))
+        (args.output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
+    print(json.dumps(report, indent=2))
+    return 0 if report.get('completed') else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
