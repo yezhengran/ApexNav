@@ -2,6 +2,8 @@
 
 这是独立的接口验证入口；尚未把 Q8-C2-semantic-v2 接入实机导航。原 Habitat、ROS2 Jazzy 容器与 Qwen 配置保留。
 
+2026-12-07 已实测一次 sudo 安装后的普通用户控制：第二次单次前进左右轮均为 100 mm，停车检查通过，用户确认方向正确且停稳。首次停车窗口问题和完整来源见[实测记录](../docs/experiments/2026-12-07-tracer-mini-bringup.zh-CN.md)。
+
 ## 已确认硬件
 
 - AgileX Tracer Mini；CAN_H 接黄线、CAN_L 接蓝线。
