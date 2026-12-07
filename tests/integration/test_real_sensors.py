@@ -1,0 +1,138 @@
+"""Real sensor transport/fault tests with synthetic HTTP/CAN; no hardware/models."""
+import io
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+import numpy as np
+import rclpy
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Image
+from std_msgs.msg import Empty
+from rclpy.qos import qos_profile_sensor_data
+
+ROOT = Path(__file__).resolve().parents[2]
+CHILD = r'''
+import sys, time
+from real_world_test_example import can_odometry, sensor_node
+class Receiver:
+    def start(self):
+        self.origin=time.time()
+        if sys.argv[4]=='startup': raise RuntimeError('synthetic unavailable interface')
+    def close(self): pass
+    def sample(self, stamp=None):
+        if sys.argv[4]=='can' and time.time()-self.origin>2:
+            raise RuntimeError('synthetic CAN feedback lost')
+        stamp=time.time()-.005 if stamp is None else stamp
+        return stamp, .05*(stamp-self.origin), 0., 0., .05, 0.
+can_odometry.ReceiveOnlyOdometry=Receiver
+raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
+    '--allow-diagnostic-calibration','--camera-url',sys.argv[2],
+    '--output',sys.argv[3],'--seconds','4']))
+'''
+
+
+class TestRealSensors(unittest.TestCase):
+    def check_stream(self, fault):
+        observed, stops = {'rgb': [], 'depth': [], 'map': [], 'pose': [], 'odom': []}, []
+        state = dict(count=0, started=None)
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if state['started'] is None: state['started']=time.monotonic()
+                state['count'] += 1
+                now = time.time()
+                session = 'changed' if fault=='session' and time.monotonic()-state['started']>1.5 else 'first'
+                depth = np.ones((24, 32), np.float32)
+                depth[:3] = 0
+                payload = io.BytesIO()
+                np.savez(payload, schema_version=2, clock_domain='global_time', session_id=session,
+                    rgb=np.zeros((24, 32, 3), np.uint8), depth=depth,
+                    intrinsic=[20., 0., 16., 0., 20., 12., 0., 0., 1.], distortion=[0.]*5,
+                    rgb_stamp=now-.06, depth_stamp=now-.04, frame_number=state['count'])
+                self.send_response(200); self.end_headers(); self.wfile.write(payload.getvalue())
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory(prefix='apexnav-sensors-') as tmp:
+            root = Path(tmp)
+            mount = root/'mount.json'
+            mount.write_text(json.dumps(dict(parent_frame='base_link', child_frame='camera_color_optical_frame',
+                translation_m=[-.15, 0., .76], quaternion_xyzw=[-.5, .5, -.5, .5],
+                diagnostic_only=True, source='synthetic integration fixture')))
+            with (root/'child.log').open('w+') as log:
+                rclpy.init()
+                node = rclpy.create_node('test_receive_only_sensors')
+                for name, typ, topic in [
+                    ('rgb', Image, '/camera/camera/color/image_raw'),
+                    ('depth', Image, '/camera/camera/aligned_depth_to_color/image_raw'),
+                    ('map', Image, '/real_world/normalized_depth'),
+                    ('pose', Odometry, '/real_world/sensor_pose'),
+                    ('odom', Odometry, '/localization/odom')]:
+                    node.create_subscription(typ, topic, observed[name].append, qos_profile_sensor_data)
+                node.create_subscription(Empty, '/traj_server/stop', stops.append, 10)
+                child = subprocess.Popen([sys.executable, '-c', CHILD, str(mount),
+                    f'http://127.0.0.1:{server.server_port}/snapshot.npz', str(root/'run'), fault],
+                    cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+                motion_topics = set()
+                try:
+                    deadline = time.monotonic()+12
+                    while child.poll() is None and time.monotonic()<deadline:
+                        rclpy.spin_once(node, timeout_sec=.02)
+                        for topic, types in node.get_topic_names_and_types():
+                            if any('Twist' in typ or 'PolynomialTrajectory' in typ for typ in types):
+                                if node.count_publishers(topic): motion_topics.add(topic)
+                    self.assertIsNotNone(child.poll(), 'Sensor process did not exit within its bound')
+                    drain = time.monotonic()+.2
+                    while time.monotonic()<drain: rclpy.spin_once(node, timeout_sec=.02)
+                    summary = json.loads((root/'run/summary.json').read_text())
+                    log.seek(0); detail = log.read()[-4000:]
+                    self.assertEqual(child.returncode, 0 if fault=='none' else 1, detail)
+                    self.assertFalse(summary['starts_motion'])
+                    self.assertFalse(motion_topics)
+                    if fault=='startup':
+                        self.assertIn('synthetic unavailable interface', summary['error'])
+                        self.assertEqual(summary['frames'], 0)
+                        return
+                    self.assertGreater(summary['frames'], 5, detail)
+                    self.assertTrue(stops, detail)
+                    if fault=='none': self.assertIsNone(summary['error'])
+                    elif fault=='session': self.assertIn('Camera session changed', summary['error'])
+                    else: self.assertIn('synthetic CAN feedback lost', summary['error'])
+                    def ns(msg): return msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
+                    messages = {k: {ns(m): m for m in v} for k, v in observed.items()}
+                    common = messages['depth'].keys() & messages['map'].keys() & messages['pose'].keys()
+                    self.assertGreater(len(common), 3, detail)
+                    stamp = max(common)
+                    depth_msg, mapped, pose = (messages[k][stamp] for k in ('depth', 'map', 'pose'))
+                    self.assertEqual((depth_msg.encoding, mapped.encoding), ('32FC1', '16UC1'))
+                    data = np.frombuffer(mapped.data, '<u2').reshape(24, 32)
+                    self.assertTrue((data[:3]==0).all())
+                    self.assertTrue((data[3:]==round(65535/4.99)).all())
+                    self.assertEqual(pose.header.frame_id, 'world')
+                    self.assertEqual(pose.child_frame_id, 'camera_color_optical_frame')
+                    self.assertAlmostEqual(pose.pose.pose.position.z, .76)
+                    self.assertTrue(all(min(abs(t-r) for r in messages['rgb'])>10_000_000
+                                        for t in common))  # Depth keeps its own acquisition timestamp.
+                    records = json.loads((root/'run/frames.json').read_text())
+                    self.assertTrue(all(abs((r['depth_base_xy_yaw'][0]-r['base_xy_yaw'][0])-.001)<1e-6
+                                        for r in records))
+                finally:
+                    if child.poll() is None: child.terminate()
+                    try: child.wait(timeout=5)
+                    except subprocess.TimeoutExpired: child.kill(); child.wait()
+                    node.destroy_node(); rclpy.shutdown()
+
+    def test_stream_uses_depth_pose_at_depth_time_without_motion(self): self.check_stream('none')
+    def test_camera_restart_stops_stream_and_emits_stop(self): self.check_stream('session')
+    def test_can_loss_stops_stream_and_emits_stop(self): self.check_stream('can')
+    def test_startup_failure_is_recorded_without_fake_frames(self): self.check_stream('startup')
+
+
+if __name__=='__main__': unittest.main()

@@ -4,6 +4,8 @@
 
 调整相机时可使用[本机实时 RGB-D 预览](RGBD_PREVIEW.zh-CN.md)。2026-12-07 已完成“桌子上的书包”的静止检测/完整描述核验，以及 10 cm RGB-D/轮里程联合测试，见[实验记录](../docs/experiments/2026-12-07-rgbd-backpack-validation.zh-CN.md)；尚未验收整轮自主找物。
 
+真实 D435i 与 CAN 已可通过[ROS2 传感器节点](SENSORS.zh-CN.md)接入，并通过静止地图检查；该节点的局部轮里程不是 SLAM。与它并行使用本感知入口时添加 `--external-map-publisher`，由独立传感器进程持续发布地图深度/位姿，模型等待不再阻塞这一数据源。
+
 ## 输入目标
 
 在项目根目录执行。默认只检查并显示输入，不启动 ROS、模型或底盘：
@@ -55,13 +57,13 @@ source outputs/build/tracer-target-20261207/install/setup.bash
 | 输出 | `/detector/clouds_with_scores` | 通过完整描述核验的世界坐标点云；目标 label 为 0 |
 | 输出 | `/detector/confidence_threshold` | 固定 0.5，不随帧数降低 |
 | 输出 | `/blip2/cosine_score` | 检测词组对应的探索语义分数；不能据此宣布找到目标 |
-| 输出 | `/real_world/sensor_pose` | 图像曝光时刻的相机光学位姿 |
-| 输出 | `/real_world/normalized_depth` | 去畸变的 uint16 深度，0 无效、65535 对应 4.99 m |
+| 输出 | `/real_world/sensor_pose` | 深度采集时刻的相机光学位姿；外部建图模式不发布 |
+| 输出 | `/real_world/normalized_depth` | 去畸变的 uint16 深度，0 无效、65535 对应 4.99 m；外部建图模式不发布 |
 | 输出 | `/real_world/target_status` | 完整目标、检测词组、任务 token、状态/错误 |
 
 输入话题可用 `--rgb-topic`、`--depth-topic`、`--info-topic` 覆盖。若单独使用感知，可通过 `--world-frame` 改变目标坐标系；下方规划 launch 固定使用 `world`，两者必须一致。
 
-RGB/深度配对容差为 40 ms，处理前图像年龄不得超过 0.5 s；模型结果超过 30 s 则丢弃。原始图像和深度采用同一去畸变映射，使用实际内参投影。有效深度范围为 0.15–4.9 m；无效像素保留为未知，实机 mapper 不把 0 深度当成相机位置的障碍物。点云使用采集时的位姿，不能用模型返回时的新位姿替换。
+RGB/深度配对容差为 40 ms，处理前两者年龄均不得超过 0.5 s；模型结果超过 30 s 则丢弃。原始图像和深度采用同一去畸变映射，使用实际内参投影。有效深度范围为 0.15–4.9 m；无效像素保留为未知，实机 mapper 不把 0 深度当成相机位置的障碍物。点云使用深度采集时的位姿，并另记 RGB 时间，不能用模型返回时的新位姿替换。
 
 服务错误、预算不足或结果格式错误会停止感知定时器，发布错误状态和 `/traj_server/stop`；不退回到仅按类别/分数接受目标。相机和定位的持续故障联锁仍须在正式控制集成中处理，不能把本感知节点当成完整底盘看门狗。
 

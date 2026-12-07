@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Real RGB-D/CAN -> ROS2, without motion commands, models or Habitat.
+
+Default prints a plan. --run starts receive-only CAN and loopback camera input.
+The first wheel sample defines world; this is dead reckoning, not SLAM.
+"""
+import argparse
+import json
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run', action='store_true')
+    parser.add_argument('--calibration', type=Path)
+    parser.add_argument('--allow-diagnostic-calibration', action='store_true')
+    parser.add_argument('--camera-url', default='http://127.0.0.1:8765/snapshot.npz')
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--seconds', type=int, default=30)
+    args = parser.parse_args(argv)
+    url = urlsplit(args.camera_url)
+    if (url.scheme!='http' or url.hostname not in ('127.0.0.1', 'localhost', '::1')
+            or url.username or url.password or url.path!='/snapshot.npz' or url.query or url.fragment):
+        parser.error('Use the local RGB-D snapshot endpoint')
+    if not 1<=args.seconds<=3600:
+        parser.error('--seconds must be in [1,3600]')
+    if args.run and (args.output is None or args.calibration is None):
+        parser.error('--run requires --output and --calibration')
+    return args
+
+
+def run(args):
+    import numpy as np
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
+    from builtin_interfaces.msg import Time
+    from cv_bridge import CvBridge
+    from sensor_msgs.msg import Image, CameraInfo
+    from nav_msgs.msg import Odometry
+    from geometry_msgs.msg import TransformStamped
+    from std_msgs.msg import String, Empty
+    from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
+    from .can_odometry import ReceiveOnlyOdometry
+    from .sensor_geometry import CameraMount, read_snapshot
+    from .target_perception import rectify_rgbd
+
+    mount_data = json.loads(args.calibration.read_text())
+    mount = CameraMount.from_dict(mount_data, args.allow_diagnostic_calibration)
+    args.output.mkdir(parents=True, exist_ok=False)
+    (args.output/'mount.json').write_text(json.dumps(mount_data, indent=2)+'\n')
+    receiver = ReceiveOnlyOdometry()
+
+    def stamp(value):
+        ns = int(value*1e9)
+        return Time(sec=ns//10**9, nanosec=ns%10**9)
+
+    def pose(message, translation, quaternion):
+        message.position.x, message.position.y, message.position.z = map(float, translation)
+        message.orientation.x, message.orientation.y, message.orientation.z, message.orientation.w = map(float, quaternion)
+
+    class Sensors(Node):
+        def __init__(self):
+            super().__init__('real_world_sensors')
+            if self.get_parameter('use_sim_time').value:
+                raise RuntimeError('Physical sensors require wall clock')
+            self.bridge = CvBridge()
+            self.rgb = self.create_publisher(Image, '/camera/camera/color/image_raw', qos_profile_sensor_data)
+            self.depth = self.create_publisher(Image, '/camera/camera/aligned_depth_to_color/image_raw', qos_profile_sensor_data)
+            self.info = self.create_publisher(CameraInfo, '/camera/camera/color/camera_info', qos_profile_sensor_data)
+            self.odom = self.create_publisher(Odometry, '/localization/odom', 10)
+            self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10)
+            self.sensor_pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10)
+            self.stop = self.create_publisher(Empty, '/traj_server/stop', 10)
+            self.status = self.create_publisher(String, '/real_world/sensor_status',
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.tf, self.static_tf = TransformBroadcaster(self), StaticTransformBroadcaster(self)
+            transform = TransformStamped()
+            transform.header.frame_id, transform.child_frame_id = 'base_link', 'camera_color_optical_frame'
+            transform.header.stamp = self.get_clock().now().to_msg()
+            transform.transform.translation.x, transform.transform.translation.y, transform.transform.translation.z = map(float, mount.translation)
+            q = transform.transform.rotation
+            q.x, q.y, q.z, q.w = map(float, mount.quaternion)
+            self.static_tf.sendTransform(transform)
+            self.started = time.monotonic()
+            self.frames, self.odom_samples, self.failure = 0, 0, None
+            self.session, self.last_frame, self.last_odom, self.last_stamp = None, -1, 0., 0.
+            self.last_camera = self.started
+            self.max_age, self.max_skew = 0., 0.
+            self.records = []
+            self.odom_timer = self.create_timer(.02, self.publish_odometry)
+            self.camera_timer = self.create_timer(.1, self.publish_camera)
+            self.state('waiting_for_sensors')
+
+        def state(self, state, **extra):
+            data = dict(state=state, odometry='wheel_distance_and_reported_angular_velocity',
+                diagnostic_calibration=mount.diagnostic_only, starts_motion=False, frames=self.frames, **extra)
+            self.status.publish(String(data=json.dumps(data)))
+
+        def fail(self, reason):
+            if self.failure is None:
+                self.failure = reason
+                self.odom_timer.cancel()
+                self.camera_timer.cancel()
+                self.stop.publish(Empty())
+                self.state('error', reason=reason)
+                self.get_logger().error(reason)
+
+        def publish_odometry(self):
+            try:
+                t, x, y, yaw, linear, angular = receiver.sample()
+                if t<=self.last_odom:
+                    return
+                self.last_odom = t
+                q = [0., 0., np.sin(yaw/2), np.cos(yaw/2)]
+                msg = Odometry()
+                msg.header.stamp, msg.header.frame_id, msg.child_frame_id = stamp(t), 'world', 'base_link'
+                pose(msg.pose.pose, [x, y, 0.], q)
+                # Provisional uncertainty, not a measured covariance guarantee.
+                for i in (0, 7, 35):
+                    msg.pose.covariance[i] = .01
+                    msg.twist.covariance[i] = .02
+                for i in (14, 21, 28):
+                    msg.pose.covariance[i] = 1e6
+                    msg.twist.covariance[i] = 1e6
+                msg.twist.twist.linear.x, msg.twist.twist.angular.z = float(linear), float(angular)
+                self.odom.publish(msg)
+                transform = TransformStamped(header=msg.header, child_frame_id='base_link')
+                transform.transform.translation.x, transform.transform.translation.y = float(x), float(y)
+                transform.transform.rotation = msg.pose.pose.orientation
+                self.tf.sendTransform(transform)
+                self.odom_samples += 1
+            except LookupError:
+                if time.monotonic()-self.started>3:
+                    self.fail('CAN startup timed out')
+            except Exception as exc:
+                self.fail('CAN: '+str(exc))
+
+        def publish_camera(self):
+            try:
+                with urlopen(args.camera_url, timeout=.3) as reply:
+                    payload = reply.read(4000000)
+                frame = read_snapshot(payload, time.time())
+                if self.session is not None and self.session!=frame['session_id']:
+                    raise ValueError('Camera session changed; restart mapper and sensors')
+                self.session = frame['session_id']
+                if frame['frame_number']<=self.last_frame:
+                    if time.monotonic()-self.last_camera>.5:
+                        raise ValueError('Camera stopped advancing')
+                    return
+                if frame['stamp']<=self.last_stamp:
+                    raise ValueError('Camera timestamp regressed')
+                try:
+                    _, x, y, yaw, _, _ = receiver.sample(frame['stamp'])
+                    _, dx, dy, dyaw, _, _ = receiver.sample(frame['depth_stamp'])
+                except (LookupError, ValueError):
+                    if time.monotonic()-self.started<3:
+                        return  # Initial exposure can precede the CAN origin.
+                    raise
+                translation, quaternion = mount.world_pose(dx, dy, dyaw)
+                rgb, depth = rectify_rgbd(frame['rgb'], frame['depth'], frame['intrinsic'], frame['distortion'])
+                rgb_msg = self.bridge.cv2_to_imgmsg(rgb, 'rgb8')
+                rgb_msg.header.frame_id, rgb_msg.header.stamp = 'camera_color_optical_frame', stamp(frame['stamp'])
+                depth_msg = self.bridge.cv2_to_imgmsg(depth, '32FC1')
+                depth_msg.header.frame_id, depth_msg.header.stamp = rgb_msg.header.frame_id, stamp(frame['depth_stamp'])
+                k = frame['intrinsic']
+                projection = np.zeros((3, 4)); projection[:3, :3] = k
+                info = CameraInfo(header=rgb_msg.header, width=rgb.shape[1], height=rgb.shape[0],
+                    distortion_model='plumb_bob', d=[0.]*5, k=k.ravel().tolist(),
+                    r=np.eye(3).ravel().tolist(), p=projection.ravel().tolist())
+                self.info.publish(info); self.rgb.publish(rgb_msg); self.depth.publish(depth_msg)
+                valid = np.isfinite(depth) & (depth>=.15) & (depth<=4.9)
+                normalized = np.rint(np.where(valid, depth, 0)/4.99*65535).astype(np.uint16)
+                mapped = self.bridge.cv2_to_imgmsg(normalized, '16UC1')
+                mapped.header = depth_msg.header
+                camera = Odometry()
+                camera.header.stamp, camera.header.frame_id = depth_msg.header.stamp, 'world'
+                camera.child_frame_id = rgb_msg.header.frame_id
+                pose(camera.pose.pose, translation, quaternion)
+                self.sensor_pose.publish(camera); self.map_depth.publish(mapped)
+                self.last_frame, self.last_stamp = frame['frame_number'], frame['stamp']
+                self.last_camera = time.monotonic()
+                self.frames += 1
+                age, skew = time.time()-frame['stamp'], abs(frame['stamp']-frame['depth_stamp'])
+                self.max_age, self.max_skew = max(self.max_age, age), max(self.max_skew, skew)
+                self.records.append(dict(frame_number=self.last_frame, stamp=self.last_stamp,
+                    depth_stamp=frame['depth_stamp'], base_xy_yaw=[x, y, yaw],
+                    depth_base_xy_yaw=[dx, dy, dyaw], camera_age_s=age, rgb_depth_skew_s=skew))
+                self.state('streaming')
+            except Exception as exc:
+                self.fail('RGB-D: '+type(exc).__name__+': '+str(exc))
+
+    node, failure, interrupted = None, None, False
+    try:
+        receiver.start()
+        rclpy.init()
+        node = Sensors()
+        while rclpy.ok() and not node.failure and time.monotonic()-node.started<args.seconds:
+            rclpy.spin_once(node, timeout_sec=.1)
+    except KeyboardInterrupt:
+        interrupted = True
+    except Exception as exc:
+        failure = type(exc).__name__+': '+str(exc)
+    finally:
+        receiver.close()
+        summary = dict(frames=0, odometry_samples=0, error=failure, interrupted=interrupted,
+            diagnostic_calibration=mount.diagnostic_only, starts_motion=False)
+        if node is not None:
+            if rclpy.ok():
+                node.stop.publish(Empty())
+            summary.update(frames=node.frames, odometry_samples=node.odom_samples,
+                error=node.failure or failure, max_camera_age_s=node.max_age,
+                max_rgb_depth_skew_s=node.max_skew)
+            (args.output/'frames.json').write_text(json.dumps(node.records, indent=2)+'\n')
+            node.destroy_node()
+        (args.output/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
+        print(json.dumps(summary, indent=2))
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0 if summary['frames']>0 and summary['error'] is None and not interrupted else 1
+
+
+def main(argv=None):
+    args = arguments(argv)
+    if not args.run:
+        print(json.dumps(dict(mode='preview', starts_motion=False, opens_can=False,
+            needs='schema-v2 RGB-D preview + camera mount + fresh CAN feedback')))
+        return 0
+    return run(args)
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

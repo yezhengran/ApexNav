@@ -19,6 +19,8 @@ python -m real_world_test_example.rgbd_viewer \
 - 超过 1 秒没有新帧或相机报错时，停止交付图像并显示过期提示，不能将冻结画面当成实时画面。
 - 点击“停止预览 / 释放相机”、Ctrl+C 或时限到达后释放相机。默认 30 分钟，最长 2 小时；不要同时让另一个 RealSense 驱动独占同一相机。
 
-`/snapshot.npz` 返回同一帧的 RGB、米制对齐深度、内参、畸变、帧号和主机更新时间，供本地诊断留证。更新时间不是经过标定的硬件曝光时间，不能直接当成正式运动定位的时间同步接口。预览默认不保存录像或帧。
+`/snapshot.npz` 返回成对 RGB、米制对齐深度、内参、畸变、帧号和主机更新时间。schema v2 另提供会话 `session_id`、`rgb_stamp`、`depth_stamp` 和 `clock_domain`：启用并验证 RealSense `global_time` 后保留各自的采集时间；不可用时明确标记 `unmapped_hardware_clock`，不以主机更新时间冒充。旧字段 `stamp` 仍只表示主机更新时间。预览默认不保存录像或帧。
+
+[ROS2 传感器节点](SENSORS.zh-CN.md)仅接受 schema v2 的有效 global_time，并与内核 CAN 接收时间下的轮里程历史插值配对；这不代表 RGB/深度同时曝光或完成相机外参标定。
 
 当前使用的固定俯角由用户选择；近处地面覆盖和相机相对底盘位姿仍须在正式导航集成中处理。前进 10 cm 的联合检查见[实机 RGB-D 与书包验证记录](../docs/experiments/2026-12-07-rgbd-backpack-validation.zh-CN.md)。

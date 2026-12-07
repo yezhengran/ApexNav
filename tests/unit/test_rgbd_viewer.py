@@ -22,6 +22,7 @@ class TestRgbdViewer(unittest.TestCase):
         Image.fromarray(rgb).save(encoded, format='JPEG')
         self.frames.latest = dict(rgb=rgb, depth=np.full((480, 640), 1.25, np.float32),
             stamp=time.monotonic(), wall_stamp=1234.5, frame_number=17,
+            rgb_stamp=1234.45, depth_stamp=1234.47, clock_domain='global_time',
             intrinsic=[600., 0., 320., 0., 600., 240., 0., 0., 1.], distortion=[0.]*5,
             jpeg=encoded.getvalue(), fps=10., valid_fraction=1.)
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), None)
@@ -53,6 +54,11 @@ class TestRgbdViewer(unittest.TestCase):
             np.testing.assert_array_equal(saved['depth'], self.frames.latest['depth'])
             self.assertEqual(int(saved['frame_number']), 17)
             self.assertEqual(float(saved['stamp']), 1234.5)
+            self.assertEqual(int(saved['schema_version']), 2)
+            self.assertEqual(str(saved['session_id']), self.frames.session_id)
+            self.assertEqual(str(saved['clock_domain']), 'global_time')
+            self.assertEqual(float(saved['rgb_stamp']), 1234.45)
+            self.assertEqual(float(saved['depth_stamp']), 1234.47)
         status = json.loads(self.get('/status?x=0&y=479'))
         self.assertEqual(status['depth_m'], 1.25)
         self.assertLess(status['frame_age_s'], 1.)

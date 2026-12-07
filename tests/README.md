@@ -6,9 +6,9 @@
 
 | 分组 | 文件数 | 覆盖 | 运行影响 |
 | --- | ---: | --- | --- |
-| `unit/` | 19 | Qwen严格响应/费用/重试、prompt兼容、对象来源、复查/观测/比较状态、离线审计、批处理与有界恢复、实机有界移动、自由文本目标及相机预览 | API使用mock或本机loopback；预算、模拟输出在临时目录；不加载模型或执行导航 |
+| `unit/` | 20 | Qwen严格响应/费用/重试、prompt兼容、对象来源、复查/观测/比较状态、离线审计、批处理与有界恢复、实机有界移动、自由文本目标、相机预览与传感器时空接口 | API使用mock或本机loopback；预算、模拟输出在临时目录；不加载模型或执行导航 |
 | `cpp/` | 4 | 主/环带/备用观测几何、观测顺序、排序与候选池 | 临时编译纯逻辑断言，不替换安装或构建overlay |
-| `integration/` | 4 | 真实ROS节点参数/消息、mapper同步回执、Habitat相机动作兼容、实机目标RGB-D/TF与规划入口 | 要求无活动评测；短时启动规划器并清理，不启动模型或正式导航 |
+| `integration/` | 5 | 真实ROS节点参数/消息、mapper同步回执、Habitat相机动作兼容、实机目标RGB-D/TF、模拟传感器失联与规划入口 | 要求无活动评测；短时启动规划器并清理，不启动模型或正式导航 |
 | `fixtures/` | 1 | legacy/v1的48组提示词哈希 | 兼容基准，不能为让新测试通过而更新旧哈希 |
 
 统一使用`run.py`。加载器仅收集定义在当前模块的TestCase，避免导入的夹具类被再跑一遍；继承用例在不同配置子类上的检查仍保留。默认只运行unit，不会隐式启动ROS。
@@ -96,3 +96,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.unit.test_tracer_move_10cm -
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python -m unittest tests.unit.test_rgbd_viewer tests.unit.test_tracer_move_10cm -v
 ```
+
+2026-12-07 传感器接入新增 `unit/test_real_sensors.py` 和
+`integration/test_real_sensors.py`：检查相机采集时间、外参、轮距回绕/跳变、只读
+CAN 过滤与 netlink 查询；合成 HTTP/CAN 驱动实际 ROS 节点，验证地图深度与位姿
+严格同戳、无运动输出、相机重启/CAN 失联终止、启动失败留证。
+目标节点集成用例另检查外部建图模式不创建重复发布器，以及点云保留深度时间。
+本轮 **287 项 unit、11 项 integration 通过**；未改 C++，复用已验证 overlay。

@@ -25,6 +25,8 @@ def arguments(argv=None):
     parser.add_argument('--depth-topic', default='/camera/camera/aligned_depth_to_color/image_raw')
     parser.add_argument('--info-topic', default='/camera/camera/color/camera_info')
     parser.add_argument('--world-frame', default='world')
+    parser.add_argument('--external-map-publisher', action='store_true',
+                        help='Sensor node owns continuous depth/pose publication; perception only publishes targets')
     args = parser.parse_args(argv)
     if not 0 < args.budget_cny <= 20:
         parser.error('--budget-cny must be in (0,20]')
@@ -81,8 +83,9 @@ def run(args):
             self.clouds = self.create_publisher(MultipleMasksWithConfidence, '/detector/clouds_with_scores', 10)
             self.threshold = self.create_publisher(Float64, '/detector/confidence_threshold', 10)
             self.value = self.create_publisher(Float64, '/blip2/cosine_score', 10)
-            self.pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10)
-            self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10)
+            if not args.external_map_publisher:
+                self.pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10)
+                self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10)
             self.stop = self.create_publisher(Empty, '/traj_server/stop', 10)
             self.status = self.create_publisher(String, '/real_world/target_status',
                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -107,9 +110,11 @@ def run(args):
             rgb_msg, depth_msg = self.latest
             self.latest = None
             info = self.camera_info
-            stamp = Time.from_msg(rgb_msg.header.stamp)
-            age = (self.get_clock().now() - stamp).nanoseconds / 1e9
-            if not 0 <= age <= 0.5:
+            rgb_stamp = Time.from_msg(rgb_msg.header.stamp)
+            stamp = Time.from_msg(depth_msg.header.stamp)
+            now = self.get_clock().now()
+            if (not all(0 <= (now-t).nanoseconds / 1e9 <= 0.5 for t in (rgb_stamp, stamp))
+                    or abs((rgb_stamp-stamp).nanoseconds)>40_000_000):
                 return
             frame = rgb_msg.header.frame_id
             if (not frame or info.header.frame_id != frame or depth_msg.header.frame_id != frame
@@ -132,7 +137,7 @@ def run(args):
                 # Validate calibration before any model call or map publication.
                 mask_points(depth, np.zeros(depth.shape, dtype=bool), info.k, rotation, translation)
                 rgb, depth = rectify_rgbd(rgb, depth, info.k, info.d)
-                header = Header(stamp=rgb_msg.header.stamp, frame_id=args.world_frame)
+                header = Header(stamp=depth_msg.header.stamp, frame_id=args.world_frame)
                 camera_pose = Odometry(header=header, child_frame_id=frame)
                 camera_pose.pose.pose.position.x, camera_pose.pose.pose.position.y, camera_pose.pose.pose.position.z = translation
                 camera_pose.pose.pose.orientation = q
@@ -141,13 +146,15 @@ def run(args):
                 valid_depth = np.isfinite(depth) & (depth >= 0.15) & (depth <= 4.9)
                 normalized = np.rint(np.where(valid_depth, depth, 0) / 4.99 * 65535).astype(np.uint16)
                 mapped = self.bridge.cv2_to_imgmsg(normalized, encoding='16UC1')
-                mapped.header = rgb_msg.header
-                self.pose.publish(camera_pose)
-                self.map_depth.publish(mapped)
+                mapped.header = depth_msg.header
+                if not args.external_map_publisher:
+                    self.pose.publish(camera_pose)
+                    self.map_depth.publish(mapped)
                 matches, audit = perception.detect(rgb)
                 self.frame_index += 1
                 (args.output / f'frame-{self.frame_index:06d}.json').write_text(json.dumps({
-                    'stamp_ns': stamp.nanoseconds, 'target': target.description, 'candidates': audit,
+                    'stamp_ns': stamp.nanoseconds, 'rgb_stamp_ns': rgb_stamp.nanoseconds,
+                    'target': target.description, 'candidates': audit,
                     'camera_translation': translation, 'camera_quaternion': [q.x, q.y, q.z, q.w]},
                     ensure_ascii=False, indent=2))
                 # Publish capture-time world coordinates only; never reinterpret

@@ -19,6 +19,8 @@ from rcl_interfaces.srv import GetParameters
 from std_msgs.msg import String
 from plan_env.msg import MultipleMasksWithConfidence
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
+from rclpy.duration import Duration
 from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,15 +54,22 @@ for name, key, value in [('vlm.detector.grounding_dino','GroundingDINOClient',De
     mod=ModuleType(name);setattr(mod,key,value);sys.modules[name]=mod
 from real_world_test_example.target_node import main
 main(['--target','靠窗的红色椅子','--detector-text','red chair','--run','--output',sys.argv[1],
-      '--rgb-topic','/test/real/rgb','--depth-topic','/test/real/depth','--info-topic','/test/real/info'])
+      '--rgb-topic','/test/real/rgb','--depth-topic','/test/real/depth','--info-topic','/test/real/info']+sys.argv[2:])
 '''
 
 
 class TestRealTargetNode(unittest.TestCase):
     def test_rgbd_tf_produces_full_target_matches_without_motion_publishers(self):
+        self.check_target(False)
+
+    def test_external_sensor_stream_owns_map_without_duplicate_publishers(self):
+        self.check_target(True)
+
+    def check_target(self, external):
         with tempfile.TemporaryDirectory(prefix='apexnav-target-ros-') as tmp:
             with open(Path(tmp) / 'child.log', 'w+') as log:
-                child = subprocess.Popen([sys.executable, '-c', CHILD, str(Path(tmp) / 'run')],
+                child = subprocess.Popen([sys.executable, '-c', CHILD, str(Path(tmp) / 'run')]
+                    + (['--external-map-publisher'] if external else []),
                     cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 rclpy.init()
                 node = rclpy.create_node('test_real_target_input')
@@ -82,12 +91,15 @@ class TestRealTargetNode(unittest.TestCase):
                     tf.sendTransform(pose)
                     bridge = CvBridge()
                     deadline = time.monotonic() + 25
+                    depth_stamps = set()
                     while not clouds and time.monotonic() < deadline:
                         self.assertIsNone(child.poll(), 'target node exited; see child log')
                         rgb = bridge.cv2_to_imgmsg(np.zeros((24, 32, 3), np.uint8), 'rgb8')
                         rgb.header.stamp, rgb.header.frame_id = node.get_clock().now().to_msg(), pose.child_frame_id
                         depth = bridge.cv2_to_imgmsg(np.full((24, 32), 1000, np.uint16), '16UC1')
-                        depth.header = rgb.header
+                        depth.header.frame_id = rgb.header.frame_id
+                        depth.header.stamp = (Time.from_msg(rgb.header.stamp)-Duration(seconds=.02)).to_msg()
+                        depth_stamps.add(Time.from_msg(depth.header.stamp).nanoseconds)
                         info = CameraInfo(header=rgb.header, width=32, height=24,
                             distortion_model='plumb_bob', d=[0.] * 5,
                             k=[20., 0., 16., 0., 20., 12., 0., 0., 1.])
@@ -98,6 +110,7 @@ class TestRealTargetNode(unittest.TestCase):
                         self.fail('No target clouds: ' + log.read()[-4000:])
                     self.assertEqual(len(clouds[0].point_clouds), 1)
                     self.assertEqual(clouds[0].header.frame_id, 'world')
+                    self.assertIn(Time.from_msg(clouds[0].header.stamp).nanoseconds, depth_stamps)
                     self.assertGreater(clouds[0].episode_token, 0)
                     self.assertEqual(list(clouds[0].label_indices), [0])
                     self.assertAlmostEqual(clouds[0].confidence_scores[0], .9, places=5)
@@ -106,7 +119,8 @@ class TestRealTargetNode(unittest.TestCase):
                     publishers = node.get_publisher_names_and_types_by_node('real_world_target', '/')
                     topics = {name for name, _ in publishers}
                     self.assertFalse(topics & {'/cmd_vel', '/planning/trajectory', '/move_base_simple/goal'})
-                    self.assertIn('/real_world/sensor_pose', topics)
+                    self.assertEqual('/real_world/sensor_pose' in topics, not external)
+                    self.assertEqual('/real_world/normalized_depth' in topics, not external)
                 finally:
                     node.destroy_node(); rclpy.shutdown()
                     if child.poll() is None:

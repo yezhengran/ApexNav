@@ -12,6 +12,7 @@ import secrets
 import signal
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -71,6 +72,7 @@ class Frames:
         self.latest = None
         self.error = None
         self.stop = threading.Event()
+        self.session_id = uuid.uuid4().hex
 
     def capture(self):
         started = False
@@ -81,6 +83,9 @@ class Frames:
                        if d.get_info(rs.camera_info.product_id).upper() == '0B3A']
             if len(devices) != 1:
                 raise RuntimeError('Expected exactly one D435i')
+            for sensor in devices[0].query_sensors():
+                if sensor.supports(rs.option.global_time_enabled):
+                    sensor.set_option(rs.option.global_time_enabled, 1)
             config = rs.config()
             config.enable_device(devices[0].get_info(rs.camera_info.serial_number))
             config.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, 30)
@@ -99,6 +104,8 @@ class Frames:
                 previous, previous_number = now, number
                 frames = align.process(frames)
                 color, raw = frames.get_color_frame(), frames.get_depth_frame()
+                global_time = (color.get_frame_timestamp_domain() == rs.timestamp_domain.global_time
+                               and raw.get_frame_timestamp_domain() == rs.timestamp_domain.global_time)
                 rgb = np.asanyarray(color.get_data()).copy()
                 depth = np.asanyarray(raw.get_data()).astype(np.float32) * scale
                 k = color.profile.as_video_stream_profile().get_intrinsics()
@@ -110,6 +117,9 @@ class Frames:
                 combined.save(encoded, format='JPEG', quality=85)
                 data = dict(jpeg=encoded.getvalue(), rgb=rgb, depth=depth, stamp=now,
                     wall_stamp=time.time(), frame_number=number,
+                    rgb_stamp=color.get_timestamp()/1000. if global_time else float('nan'),
+                    depth_stamp=raw.get_timestamp()/1000. if global_time else float('nan'),
+                    clock_domain='global_time' if global_time else 'unmapped_hardware_clock',
                     fps=(count-1)/(now-first) if now>first else 0.,
                     intrinsic=[k.fx, 0., k.ppx, 0., k.fy, k.ppy, 0., 0., 1.],
                     distortion=list(k.coeffs), width=k.width, height=k.height,
@@ -180,7 +190,11 @@ def handler(frames, token, port, target='桌子上的书包'):
                 else:
                     output = io.BytesIO()
                     np.savez(output, rgb=data['rgb'], depth=data['depth'], intrinsic=data['intrinsic'],
-                        distortion=data['distortion'], stamp=data['wall_stamp'], frame_number=data['frame_number'])
+                        distortion=data['distortion'], stamp=data['wall_stamp'], frame_number=data['frame_number'],
+                        schema_version=2, session_id=frames.session_id,
+                        rgb_stamp=data.get('rgb_stamp', float('nan')),
+                        depth_stamp=data.get('depth_stamp', float('nan')),
+                        clock_domain=data.get('clock_domain', 'unmapped_hardware_clock'))
                     self.reply(output.getvalue(), 'application/octet-stream')
             else:
                 self.reply(b'Not found', 'text/plain', 404)
