@@ -8,7 +8,7 @@
 | --- | ---: | --- | --- |
 | `unit/` | 20 | Qwen严格响应/费用/重试、prompt兼容、对象来源、复查/观测/比较状态、离线审计、批处理与有界恢复、实机有界移动、自由文本目标、相机预览与传感器时空接口 | API使用mock或本机loopback；预算、模拟输出在临时目录；不加载模型或执行导航 |
 | `cpp/` | 4 | 主/环带/备用观测几何、观测顺序、排序与候选池 | 临时编译纯逻辑断言，不替换安装或构建overlay |
-| `integration/` | 5 | 真实ROS节点参数/消息、mapper同步回执、Habitat相机动作兼容、实机目标RGB-D/TF、模拟传感器失联与规划入口 | 要求无活动评测；短时启动规划器并清理，不启动模型或正式导航 |
+| `integration/` | 6 | 真实ROS节点参数/消息、mapper同步回执、Habitat相机动作兼容、实机目标RGB-D/TF、模拟传感器失联、轨迹停止与规划入口 | 要求无活动评测；短时启动规划器并清理，不启动模型或正式导航 |
 | `fixtures/` | 1 | legacy/v1的48组提示词哈希 | 兼容基准，不能为让新测试通过而更新旧哈希 |
 
 统一使用`run.py`。加载器仅收集定义在当前模块的TestCase，避免导入的夹具类被再跑一遍；继承用例在不同配置子类上的检查仍保留。默认只运行unit，不会隐式启动ROS。
@@ -103,3 +103,21 @@ CAN 过滤与 netlink 查询；合成 HTTP/CAN 驱动实际 ROS 节点，验证�
 严格同戳、无运动输出、相机重启/CAN 失联终止、启动失败留证。
 目标节点集成用例另检查外部建图模式不创建重复发布器，以及点云保留深度时间。
 本轮 **287 项 unit、11 项 integration 通过**；未改 C++，复用已验证 overlay。
+
+随后按 Tracer Mini 用户手册加入物理参数与轨迹停止修复。新增
+`integration/test_physical_trajectory_stop.py`，用合成里程计检查实际 C++ 节点的
+停止锁定、转向/轨迹取消、失联与旧消息拒绝、异常指令、初始化转圈取消和 MPC 限速。
+速度只发布到 `/test/stop/velocity`，不启动 CAN；新增的连续 FSM 结束测试也只使用
+合成触发与空地图。此后集成测试需使用新 overlay：
+
+```bash
+docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
+  -e ROS_DOMAIN_ID=192 -e ROS_LOG_DIR=/tmp/apexnav-stop-tests \
+  apexnav-jazzy-egl bash -c \
+  'source /opt/ros/jazzy/setup.bash && source outputs/build/tracer-stop-20261207/install/setup.bash && /opt/apexnav_venv/bin/python tests/run.py integration'
+```
+
+新 overlay 仅构建 trajectory_manager、exploration_manager，依赖保留的
+`tracer-target-20261207` 四个包；不能删掉下层安装后只保留新目录。
+本轮20项整套集成及4个C++程序通过；最终执行器小修重建后，9项执行器和新增1项FSM结束
+用例再次通过，当前集成共21项。单元逻辑未再改动，保留前述287项通过记录。

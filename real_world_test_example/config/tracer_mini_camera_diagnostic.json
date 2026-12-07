@@ -1,0 +1,8 @@
+{
+  "parent_frame": "base_link",
+  "child_frame": "camera_color_optical_frame",
+  "translation_m": [-0.15, 0.0, 0.76],
+  "quaternion_xyzw": [-0.5356974120080976, 0.5426650148318045, -0.45449672314659867, 0.4604081809594916],
+  "diagnostic_only": true,
+  "source": "2026-12-07: height 0.76 m accepted by user; rear offset 0.15 m from user estimate; pitch/roll from static floor fit; forward yaw assumed, not calibrated. Diagnostic use only."
+}

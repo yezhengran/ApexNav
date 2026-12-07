@@ -124,6 +124,7 @@ void ExplorationFSMReal::FSMCallback()
       if (!fd_->have_finished_) {
         fd_->have_finished_ = true;
         clearVisMarker();
+        stop_pub_->publish(std_msgs::msg::Empty());
         // Signal habitat to stop
         std_msgs::msg::Int32 action_msg;
         action_msg.data = 0;  // ACTION::STOP

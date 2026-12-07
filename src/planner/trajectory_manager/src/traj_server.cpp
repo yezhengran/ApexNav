@@ -12,6 +12,9 @@
 
 #include <chrono>
 #include <functional>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 using namespace std;
 using namespace Eigen;
@@ -25,6 +28,12 @@ public:
     have_odom_ = false;
     has_target_angle_ = false;
     target_yaw_ = 0.0;
+    this->declare_parameter("physical_mode", false);
+    this->declare_parameter("odom_timeout_s", 0.25);
+    this->declare_parameter("rotation_timeout_s", 30.0);
+    physical_mode_ = this->get_parameter("physical_mode").as_bool();
+    odom_timeout_ = this->get_parameter("odom_timeout_s").as_double();
+    rotation_timeout_ = this->get_parameter("rotation_timeout_s").as_double();
 
     // Declare parameters
     if (!this->has_parameter("need_init")) {
@@ -48,13 +57,20 @@ public:
     max_correction_omega_ = this->get_parameter("max_correction_omega").as_double();
     mpc_N_ = this->get_parameter("mpc.predict_steps").as_int();
     mpc_dt_ = this->get_parameter("mpc.dt").as_double();
+    if (physical_mode_ && (need_init || this->get_parameter("use_sim_time").as_bool() ||
+        !std::isfinite(odom_timeout_) || odom_timeout_ <= 0 || odom_timeout_ > 0.25 ||
+        !std::isfinite(rotation_timeout_) || rotation_timeout_ <= 0 || rotation_timeout_ > 30 ||
+        !std::isfinite(max_correction_vel_) || max_correction_vel_ <= 0 || max_correction_vel_ > 0.1 ||
+        !std::isfinite(max_correction_omega_) || max_correction_omega_ <= 0 || max_correction_omega_ > 0.2)) {
+      throw std::invalid_argument("Physical mode requires wall clock, no init rotation, and bounded limits");
+    }
 
     // Create subscriptions
     traj_sub_ = this->create_subscription<trajectory_manager::msg::PolyTraj>(
         "trajectory", 10,
         std::bind(&TrajectoryServer::polyTrajCallback, this, std::placeholders::_1));
     odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
-        "odometry", 10,
+        "odometry", physical_mode_ ? 1 : 10,
         std::bind(&TrajectoryServer::odometryCallback, this, std::placeholders::_1));
     stop_sub_ = this->create_subscription<std_msgs::msg::Empty>(
         "/traj_server/stop", 10,
@@ -80,8 +96,9 @@ public:
 
   void initMPC()
   {
-    if (mpc_N_ <= 0 || mpc_dt_ <= 0.0) {
+    if (mpc_N_ <= 0 || mpc_N_ >= 500 || !std::isfinite(mpc_dt_) || mpc_dt_ <= 0.0) {
       RCLCPP_ERROR(this->get_logger(), "[traj_server] Wrong MPC parameters!");
+      if (physical_mode_) throw std::invalid_argument("Invalid physical MPC configuration");
       return;
     }
     mpc_controller_.reset(new MPC);
@@ -148,13 +165,26 @@ public:
 
   void polyTrajCallback(const trajectory_manager::msg::PolyTraj::SharedPtr msg)
   {
+    if (physical_mode_ && (stop_latched_ || !odometryFresh())) {
+      stopAll("Trajectory received without fresh odometry");
+      return;
+    }
     if (msg->order != 7) {
       RCLCPP_ERROR(this->get_logger(), "[traj_server] Only support trajectory order equals 7 now!");
+      if (physical_mode_) stopAll("Invalid trajectory order");
       return;
     }
 
-    if (msg->duration.size() * (msg->order + 1) != msg->coef_x.size()) {
+    const auto count = msg->duration.size() * 8;
+    const auto finite = [](const auto& values) {
+      return std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); });
+    };
+    if (count == 0 || count != msg->coef_x.size() || count != msg->coef_y.size() ||
+        count != msg->coef_z.size() || !finite(msg->coef_x) || !finite(msg->coef_y) ||
+        !finite(msg->coef_z) || !std::all_of(msg->duration.begin(), msg->duration.end(),
+            [](double v) { return std::isfinite(v) && v > 0; })) {
       RCLCPP_ERROR(this->get_logger(), "[traj_server] WRONG trajectory parameters, ");
+      if (physical_mode_) stopAll("Invalid trajectory");
       return;
     }
 
@@ -189,6 +219,26 @@ public:
 
   void odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
   {
+    if (physical_mode_) {
+      const auto& p = msg->pose.pose.position;
+      const auto& q = msg->pose.pose.orientation;
+      const auto& v = msg->twist.twist.linear;
+      const auto& w = msg->twist.twist.angular;
+      const double values[] = {p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z};
+      const double norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+      const double age = (this->now() - rclcpp::Time(msg->header.stamp)).seconds();
+      if (msg->header.frame_id != "world" || msg->child_frame_id != "base_link" ||
+          !std::all_of(std::begin(values), std::end(values), [](double v) { return std::isfinite(v); }) ||
+          std::abs(norm - 1.0) > 0.01 || age < 0 || age > odom_timeout_) {
+        if (!stop_latched_) RCLCPP_WARN(this->get_logger(),
+            "[traj_server] Invalid odom: age=%.3f, quaternion norm squared=%.4f, frames=%s/%s",
+            age, norm, msg->header.frame_id.c_str(), msg->child_frame_id.c_str());
+        stopAll("Invalid or stale odometry");
+        return;
+      }
+      odom_stamp_ = rclcpp::Time(msg->header.stamp);
+      odom_received_ = std::chrono::steady_clock::now();
+    }
     odom_pos_(0) = msg->pose.pose.position.x;
     odom_pos_(1) = msg->pose.pose.position.y;
     odom_pos_(2) = msg->pose.pose.position.z;
@@ -213,14 +263,15 @@ public:
   void stopCallback(const std_msgs::msg::Empty::SharedPtr msg)
   {
     (void)msg;
-    // Immediate emergency stop
-    rclcpp::Time time_now = this->get_clock()->now();
-    double t_stop = (time_now - start_time_).seconds();
-    traj_duration_ = min(t_stop, traj_duration_);
+    stopAll("Stop request");
   }
 
   void targetAngleCallback(const std_msgs::msg::Float32::SharedPtr msg)
   {
+    if (!std::isfinite(msg->data) || (physical_mode_ && (stop_latched_ || !odometryFresh()))) {
+      stopAll("Invalid rotation request or missing odometry");
+      return;
+    }
     target_yaw_ = msg->data;
     has_target_angle_ = true;
     rotation_start_time_ = this->get_clock()->now();
@@ -237,6 +288,16 @@ public:
 
   void cmdCallBack()
   {
+    if (physical_mode_) {
+      if (stop_latched_) {
+        vel_cmd_pub_->publish(geometry_msgs::msg::Twist());
+        return;
+      }
+      if (!odometryFresh()) {
+        if (have_odom_ || receive_traj_ || has_target_angle_) stopAll("Odometry timeout");
+        return;
+      }
+    }
     // Check for rotate-to-target-angle task
     if (has_target_angle_) {
       executeRotationToTarget();
@@ -293,7 +354,7 @@ public:
     twist_msg.angular.x = 0.0;
     twist_msg.angular.y = 0.0;
     twist_msg.angular.z = cmd(1);
-    vel_cmd_pub_->publish(twist_msg);
+    if (!publishVelocity(twist_msg)) return;
 
     // Publish current desired pose
     geometry_msgs::msg::Pose desire_pose;
@@ -318,6 +379,10 @@ public:
   void executeRotationToTarget()
   {
     if (!have_odom_) {
+      return;
+    }
+    if (physical_mode_ && (this->now() - rotation_start_time_).seconds() > rotation_timeout_) {
+      stopAll("Rotation timeout");
       return;
     }
 
@@ -357,7 +422,7 @@ public:
     twist_msg.angular.x = 0.0;
     twist_msg.angular.y = 0.0;
     twist_msg.angular.z = angular_velocity;
-    vel_cmd_pub_->publish(twist_msg);
+    publishVelocity(twist_msg);
 
     // Log debug info
     double elapsed_rotation_time = (this->get_clock()->now() - rotation_start_time_).seconds();
@@ -403,6 +468,50 @@ public:
   }
 
 private:
+  bool odometryFresh() const
+  {
+    if (!have_odom_) return false;
+    const double received_age = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - odom_received_).count();
+    const double stamp_age = (this->get_clock()->now() - odom_stamp_).seconds();
+    return received_age >= 0 && received_age <= odom_timeout_ && stamp_age >= 0 && stamp_age <= odom_timeout_;
+  }
+
+  void stopAll(const char* reason)
+  {
+    const bool already_stopped = stop_latched_;
+    receive_traj_ = false;
+    has_target_angle_ = false;
+    need_init_ = false;
+    init_rotation_started_ = false;
+    init_state_ = 2;
+    traj_.reset();
+    traj_duration_ = 0.0;
+    if (init_cmd_timer_) init_cmd_timer_->cancel();
+    if (physical_mode_) stop_latched_ = true;  // New session required; queued commands cannot resume motion.
+    vel_cmd_pub_->publish(geometry_msgs::msg::Twist());
+    if (!already_stopped) RCLCPP_WARN(this->get_logger(), "[traj_server] Stopped: %s", reason);
+  }
+
+  bool publishVelocity(geometry_msgs::msg::Twist command)
+  {
+    if (physical_mode_) {
+      if (stop_latched_ || !odometryFresh() || !std::isfinite(command.linear.x) ||
+          !std::isfinite(command.angular.z)) {
+        stopAll("Invalid command or odometry timeout");
+        return false;
+      }
+      command.linear.x = std::clamp(command.linear.x, 0.0, max_correction_vel_);
+      command.angular.z = std::clamp(command.angular.z, -max_correction_omega_, max_correction_omega_);
+    }
+    vel_cmd_pub_->publish(command);
+    return true;
+  }
+
+  bool physical_mode_ = false, stop_latched_ = false;
+  double odom_timeout_, rotation_timeout_;
+  std::chrono::steady_clock::time_point odom_received_;
+  rclcpp::Time odom_stamp_{0, 0, RCL_ROS_TIME};
   rclcpp::Subscription<trajectory_manager::msg::PolyTraj>::SharedPtr traj_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr stop_sub_;
@@ -420,8 +529,8 @@ private:
   // Trajectory Data
   std::unique_ptr<Trajectory<7, 3>> traj_;
   rclcpp::Time start_time_;
-  double traj_duration_;
-  int traj_id_;
+  double traj_duration_ = 0.0;
+  int traj_id_ = 0;
   bool receive_traj_;
 
   bool use_mpc_ = true;

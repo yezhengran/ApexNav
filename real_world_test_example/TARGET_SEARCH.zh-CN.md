@@ -32,7 +32,7 @@ python3 -m real_world_test_example.target_node --target 'a blue mug on the woode
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-source outputs/build/tracer-target-20261207/install/setup.bash
+source outputs/build/tracer-stop-20261207/install/setup.bash
 
 /opt/apexnav_venv/bin/python -m real_world_test_example.target_node \
   --target '靠窗的红色椅子，带黑色扶手' \
@@ -79,6 +79,27 @@ ros2 launch exploration_manager target_search_planner.launch.py \
 ```
 
 这里的 `/localization/odom` 是接口示例，须替换为实际的 `world` 坐标系机器人定位输出；不能拿相机位姿冒充底盘位姿。此 launch 只启动规划器与 TSP 服务，等待既有触发接口，不启动轨迹执行器/CAN 节点。若已有其他执行器订阅 `/planning/trajectory`，仍应按完整控制链理解其作用。
+
+实机 launch 默认加载 `exploration_manager/config/tracer_mini.yaml`：裸底盘尺寸来自用户手册，
+初始规划限速 0.03 m/s，膨胀 0.35 m，高度过滤 0.03–1.1 m。可通过
+`platform_parameters:=/绝对路径/安装后整机参数.yaml` 覆盖；笔记本/支架外伸需扩大外廓。
+这是待实机地图复核的初始配置，不是已完成避障验证。普通 `algorithm_traj.launch.py`
+不传平台文件时仍使用原参数，仿真默认不套用 Tracer Mini 外廓。
+
+## 轨迹输出与停止
+
+`tracer_trajectory.launch.py` 是单独的实机轨迹输出入口，默认输出到
+`/tracer/requested_velocity`，不是已接通 CAN 的整机启动命令。它要求新鲜的
+`world`/`base_link` 里程计，关闭自动初始化转圈，限制 0.03 m/s、0.1 rad/s。
+普通旧 `exploration_traj.launch.py` 不提供本次实机保护配置，不应作为实机入口。
+
+实机模式的停止、里程计失联/无效和转向超时会清空轨迹与转向任务、持续发布零速并锁定，
+必须重启任务进程后才能接收新运动；恢复里程计或迟到命令不会自行解除。
+连续 FSM 结束时也发布 `/traj_server/stop`。这些机制已用合成 ROS 消息验证，
+但 ROS 零速输出不等于电机已经停稳：仍需独立有界 CAN 执行器、命令/反馈失联保护和实机停车验收。
+
+新 overlay `outputs/build/tracer-stop-20261207/install/` 构建了 trajectory_manager 与
+exploration_manager，依赖原 `tracer-target-20261207` 的另外四包，二者均需保留。
 
 **当前实现范围**：完成自由文本目标、真实 RGB-D 适配、连续规划入口及禁用按步数兜底。连续 FSM 尚未移植仿真最终版完整的 C2 Top5/环带主动复查链；此接口在感知阶段执行完整描述核验。定位、外参、地图高度过滤、相机视场和底盘控制闭环仍需实测配置。当前感知同步调用模型，吞吐受服务延迟影响，尚未验收为实时动态避障链。
 

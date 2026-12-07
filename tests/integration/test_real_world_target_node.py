@@ -12,11 +12,11 @@ import unittest
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, PoseStamped
 from sensor_msgs.msg import Image, CameraInfo, PointCloud2
 from nav_msgs.msg import Odometry
 from rcl_interfaces.srv import GetParameters
-from std_msgs.msg import String
+from std_msgs.msg import String, Float64, Empty, Int32
 from plan_env.msg import MultipleMasksWithConfidence
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
@@ -59,6 +59,40 @@ main(['--target','靠窗的红色椅子','--detector-text','red chair','--run','
 
 
 class TestRealTargetNode(unittest.TestCase):
+    def test_physical_fsm_finish_publishes_stop_without_an_executor(self):
+        with tempfile.TemporaryDirectory(prefix='apexnav-real-finish-') as tmp:
+            with (Path(tmp)/'planner.log').open('w+') as log:
+                child = subprocess.Popen(['ros2', 'launch', 'exploration_manager',
+                    'target_search_planner.launch.py', 'odom_topic:=/test/finish/odom',
+                    'fx:=20.0', 'fy:=20.0', 'cx:=16.0', 'cy:=12.0'],
+                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                rclpy.init(); node=rclpy.create_node('test_physical_finish')
+                try:
+                    stops, states = [], []
+                    node.create_subscription(Empty, '/traj_server/stop', stops.append, 10)
+                    node.create_subscription(Int32, '/ros/state', lambda msg: states.append(msg.data), 10)
+                    odom_pub=node.create_publisher(Odometry, '/test/finish/odom', 10)
+                    confidence=node.create_publisher(Float64, '/detector/confidence_threshold', 10)
+                    trigger=node.create_publisher(PoseStamped, '/move_base_simple/goal', 10)
+                    deadline=time.monotonic()+15
+                    while not stops and time.monotonic()<deadline:
+                        self.assertIsNone(child.poll())
+                        msg=Odometry(); msg.header.stamp=node.get_clock().now().to_msg()
+                        msg.header.frame_id='world'; msg.child_frame_id='base_link'
+                        msg.pose.pose.orientation.w=1.; odom_pub.publish(msg)
+                        confidence.publish(Float64(data=.5))
+                        if 1 in states: trigger.publish(PoseStamped())
+                        rclpy.spin_once(node, timeout_sec=.05)
+                    log.flush(); log.seek(0)
+                    self.assertTrue(stops, log.read()[-4000:])
+                    self.assertIn(1, states)  # WAIT_TRIGGER reached before an explicit synthetic trigger.
+                    self.assertNotIn('trajectory_server_node', node.get_node_names())
+                finally:
+                    node.destroy_node(); rclpy.shutdown()
+                    if child.poll() is None: os.killpg(child.pid, signal.SIGINT)
+                    try: child.wait(timeout=10)
+                    except subprocess.TimeoutExpired: os.killpg(child.pid, signal.SIGKILL); child.wait()
+
     def test_rgbd_tf_produces_full_target_matches_without_motion_publishers(self):
         self.check_target(False)
 
@@ -145,11 +179,14 @@ class TestRealTargetNode(unittest.TestCase):
                         log.flush(); log.seek(0)
                         self.fail('Planner unavailable: ' + log.read()[-4000:])
                     future = client.call_async(GetParameters.Request(
-                        names=['is_real_world', 'map_ros/fx', 'map_ros/fy', 'map_ros/cx', 'map_ros/cy']))
+                        names=['is_real_world', 'map_ros/fx', 'map_ros/fy', 'map_ros/cx', 'map_ros/cy',
+                               'kino_astar.length', 'kino_astar.width', 'optimizer.max_vel',
+                               'sdf_map.obstacles_inflation', 'map_ros/filter_min_height']))
                     rclpy.spin_until_future_complete(node, future, timeout_sec=10.)
                     values = future.result().values
                     self.assertTrue(values[0].bool_value)
-                    self.assertEqual([v.double_value for v in values[1:]], [20., 20., 16., 12.])
+                    self.assertEqual([v.double_value for v in values[1:5]], [20., 20., 16., 12.])
+                    self.assertEqual([v.double_value for v in values[5:]], [.4275, .416, .03, .35, .03])
                     topics = {name for name, _ in node.get_subscriber_names_and_types_by_node('exploration_node', '/')}
                     self.assertTrue({'/test/localization', '/real_world/sensor_pose',
                                      '/real_world/normalized_depth'} <= topics)

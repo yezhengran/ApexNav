@@ -34,6 +34,7 @@ def generate_launch_description():
     planning_param_file = os.path.join(
         trajectory_manager_share, 'config', 'planning_param.yaml'
     )
+    platform_parameters_arg = DeclareLaunchArgument('platform_parameters_', default_value=planning_param_file)
 
     # Calculate perception angles
     left_angle = 30 * math.pi / 180.0
@@ -116,7 +117,8 @@ def generate_launch_description():
                 # A* path searching
                 'astar.lambda_heu': 1.0,
                 'astar.resolution_astar': 0.1,
-            }
+            },
+            LaunchConfiguration('platform_parameters_'),
         ],
         remappings=[
             ('/odom_world', LaunchConfiguration('odometry_topic_')),
@@ -148,6 +150,7 @@ def generate_launch_description():
         fx_arg,
         fy_arg,
         is_real_world_arg,
+        platform_parameters_arg,
         # Nodes
         exploration_node,
         tsp_solver_node,

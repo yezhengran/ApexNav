@@ -1,0 +1,33 @@
+# Tracer Mini stock chassis: user-supplied manual, sections 1.2 and 6.1.
+# This is an initial physical profile, not an autonomous-navigation acceptance.
+# Include protruding laptop/support parts in length/width before physical use.
+/**:
+  ros__parameters:
+    length: 0.4275
+    width: 0.416
+    height: 0.194
+    wheel_base: 0.269
+    max_vel: 0.03
+    max_acc: 0.05
+    max_domega: 0.1
+    zoom_omega: 0.25
+    kino_astar:
+      length: 0.4275
+      width: 0.416
+      height: 0.194
+      wheel_base: 0.269
+      max_vel: 0.03
+      max_acc: 0.05
+    optimizer:
+      wheel_base: 0.269
+      max_vel: 0.03
+      max_acc: 0.05
+      max_domega: 0.1
+      zoom_omega: 0.25
+    # Circumscribed stock radius ~0.298 m + 0.05 m margin, rounded up.
+    sdf_map.obstacles_inflation: 0.35
+    # Ground at z=0; include low obstacles and the camera/laptop support height.
+    # Thin-object rejection and near-ground blind area still need validation.
+    map_ros/filter_min_height: 0.03
+    map_ros/filter_max_height: 1.1
+    map_ros/virtual_ground_height: -0.10
