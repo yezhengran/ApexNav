@@ -6,7 +6,7 @@
 
 | 分组 | 文件数 | 覆盖 | 运行影响 |
 | --- | ---: | --- | --- |
-| `unit/` | 18 | Qwen严格响应/费用/重试、prompt兼容、对象来源、复查/观测/比较状态、离线审计、批处理与有界恢复、实机有界移动及自由文本目标 | API使用mock或本机loopback；预算、模拟输出在临时目录；不加载模型或执行导航 |
+| `unit/` | 19 | Qwen严格响应/费用/重试、prompt兼容、对象来源、复查/观测/比较状态、离线审计、批处理与有界恢复、实机有界移动、自由文本目标及相机预览 | API使用mock或本机loopback；预算、模拟输出在临时目录；不加载模型或执行导航 |
 | `cpp/` | 4 | 主/环带/备用观测几何、观测顺序、排序与候选池 | 临时编译纯逻辑断言，不替换安装或构建overlay |
 | `integration/` | 4 | 真实ROS节点参数/消息、mapper同步回执、Habitat相机动作兼容、实机目标RGB-D/TF与规划入口 | 要求无活动评测；短时启动规划器并清理，不启动模型或正式导航 |
 | `fixtures/` | 1 | legacy/v1的48组提示词哈希 | 兼容基准，不能为让新测试通过而更新旧哈希 |
@@ -90,3 +90,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.unit.test_tracer_move_10cm -
 - 如新增了公共测试支持函数，再提取到独立helper；当前以少量夹具导入复用，不为每个历史版本增加新运行入口。
 - C++逻辑改动后既要测试，也要重新构建独立overlay，不能仅因旧二进制集成测试通过就认为新源码已验证。
 - 仓库源码摘要会统计测试文件，路径迁移也会改变摘要；本次整理不改变历史provenance，不允许恢复旧冻结控制器。
+
+`unit/test_rgbd_viewer.py` 用合成图像和临时本机 HTTP 端口检查成对快照、过期/错误帧拒绝、停止令牌、页面目标转义和缺驱动错误反馈；不打开真实相机或 CAN，也不发送外部请求。可与运动检查一同运行：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python -m unittest tests.unit.test_rgbd_viewer tests.unit.test_tracer_move_10cm -v
+```

@@ -8,7 +8,7 @@
 
 - AgileX Tracer Mini；CAN_H 接黄线、CAN_L 接蓝线。
 - USB-CAN：`1d50:606f`、`gs_usb`、`can0`、500 kbit/s；普通用户已能创建并绑定 SocketCAN socket。
-- D435i：`8086:0b3a`、USB 5000M；RGB/深度 640×480、约 30 fps，150 帧采样无跳号或重复。相机约离地 1 m，朝前有偏差，安装外参尚未标定；画面向上偏、地面覆盖不足。
+- D435i：`8086:0b3a`、USB 5000M；RGB/深度 640×480、约 30 fps，150 帧采样无跳号或重复。用户后来已调低并固定相机，近处地面覆盖有所改善；名义高度约 1 m 与地面拟合约 0.76 m 不同，安装外参尚未正式标定。已提供[实时预览](RGBD_PREVIEW.zh-CN.md)并完成[书包感知与 10 cm 联合测试](../docs/experiments/2026-12-07-rgbd-backpack-validation.zh-CN.md)。
 - 主机 ROS 为 Humble；既有仿真容器仍保留 Jazzy。本入口只用 Python 标准库，不依赖 ROS。
 
 ## 一次输入 sudo，后续普通用户运行
