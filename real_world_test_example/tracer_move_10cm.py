@@ -140,6 +140,8 @@ def validate_interface(info):
 
 
 class CanIO:
+    feedback_type = Feedback
+
     def __init__(self):
         self.sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         try:
@@ -147,24 +149,28 @@ class CanIO:
             # Linux SO_TIMESTAMPNS_OLD: signed native time_t pair on this 64-bit host.
             self.sock.setsockopt(socket.SOL_SOCKET, 35, 1)
             self.sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_RECV_OWN_MSGS, 0)
-            self.sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_ERR_FILTER,
+            self.sock.setsockopt(socket.SOL_CAN_RAW, getattr(socket, 'CAN_RAW_ERR_FILTER', 2),
                                  struct.pack('=I', 0x1FFFFFFF))
             self.sock.bind(('can0',))
             self.sock.setblocking(False)
         except BaseException:
             self.sock.close()
             raise
-        self.feedback = Feedback()
+        self.feedback = self.feedback_type()
         self.events = []
         self.cancelled = False
 
-    def send(self, can_id, payload):
+    @staticmethod
+    def validate_outgoing(can_id, payload):
         if can_id == 0x111:
             speed, angular, lateral, steering = struct.unpack('>hhhh', payload)
             if payload != motion_payload(speed) or angular or lateral or steering:
                 raise StopProbe('Disallowed motion frame')
         elif can_id != 0x421 or payload != bytes([1]) + bytes(7):
             raise StopProbe('Disallowed control frame')
+
+    def send(self, can_id, payload):
+        self.validate_outgoing(can_id, payload)
         packet = WIRE.pack(can_id, len(payload), payload)
         if self.sock.send(packet) != WIRE.size:
             raise StopProbe('Incomplete CAN transmission')

@@ -98,6 +98,11 @@ ros2 launch exploration_manager target_search_planner.launch.py \
 连续 FSM 结束时也发布 `/traj_server/stop`。这些机制已用合成 ROS 消息验证，
 但 ROS 零速输出不等于电机已经停稳：仍需独立有界 CAN 执行器、命令/反馈失联保护和实机停车验收。
 
+接入连续速度前，先用 `tracer_turn_10deg.py` 的独立有界动作核对转向协议：
+最高0.1rad/s、约10°、运动阶段最多4s，双反馈估计及停车检查，见
+[底盘说明](TRACER_MINI.zh-CN.md#单次小角度转向验证)。默认离线，实测前须本次现场准备确认。
+该程序不订阅 `/tracer/requested_velocity`，不构成完整ROS→CAN导航执行器。
+
 新 overlay `outputs/build/tracer-stop-20261207/install/` 构建了 trajectory_manager 与
 exploration_manager，依赖原 `tracer-target-20261207` 的另外四包，二者均需保留。
 

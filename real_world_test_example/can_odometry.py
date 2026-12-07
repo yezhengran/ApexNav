@@ -9,7 +9,6 @@ import struct
 import threading
 import time
 
-from .sensor_geometry import WheelOdometry
 from .tracer_move_10cm import validate_interface
 
 WIRE = struct.Struct('=IB3x8s')
@@ -64,6 +63,8 @@ def interface_info():
 
 class ReceiveOnlyOdometry:
     def __init__(self):
+        # Interface inspection is also used by stdlib-only motion probes.
+        from .sensor_geometry import WheelOdometry
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.ready = threading.Event()

@@ -82,7 +82,8 @@ class TestRgbdViewer(unittest.TestCase):
         self.rejected(403, '/stop', method='POST')
         self.assertFalse(self.frames.stop.is_set())
         self.get('/stop', method='POST', headers={'X-Preview-Token': 'test-token'})
-        self.assertTrue(self.frames.stop.is_set())
+        # The handler sets the event just after writing the HTTP response.
+        self.assertTrue(self.frames.stop.wait(.5))
 
     def test_target_label_is_escaped(self):
         page = self.get('/').decode()
