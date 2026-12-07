@@ -61,6 +61,14 @@ docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
 
 ## 后续维护
 
+Tracer Mini 接口与有界移动脚本的离线测试可直接在主机运行：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.unit.test_tracer_move_10cm -v
+```
+
+这些测试模拟 CAN 与时间，不连接底盘、不配置系统服务、不调用 sudo。
+
 - 新Python测试放相应分组、命名`test_*.py`；新纯C++断言放`cpp/test_*.cpp`。不要把正式评测或付费Qwen请求放进unit。
 - 夹具可复用；不为缩减文件数删除仍被最终版继承的功能检查。不同阶段policy/开关是兼容合同，应保留正反例。
 - 如新增了公共测试支持函数，再提取到独立helper；当前以少量夹具导入复用，不为每个历史版本增加新运行入口。

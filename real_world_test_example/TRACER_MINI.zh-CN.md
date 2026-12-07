@@ -1,0 +1,80 @@
+# Tracer Mini 实机接入
+
+这是独立的接口验证入口；尚未把 Q8-C2-semantic-v2 接入实机导航。原 Habitat、ROS2 Jazzy 容器与 Qwen 配置保留。
+
+## 已确认硬件
+
+- AgileX Tracer Mini；CAN_H 接黄线、CAN_L 接蓝线。
+- USB-CAN：`1d50:606f`、`gs_usb`、`can0`、500 kbit/s；普通用户已能创建并绑定 SocketCAN socket。
+- D435i：`8086:0b3a`、USB 5000M；RGB/深度 640×480、约 30 fps，150 帧采样无跳号或重复。相机约离地 1 m，朝前有偏差，安装外参尚未标定；画面向上偏、地面覆盖不足。
+- 主机 ROS 为 Humble；既有仿真容器仍保留 Jazzy。本入口只用 Python 标准库，不依赖 ROS。
+
+## 一次输入 sudo，后续普通用户运行
+
+管理员权限只用于配置网络接口。安装下面的固定用途服务后，开机或重新插入**同一只适配器且接口仍叫 can0**时，会自动配置 500 kbit/s、普通模式、禁用 bus-off 自动重启。后续收发 CAN 和本页的测试程序均使用普通用户，无需保存密码或更改 sudoers。
+
+先只读预览匹配的适配器和待安装路径：
+
+```bash
+/usr/bin/python3 -I /home/yezhengran/My_projects/ApexNav/real_world_test_example/can0_autosetup.py
+```
+
+在**本机终端**运行一次，并在终端输入 sudo 密码：
+
+```bash
+sudo /usr/bin/python3 -I /home/yezhengran/My_projects/ApexNav/real_world_test_example/can0_autosetup.py --install
+```
+
+安装器从实际 USB 设备读取序列号，安装 root 所有、普通用户不可写的三个文件：
+
+- `/usr/local/libexec/apexnav-can0-setup.py`：核对 USB 型号、驱动、序列号，只配置固定接口。
+- `/etc/systemd/system/apexnav-can0.service`：一次性执行配置，权限限制为 `CAP_NET_ADMIN`，不启动运动程序。
+- `/etc/udev/rules.d/80-apexnav-can0.rules`：匹配 `can0`、USB 型号和序列号，设备插入时请求上述服务。
+
+已有同名且内容不同的配置不会被覆盖。已经正确 UP 的接口不重置；UP 但参数不符或故障的接口会拒绝修改，以免中断运行中的控制器。服务不会创建 CAN 数据 socket、发送运动帧或自动运行测试；普通 CAN 模式会参与总线 ACK。
+
+安装后检查（不需要 sudo）：
+
+```bash
+systemctl status apexnav-can0.service --no-pager
+ip -details link show can0
+journalctl -u apexnav-can0.service -n 30 --no-pager
+```
+
+预期服务 `active (exited)`、接口 `UP / ERROR-ACTIVE`、500000 bit/s、没有 `LISTEN-ONLY`。重插和重启需要实际验收，不能仅根据安装成功宣称验证过。若手动关闭接口、发生 bus-off、改变接口名或更换适配器，应先诊断；服务不自动反复复位接口。修改系统配置、更新/卸载服务仍可能需要 sudo，这不是无限期的通用 root 授权。
+
+停止实验并关闭底盘电源后，如需撤销自动配置，在本机执行：
+
+```bash
+sudo /bin/sh -c 'systemctl stop apexnav-can0.service && rm /etc/udev/rules.d/80-apexnav-can0.rules /etc/systemd/system/apexnav-can0.service /usr/local/libexec/apexnav-can0-setup.py && udevadm control --reload-rules && systemctl daemon-reload && ip link set can0 down'
+```
+
+## 本次 10 cm 验证
+
+用户已授权现场有人看护、可操作主电源的单次 10 cm 前进实验，无专用急停。`AGENTS.md` 已按要求移除“必须先验证专用急停”的条件；保留接口、限速、反馈和停止检查。不能用人手阻挡底盘代替断电。
+
+默认只显示离线计划，不打开 CAN：
+
+```bash
+python3 /home/yezhengran/My_projects/ApexNav/real_world_test_example/tracer_move_10cm.py
+```
+
+执行入口（每次使用新的本地输出目录）：
+
+```bash
+python3 /home/yezhengran/My_projects/ApexNav/real_world_test_example/tracer_move_10cm.py \
+  --execute --output /home/yezhengran/My_projects/ApexNav/experiment_notes/tracer-mini-bringup-20261207/move-10cm-01
+```
+
+程序先纯接收 3 秒，要求系统状态 `0x211`、速度 `0x221`、轮里程 `0x311` 均正常、新鲜且静止。然后保持零速 1 秒并确认 CAN 控制模式。前进最高 0.03 m/s，70 mm 和 90 mm 后分别降到 0.015、0.008 m/s，以左右轮平均增量达到 100 mm 为目标；运动阶段总时限 8 秒，不自动重试。
+
+缺帧超过 250 ms、异常帧、其他控制发送者、反向、轮间差异、速度异常、里程跳变、无进展、控制循环延迟或取消操作会终止运动。结束时连续发送零速 1 秒，并检查至少 0.3 秒静止反馈。成功报告必须包含停止验证；程序被强制杀死、系统失效或线缆断开时软件停车不保证送达，现场可直接关闭主电源。
+
+记录保存脚本 SHA256、初始接口、全部收发帧、轮里程与停车结果。100 mm 是轮里程估计，地面实际距离需要现场尺量；打滑、轮径误差不在软件测试中验证。固件的通信超时停车行为尚未在这台机器上独立验收。测试不使用相机或雷达避障，也不会启动 MPC/ROS 导航。
+
+## 协议依据
+
+- [AgileX 官方协议定义](https://github.com/agilexrobotics/ugv_sdk/blob/main/src/protocol_v2/agilex_protocol_v2.h)：CAN ID、字段和字节序。
+- [官方协议编解码](https://github.com/agilexrobotics/ugv_sdk/blob/main/src/protocol_v2/agilex_msg_parser_v2.c)：运动速度 m/s × 1000，有符号 16 位、大端序；30 mm/s 对应 `0x111 / 001e000000000000`。
+- [Tracer Mini 手册镜像](https://manuals.plus/m/d74df123e186381a163d5886bdc074659c4b6b281f1ee1203f623ff03fc12a49)：表 3.1、3.4、3.9 的状态、控制与轮里程定义。
+- [Linux SocketCAN](https://www.kernel.org/doc/html/latest/networking/can.html) 与 [systemd 设备事件](https://www.freedesktop.org/software/systemd/man/latest/systemd.device.html)：接口配置、设备上线时启动固定服务。

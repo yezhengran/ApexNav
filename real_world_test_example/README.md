@@ -1,5 +1,8 @@
 # ApexNav Real-world Test Example
 
+Tracer Mini 实机首次接线、CAN 一次安装配置及 10 cm 有界测试，见
+[Tracer Mini 实机接入](TRACER_MINI.zh-CN.md)。下方原示例仍是 Habitat 连续控制入口。
+
 This release contains trajectory-generation and MPC control code. Using the supplied scripts, you can perform a real-world test within the Habitat simulator, and the implementation is readily portable to a physical mobile robot.
 
 ## Dependencies
