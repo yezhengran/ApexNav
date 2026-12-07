@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import math
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,10 +16,24 @@ from tests.unit.test_tracer_move_10cm import Clock
 from tests.unit.test_tracer_turn_10deg import FakeCan, feedback
 
 
+class FakeScanCan(FakeCan):
+    def __init__(self, clock, fault=None):
+        super().__init__(clock, fault, 'right-left')
+        self.feedback=scan.ScanFeedback()
+
+    def send(self, ident, payload):
+        scan.ScanCanIO.validate_outgoing(ident,payload)
+        self.events.append((self.clock.now,ident,payload))
+        if ident==0x111:
+            self.command=struct.unpack('>hhhh',payload)[1]
+            self.ever_moved |= bool(self.command)
+        elif self.fault!='no-mode':self.mode=payload[0]
+
+
 class TestScan(unittest.TestCase):
     def fake(self, fault=None, health=None):
         clock = Clock()
-        can = FakeCan(clock, fault, 'right-left')
+        can = FakeScanCan(clock, fault)
         with patch.object(scan, 'time', clock), patch.object(forward, 'time', clock):
             report = scan.run_scan(can, health or (lambda: None))
         return report, can
@@ -32,7 +47,21 @@ class TestScan(unittest.TestCase):
         self.assertTrue(result['stop']['stationary_feedback_verified'])
         self.assertEqual(can.events[-1][1:], (0x111, bytes(8)))
         for _, ident, payload in can.events:
-            turn.TurnCanIO.validate_outgoing(ident, payload)
+            scan.ScanCanIO.validate_outgoing(ident, payload)
+        moving=[t for t,ident,payload in can.events if ident==0x111 and payload!=bytes(8)]
+        self.assertLess(moving[-1]-moving[0], 36.)
+
+    def test_scan_speed_boundary_does_not_change_short_turn(self):
+        self.assertEqual(scan.motion_payload(200).hex(),'000000c800000000')
+        with self.assertRaises((ValueError,scan.StopProbe)):
+            turn.TurnCanIO.validate_outgoing(0x111,scan.motion_payload(200))
+        for value in (-1,201,True,.2,float('nan')):
+            with self.subTest(value=value),self.assertRaises(ValueError):scan.motion_payload(value)
+        for payload in (struct.pack('>hhhh',1,200,0,0),struct.pack('>hhhh',0,200,1,0),bytes(7)):
+            with self.assertRaises((ValueError,scan.StopProbe)):
+                scan.ScanCanIO.validate_outgoing(0x111,payload)
+        scan.ScanFeedback.validate_value(0x221,(0,200,0,0))
+        with self.assertRaises(scan.StopProbe):scan.ScanFeedback.validate_value(0x221,(0,281,0,0))
 
     def test_feedback_faults_never_resume(self):
         for fault in ('loss', 'cancel', 'delayed', 'reverse', 'stall', 'wrong-byte-order', 'chassis-fault', 'bad-stop'):
@@ -55,7 +84,7 @@ class TestScan(unittest.TestCase):
 
     def test_health_failure_while_moving_sends_zeros(self):
         clock = Clock()
-        can = FakeCan(clock, None, 'right-left')
+        can = FakeScanCan(clock)
         def health():
             if can.ever_moved:
                 raise scan.StopProbe('mapper died')
@@ -98,7 +127,7 @@ class TestScan(unittest.TestCase):
                     scan.check_health(path, 'abc', 100.01)
 
     def test_default_opens_no_device(self):
-        with patch.object(turn, 'TurnCanIO') as can, patch.object(scan, 'interface_info') as info, \
+        with patch.object(scan, 'ScanCanIO') as can, patch.object(scan, 'interface_info') as info, \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(scan.main([]), 0)
         can.assert_not_called(); info.assert_not_called()

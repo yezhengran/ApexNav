@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import signal
+import struct
 import tempfile
 import time
 
@@ -20,9 +21,39 @@ from . import tracer_turn_10deg as turn
 from .can_odometry import interface_info
 
 TARGET_RAD = 2 * math.pi
-TIMEOUT_S = 80.
+TIMEOUT_S = 45.
+MAX_ANGULAR_MRAD_S = 200
 MAX_COMMAND_RAD = math.radians(420)
 StopProbe = forward.StopProbe
+
+
+def motion_payload(angular):
+    if type(angular) is not int or not 0 <= angular <= MAX_ANGULAR_MRAD_S:
+        raise ValueError('Scan permits integer positive yaw up to 200 mrad/s only')
+    return struct.pack('>hhhh', 0, angular, 0, 0)
+
+
+class ScanFeedback(turn.TurnFeedback):
+    @staticmethod
+    def validate_value(can_id, value):
+        if can_id == 0x221:
+            linear, angular, lateral, steering = value
+            if abs(linear) > 20 or abs(angular) > 280 or lateral or steering:
+                raise StopProbe('Unexpected scan translation or angular feedback')
+        else:
+            forward.Feedback.validate_value(can_id, value)
+
+
+class ScanCanIO(forward.CanIO):
+    feedback_type = ScanFeedback
+
+    @staticmethod
+    def validate_outgoing(can_id, payload):
+        if can_id == 0x111:
+            if len(payload) != 8 or payload != motion_payload(struct.unpack('>hhhh', payload)[1]):
+                raise StopProbe('Disallowed scan frame')
+        elif can_id != 0x421 or payload != bytes([1])+bytes(7):
+            raise StopProbe('Disallowed control frame')
 
 
 class ScanGuard:
@@ -56,7 +87,7 @@ class ScanGuard:
     def command(self, feedback, now):
         dt = now-self.previous_tick
         if not 0 <= dt <= .10 or now-self.started >= TIMEOUT_S:
-            raise StopProbe('Scan loop delay or 80-second deadline')
+            raise StopProbe('Scan loop delay or 45-second deadline')
         self.previous_tick = now
         self.command_rad += self.previous_command/1000*dt
         if self.command_rad > MAX_COMMAND_RAD:
@@ -81,8 +112,9 @@ class ScanGuard:
             raise StopProbe('Scan stalled; no automatic retry')
         # Stop when either estimate reaches one turn; never force the slower
         # estimate to 360 degrees by overrunning the faster one.
-        command = 0 if max(angle, wheel) >= TARGET_RAD-math.radians(.5) else (
-            50 if max(angle, wheel) >= math.radians(350) else 100)
+        desired = 0 if max(angle, wheel) >= TARGET_RAD-math.radians(.5) else (
+            50 if max(angle, wheel) >= math.radians(350) else MAX_ANGULAR_MRAD_S)
+        command = min(desired, self.previous_command+20)
         self.previous_command = command
         return command, measurement
 
@@ -123,7 +155,7 @@ def run_scan(io, health):
                 raise StopProbe('Cancelled/delayed zero setup')
             previous = tick
             health()
-            io.send(0x111, turn.motion_payload(0))
+            io.send(0x111, motion_payload(0))
             io.receive(.02)
             io.feedback.check(time.monotonic(), stationary=True)
             time.sleep(max(0., .02-(time.monotonic()-tick)))
@@ -142,7 +174,7 @@ def run_scan(io, health):
             if command == 0:
                 report['completed'] = True
                 break
-            io.send(0x111, turn.motion_payload(command))
+            io.send(0x111, motion_payload(command))
             report['nonzero_command_sent'] = True
             time.sleep(max(0., .02-(time.monotonic()-tick)))
     except Exception as exc:
@@ -174,7 +206,7 @@ def main(argv=None):
     parser.add_argument('--health', type=Path)
     parser.add_argument('--session')
     args = parser.parse_args(argv)
-    report = dict(target_deg=360, max_angular_rad_s=.1, linear_m_s=0, motion_timeout_s=80,
+    report = dict(target_deg=360, max_angular_rad_s=.2, linear_m_s=0, motion_timeout_s=TIMEOUT_S,
                   wheel_order='right-left', max_command_integral_deg=420, navigation_success=False)
     if not args.execute:
         print(json.dumps(dict(report, mode='offline-plan', opens_can=False), indent=2))
@@ -191,7 +223,7 @@ def main(argv=None):
             forward.validate_interface(interface_info())
             health = lambda: check_health(args.health, args.session, time.time())
             health()
-            io = turn.TurnCanIO()
+            io = ScanCanIO()
             for sig in (signal.SIGINT, signal.SIGTERM):
                 handlers[sig] = signal.signal(sig, lambda *_: setattr(io, 'cancelled', True))
             try:

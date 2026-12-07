@@ -152,8 +152,8 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 旧二进制已重现缺陷；新`tracer-point-20261207`独立overlay的5项目标节点/地图集成通过，
 同一冻结实景回放也只收到停车。该回放未找到路线，不能据测试通过声称导航可用。
 
-`unit/test_tracer_scan.py`新增7项受限一圈扫描检查，模拟时间/CAN验证全程限额、
-设备与地图失联、取消、停滞、反向、停车失败和默认不打开设备；与转向/前进共56项通过。
+`unit/test_tracer_scan.py`新增8项受限一圈扫描检查，模拟时间/CAN验证全程限额、
+设备与地图失联、取消、停滞、反向、停车失败和默认不打开设备；与转向/前进共57项通过。
 `integration/test_scan_mapping.py`使用合成ROS传感器和实际mapper，验证健康文件、
 同戳深度/位姿记录与意外速度发布器拒绝；1项测试含2场景通过，不打开相机或CAN。
 使用`tracer-point-20261207` overlay，可分别运行：
