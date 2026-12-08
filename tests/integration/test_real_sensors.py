@@ -30,6 +30,14 @@ class Receiver:
     def sample(self, stamp=None):
         if sys.argv[4]=='can' and time.time()-self.origin>2:
             raise RuntimeError('synthetic CAN feedback lost')
+        if sys.argv[4] in ('phase', 'phase-stall') and stamp is not None:
+            # Every newly fetched exposure is ahead of the environmental
+            # history. It becomes bracketed only when retained for a later
+            # timer tick. A stale stream must still fail, not wait forever.
+            if sys.argv[4]=='phase-stall' and time.time()-self.origin>2:
+                raise LookupError('synthetic environmental history stalled')
+            if stamp > time.time()-.12:
+                raise LookupError('synthetic exposure ahead of laser history')
         stamp=time.time()-.005 if stamp is None else stamp
         return stamp, .05*(stamp-self.origin), 0., 0., .05, 0.
 environment_pose.EnvironmentReceiver=Receiver
@@ -95,7 +103,7 @@ class TestRealSensors(unittest.TestCase):
                     while time.monotonic()<drain: rclpy.spin_once(node, timeout_sec=.02)
                     summary = json.loads((root/'run/summary.json').read_text())
                     log.seek(0); detail = log.read()[-4000:]
-                    self.assertEqual(child.returncode, 0 if fault=='none' else 1, detail)
+                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase') else 1, detail)
                     self.assertFalse(summary['starts_motion'])
                     self.assertFalse(motion_topics)
                     if fault=='startup':
@@ -104,8 +112,10 @@ class TestRealSensors(unittest.TestCase):
                         return
                     self.assertGreater(summary['frames'], 5, detail)
                     self.assertTrue(stops, detail)
-                    if fault=='none': self.assertIsNone(summary['error'])
+                    if fault in ('none', 'phase'): self.assertIsNone(summary['error'])
                     elif fault=='session': self.assertIn('Camera session changed', summary['error'])
+                    elif fault=='phase-stall':
+                        self.assertIn('expired while waiting for pose', summary['error'])
                     else: self.assertIn('synthetic CAN feedback lost', summary['error'])
                     def ns(msg): return msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
                     messages = {k: {ns(m): m for m in v} for k, v in observed.items()}
@@ -135,6 +145,8 @@ class TestRealSensors(unittest.TestCase):
     def test_camera_restart_stops_stream_and_emits_stop(self): self.check_stream('session')
     def test_can_loss_stops_stream_and_emits_stop(self): self.check_stream('can')
     def test_startup_failure_is_recorded_without_fake_frames(self): self.check_stream('startup')
+    def test_exposure_ahead_of_laser_waits_without_replacing_pending_frame(self): self.check_stream('phase')
+    def test_pending_frame_expiry_stops_stream(self): self.check_stream('phase-stall')
 
 
 if __name__=='__main__': unittest.main()

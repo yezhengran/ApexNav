@@ -67,6 +67,8 @@ docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
 `test_laser_registration.py` 另覆盖2–4周期数值终止、严格重复、全部状态跨度和原几何拒绝。
 `test_real_sensors.py` 的4项合成ROS集成通过；`test_urg_capture.py` 的9项伪终端
 集成通过（设置既有 `URG_SDK_PREFIX`），包括600帧有界流与激光关闭验证。均不启动真实设备。
+第三次转圈后修正曝光等待期间不断替换最新图像的问题；ROS传感器集成增至6项并通过，
+覆盖图像领先环境位姿时保留原帧等待、等待曝光过期停止；另有33项相关unit通过。
 
 2026-12-07自由文本目标迁移新增 `unit/test_real_world_target.py` 与
 `integration/test_real_world_target_node.py`。前者检查中文/英文目标、完整描述核验、

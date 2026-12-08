@@ -99,6 +99,7 @@ def run(args):
             self.started = time.monotonic()
             self.frames, self.odom_samples, self.failure = 0, 0, None
             self.session, self.last_frame, self.last_odom, self.last_stamp = None, -1, 0., 0.
+            self.pending_frame = None
             self.last_camera = self.started
             self.max_age, self.max_skew = 0., 0.
             self.records = []
@@ -171,6 +172,16 @@ def run(args):
                     return
                 if frame['stamp']<=self.last_stamp:
                     raise ValueError('Camera timestamp regressed')
+                # The newest exposure can be ahead of the latest 10 Hz laser
+                # pose. Keep this exact RGB-D pair until a real later pose
+                # arrives; replacing it with a newer exposure on every poll
+                # can starve interpolation forever. Still fetch and validate
+                # the live camera above, including session and age checks.
+                if self.pending_frame is None:
+                    self.pending_frame = frame
+                frame = self.pending_frame
+                if not 0 <= time.time()-min(frame['stamp'], frame['depth_stamp']) <= .5:
+                    raise ValueError('Pending RGB-D exposure expired while waiting for pose')
                 try:
                     _, x, y, yaw, _, _ = receiver.sample(frame['stamp'])
                     _, dx, dy, dyaw, _, _ = receiver.sample(frame['depth_stamp'])
@@ -201,6 +212,7 @@ def run(args):
                 if environmental:
                     self.sensor_pose.publish(camera); self.map_depth.publish(mapped)
                 self.last_frame, self.last_stamp = frame['frame_number'], frame['stamp']
+                self.pending_frame = None
                 self.last_camera = time.monotonic()
                 self.frames += 1
                 age, skew = time.time()-frame['stamp'], abs(frame['stamp']-frame['depth_stamp'])
