@@ -1,4 +1,4 @@
-"""One supervised 10-degree left turn, stopped by observed laser heading.
+"""One supervised 5- or 10-degree left turn, stopped by observed laser heading.
 
 No navigation, translation command, automatic retry, return turn or CAN fallback.
 RGB-D is recorded for independent offline comparison. Default is offline.
@@ -21,7 +21,9 @@ StopProbe = forward.StopProbe
 
 
 class ObservationTurnGuard:
-    def __init__(self, feedback, pose, now):
+    def __init__(self, feedback, pose, now, *, target_deg=10):
+        if target_deg not in (5, 10): raise ValueError('Only 5 or 10 degree probes are allowed')
+        self.target_deg = target_deg
         self.origin_wheels = self.previous_wheels = feedback.wheels()
         self.origin_can_angle = feedback.angle_rad
         self.origin_pose = pose
@@ -46,7 +48,7 @@ class ObservationTurnGuard:
             wheel_angle_deg=math.degrees((right-left)/turn.TRACK_MM),
             raw_channel_delta_mm=[right, left], center_distance_mm=(right+left)/2,
             laser_sequence=pose['sequence'])
-        if (not -1 <= measurement['laser_angle_deg'] <= 13
+        if (not -1 <= measurement['laser_angle_deg'] <= self.target_deg+3
                 or measurement['laser_displacement_m'] > .08
                 or not -1 <= measurement['angular_feedback_deg'] <= 16
                 or not -1 <= measurement['wheel_angle_deg'] <= 16
@@ -69,19 +71,20 @@ class ObservationTurnGuard:
             raise StopProbe('Accumulated wheel travel exceeded 50 mm')
         measured = self.measure(feedback, pose, now)
         angle = measured['laser_angle_deg']
-        if angle >= 9.5:
+        if angle >= self.target_deg-.5:
             self.previous_command = 0
             return 0, measured
         if angle >= self.best+.2:
             self.best, self.last_progress = angle, now
         if now-self.last_progress > .8:
             raise StopProbe('No observed turn progress; no automatic retry')
-        desired = 50 if angle >= 7 else 100
+        desired = 50 if angle >= self.target_deg-3 else 100
         self.previous_command = min(desired, self.previous_command+20)
         return self.previous_command, measured
 
 
-def run_probe(io, sensors):
+def run_probe(io, sensors, *, target_deg=10):
+    if target_deg not in (5, 10): raise ValueError('Only 5 or 10 degree probes are allowed')
     report = dict(completed=False, nonzero_command_sent=False,
                   heading_source='laser_observation', can_role='fault_check_only',
                   wheel_order='right-left', time_is_synchronized=False, navigation_ready=False)
@@ -132,7 +135,7 @@ def run_probe(io, sensors):
                     raise StopProbe('Unstable observed stationary origin')
                 break
             time.sleep(max(0., .02-(time.monotonic()-tick)))
-        guard = ObservationTurnGuard(io.feedback, pose, time.monotonic())
+        guard = ObservationTurnGuard(io.feedback, pose, time.monotonic(), target_deg=target_deg)
         while True:
             tick = time.monotonic()
             if io.cancelled: raise StopProbe('Cancelled during turn')
@@ -163,8 +166,8 @@ def run_probe(io, sensors):
             try:
                 measured = guard.measure(io.feedback, sensors.laser_pose(), time.monotonic())
                 report['final_measurement'] = measured
-                if not 7 <= measured['laser_angle_deg'] <= 13:
-                    raise StopProbe('Final observed angle outside 7..13 degrees')
+                if not target_deg-3 <= measured['laser_angle_deg'] <= target_deg+3:
+                    raise StopProbe('Final observed angle outside target +/- 3 degrees')
             except Exception as exc:
                 report['completed'] = False
                 report['final_observation_error'] = str(exc)
@@ -177,9 +180,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--target-deg', type=int, choices=(5, 10), default=10)
+    parser.add_argument('--resolve-small-cycles', action='store_true',
+                        help='Opt in to bounded sub-mm repeated ICP cycle termination')
     args = parser.parse_args(argv)
-    plan = dict(target_deg=10, direction='left', max_angular_rad_s=.1, linear_m_s=0,
-                motion_timeout_s=3, command_budget_deg=12, automatic_retry=False)
+    plan = dict(target_deg=args.target_deg, direction='left', max_angular_rad_s=.1, linear_m_s=0,
+                motion_timeout_s=3, command_budget_deg=12, automatic_retry=False,
+                resolve_small_cycles=args.resolve_small_cycles)
     if not args.execute:
         print(json.dumps(dict(plan, mode='offline-plan', opens_device=False)))
         return 0
@@ -203,7 +210,8 @@ def main(argv=None):
             try:
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     handlers[sig] = signal.signal(sig, lambda *_: setattr(io, 'cancelled', True))
-                report.update(run_probe(io, ProbeSensors(args.output)))
+                report.update(run_probe(io, ProbeSensors(args.output,
+                    resolve_small_cycles=args.resolve_small_cycles), target_deg=args.target_deg))
             finally:
                 io.sock.close()
                 for sig, handler in handlers.items(): signal.signal(sig, handler)

@@ -12,7 +12,7 @@ from . import laser_registration as registration
 from .record_static_sensors import validate_laser
 
 
-def replay(path):
+def replay(path, *, resolve_small_cycles=False):
     if not path.is_file() or path.stat().st_size > 1_000_000:
         raise ValueError('Expected a saved finite JSONL file, <=1MB')
     raw = path.read_bytes()
@@ -24,6 +24,7 @@ def replay(path):
     report = dict(mode='offline_replay', completed=False, diagnostic_only=True,
                   starts_motion=False, navigation_ready=False, time_is_synchronized=False,
                   coordinate_frame='laser_unaligned', can_prior_used=False,
+                  resolve_small_cycles=resolve_small_cycles,
                   input_sha256=hashlib.sha256(raw).hexdigest(),
                   registration_sha256=hashlib.sha256(Path(registration.__file__).read_bytes()).hexdigest(),
                   replay_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -35,7 +36,8 @@ def replay(path):
         try:
             current = registration.scan_cloud(row['ranges_mm'], meta['angle_min_rad'], meta['angle_increment_rad'])
             if previous is not None:
-                delta, quality = registration.register_pair(current, previous)
+                delta, quality = registration.register_pair(current, previous,
+                    resolve_small_cycles=resolve_small_cycles)
                 world = world@delta
                 report['pairs'].append(dict(index=row['index'], sensor_ms=row['sensor_ms'],
                     receive_wall_s=row['receive_wall_s'], xy_m=world[:2, 2].tolist(),
@@ -60,6 +62,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--laser-jsonl', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--resolve-small-cycles', action='store_true')
     args = parser.parse_args(argv)
     if args.laser_jsonl is None:
         print(json.dumps(dict(mode='offline-plan', opens_device=False, starts_motion=False)))
@@ -68,7 +71,7 @@ def main(argv=None):
         parser.error('--laser-jsonl requires a new --output report file')
     # Exclusive creation also prevents overwriting the input or historical report.
     with args.output.open('x') as output:
-        report = replay(args.laser_jsonl)
+        report = replay(args.laser_jsonl, resolve_small_cycles=args.resolve_small_cycles)
         output.write(json.dumps(report, indent=2)+'\n')
     print(json.dumps({k: v for k, v in report.items() if k != 'pairs'}))
     return 0 if report['completed'] else 1

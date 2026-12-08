@@ -54,11 +54,11 @@ class FakeSensors:
 
 
 class LaserTurnTests(unittest.TestCase):
-    def run_fake(self, can_fault=None, sensor_fault=None):
+    def run_fake(self, can_fault=None, sensor_fault=None, target_deg=10):
         clock = Clock(); can = FakeCan(clock, can_fault, 'right-left')
         sensors = FakeSensors(clock, can, sensor_fault)
         with patch.object(probe, 'time', clock), patch.object(forward, 'time', clock):
-            result = probe.run_probe(can, sensors)
+            result = probe.run_probe(can, sensors, target_deg=target_deg)
         self.assertTrue(sensors.closed)
         return result, can
 
@@ -81,6 +81,18 @@ class LaserTurnTests(unittest.TestCase):
         commands = [struct.unpack('>hhhh', p) for _, ident, p in can.events if ident == 0x111]
         self.assertTrue(all(v == lateral == steering == 0 and 0 <= w <= 100 for v, w, lateral, steering in commands))
         self.assertLess(report['motion_phase_s'], 3)
+
+    def test_smaller_probe_keeps_original_motion_budgets_and_uses_observed_angle(self):
+        report, can = self.run_fake(target_deg=5)
+        self.assertTrue(report['completed'], report)
+        self.assertGreaterEqual(report['final_measurement']['laser_angle_deg'], 4.5)
+        self.assertLess(report['final_measurement']['laser_angle_deg'], 6.)
+        self.assertLess(report['command_integral_deg'], 12)
+        self.assertLess(report['motion_phase_s'], 3)
+        self.assertEqual(can.events[-1][1:], (0x111, bytes(8)))
+        for target in (0, -5, 20):
+            with self.assertRaises(ValueError):
+                probe.ObservationTurnGuard(feedback(), pose(), 10., target_deg=target)
 
     def test_passive_failure_and_missing_camera_never_activate(self):
         for can_fault, sensor_fault in [('no-feedback', None), (None, 'camera-start')]:

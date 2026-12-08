@@ -15,7 +15,7 @@ from .laser_registration import LocalizationRejected, register_pair, scan_cloud
 class LaserTracker:
     MAX_AGE_S = .20
 
-    def __init__(self, metadata):
+    def __init__(self, metadata, *, resolve_small_cycles=False):
         expected = dict(type='metadata', model='URG-04LX-UG01', frame='laser_unaligned',
                         count=682, scan_period_s=.1, range_min_m=.02, range_max_m=5.6,
                         starts_motion=False, time_is_synchronized=False)
@@ -24,6 +24,7 @@ class LaserTracker:
                 or not math.isclose(metadata.get('angle_increment_rad', 0), 2*math.pi/1024, abs_tol=1e-10)):
             raise LocalizationRejected('Unexpected laser metadata')
         self.metadata = dict(metadata)
+        self.resolve_small_cycles = resolve_small_cycles
         self.previous = None
         self.previous_row = None
         self.pose = np.eye(3)
@@ -62,7 +63,8 @@ class LaserTracker:
         current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'])
         quality = None
         if self.previous is not None:
-            delta, quality = register_pair(current, self.previous)
+            delta, quality = register_pair(current, self.previous,
+                                           resolve_small_cycles=self.resolve_small_cycles)
             self.pose = self.pose@delta
             self.yaw += math.atan2(delta[1, 0], delta[0, 0])
         self.previous = current
@@ -89,8 +91,9 @@ class LaserTracker:
 
 class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False):
         self.clock = clock
+        self.resolve_small_cycles = resolve_small_cycles
         self.buffer = bytearray()
         self.total_bytes = 0
         self.tracker = None
@@ -113,7 +116,7 @@ class LiveLaserStream:
                 if self.summary is not None:
                     raise LocalizationRejected('Data after laser summary')
                 if self.tracker is None:
-                    self.tracker = LaserTracker(row)
+                    self.tracker = LaserTracker(row, resolve_small_cycles=self.resolve_small_cycles)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)

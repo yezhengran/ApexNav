@@ -99,11 +99,47 @@ def _condition(jacobian, q):
     return float(eigenvalues[-1]/eigenvalues[0])
 
 
-def _fit(source, target, initial):
+def _small_two_cycle(history):
+    """Recognize a repeated sub-mm A/B/A/B cycle, not arbitrary stagnation.
+
+    Nearest-point surface normals can switch at a Voronoi boundary even when
+    the range data have only millimetre resolution. Require BOTH alternating
+    solutions to repeat within 0.1 micrometre / 1e-7 rad, and cap their span.
+    Larger cycles, slow drift and exhausted iterations still fail. This is a
+    numerical termination rule; all physical quality checks remain mandatory.
+    """
+    if len(history) < 4:
+        return None
+    def difference(a, b):
+        d = a@np.linalg.inv(b)
+        return float(np.linalg.norm(d[:2, 2])), abs(math.atan2(d[1, 0], d[0, 0]))
+    a, b, c, d = history[-4:]
+    if any(x > 1e-7 or y > 1e-7 for x, y in (difference(a[0], c[0]), difference(b[0], d[0]))):
+        return None
+    distance, angle = difference(c[0], d[0])
+    if distance > .0005 or angle > .0002:
+        return None
+    # Both candidates were evaluated with their own correspondences. Return
+    # the lower robust mean cost, then recompute its full geometric quality.
+    chosen = min((c, d), key=lambda entry: entry[1])
+    return chosen[0].copy(), dict(cycle_translation_m=distance, cycle_yaw_rad=angle)
+
+
+def _fit(source, target, initial, *, resolve_small_cycles=False):
     pose = initial.copy()
+    history, termination = [], dict(convergence='small_update')
     for iteration in range(30):
         residual, jacobian, q = _matches(source, target, pose)
         _condition(jacobian, q)
+        if resolve_small_cycles:
+            absolute = np.abs(residual)
+            cost = float(np.mean(np.where(absolute <= .015, .5*residual**2, .015*(absolute-.0075))))
+            history = (history+[(pose.copy(), cost)])[-4:]
+            cycle = _small_two_cycle(history)
+            if cycle is not None:
+                pose, details = cycle
+                termination = dict(convergence='bounded_two_cycle', **details)
+                break
         weights = np.sqrt(np.minimum(1., .015/np.maximum(np.abs(residual), 1e-9)))
         delta = np.linalg.lstsq(jacobian*weights[:, None], -residual*weights, rcond=None)[0]
         if np.linalg.norm(delta[:2]) > .08 or abs(delta[2]) > .10:
@@ -123,10 +159,10 @@ def _fit(source, target, initial):
         raise LocalizationRejected('Surface residual too large')
     return pose, dict(inliers=len(q), overlap=len(q)/len(source.points),
                      median_residual_m=float(median), p90_residual_m=float(p90),
-                     normalized_condition=condition, iterations=iteration+1)
+                     normalized_condition=condition, iterations=iteration+1, **termination)
 
 
-def register_pair(current, previous, initial=None):
+def register_pair(current, previous, initial=None, *, resolve_small_cycles=False):
     """Return T_previous_current plus quality, or raise without a pose.
 
     Small adjacent-scan estimator only: <=0.12m and <=10 degrees. No global
@@ -140,10 +176,11 @@ def register_pair(current, previous, initial=None):
     limit_angle = math.radians(10)
     if np.linalg.norm(initial[:2, 2]) > .12 or abs(math.atan2(initial[1, 0], initial[0, 0])) > limit_angle:
         raise LocalizationRejected('Initial guess exceeds adjacent-scan limits')
-    forward, quality = _fit(current, previous, initial)
+    forward, quality = _fit(current, previous, initial, resolve_small_cycles=resolve_small_cycles)
     if np.linalg.norm(forward[:2, 2]) > .12 or abs(math.atan2(forward[1, 0], forward[0, 0])) > limit_angle:
         raise LocalizationRejected('Observed increment exceeds adjacent-scan limits')
-    backward, reverse_quality = _fit(previous, current, np.linalg.inv(forward))
+    backward, reverse_quality = _fit(previous, current, np.linalg.inv(forward),
+                                     resolve_small_cycles=resolve_small_cycles)
     closure = forward@backward
     translation = float(np.linalg.norm(closure[:2, 2]))
     angle = abs(math.atan2(closure[1, 0], closure[0, 0]))

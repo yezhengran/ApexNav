@@ -212,16 +212,19 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest te
 主动过期、部分或失败关闭拒绝、记录器遇到陈旧管道后清理相机。上述定位测试现22项，
 连同12项静止记录测试共34项通过；加入`tests.unit.test_record_static_sensors`运行全组。
 
-`unit/test_tracer_laser_turn.py`10项与`unit/test_probe_sensors.py`7项验证新观测闭环测试：
+`unit/test_tracer_laser_turn.py`11项与`unit/test_probe_sensors.py`7项验证新观测闭环测试：
 雷达比CAN转角更大时按观测停车、杠杆平移保留、相机/雷达故障、取消/延迟/超时、
 无进展、CAN故障和停车失败、完整关闭、过期位姿、固定二进制摘要和仅自有进程组清理。
-合并定位/静止记录及旧10°/10cm检查共100项通过：
+数值循环修正新增4项定位测试：不均匀带噪表面恢复已知运动、默认方法保持、
+小循环的重复/跨度界限、退化/无重叠拒绝和选项不绕过失效锁定；定位测试现26项。
+5°短转检查仍使用原有速度/时限/指令预算。合并静止记录及旧10°/10cm检查共105项通过：
 
 ```bash
 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_probe_sensors tests.unit.test_tracer_laser_turn tests.unit.test_laser_registration tests.unit.test_laser_tracking tests.unit.test_record_static_sensors tests.unit.test_tracer_turn_10deg tests.unit.test_tracer_move_10cm -q
 ```
 
 `integration/test_probe_sensors.py`另有2项真实urg_c+PTY+管道+实时线程测试，
-输入合成房间/退化圆形扫描，均不连接真实相机/CAN/雷达；原7项驱动集成仍通过。
+输入合成房间/退化圆形扫描，启用小循环选项并验证失败后仍关闭激光，均不连接
+真实相机/CAN/雷达；原7项驱动集成保持，无驱动源码改动。
 设置前文`URG_SDK_PREFIX`后运行；实际时钟的200ms新鲜度门槛保持，受调度延迟影响时
 测试应失败并保留诊断，不能增大时限来宣布实时通过。

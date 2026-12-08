@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from real_world_test_example.laser_registration import (
-    Cloud, LocalizationRejected, register_pair, scan_cloud, transform,
+    Cloud, LocalizationRejected, register_pair, scan_cloud, transform, _small_two_cycle,
 )
 
 
@@ -23,6 +23,48 @@ def observe(cloud, pose):
 
 
 class LaserRegistrationTests(unittest.TestCase):
+    def test_repeated_small_cycle_on_noisy_uneven_surfaces_recovers_known_motion(self):
+        rng = np.random.default_rng(169)
+        a, b = rng.uniform(-1.4, 1.4, 100), rng.uniform(.3, 2., 100)
+        points = np.concatenate((np.column_stack((np.full(100, 2.), a)),
+                                 np.column_stack((b, np.full(100, 1.5))),
+                                 np.column_stack((b*.7, np.full(100, -1.7)))))
+        points += rng.normal(0, .003, points.shape)
+        normals = np.repeat([[1., 0.], [0., 1.], [0., 1.]], 100, axis=0)
+        angle = rng.normal(0, .08, 300); c, s = np.cos(angle), np.sin(angle)
+        normals = np.column_stack((c*normals[:, 0]-s*normals[:, 1],
+                                   s*normals[:, 0]+c*normals[:, 1]))
+        previous = Cloud(points, normals)
+        expected = transform(.005, -.002, .006)
+        current = observe(previous, expected)
+        current = Cloud(current.points+rng.normal(0, .004, current.points.shape), current.normals)
+        with self.assertRaisesRegex(LocalizationRejected, 'did not converge'):
+            register_pair(current, previous)  # Original method remains the default.
+        result, quality = register_pair(current, previous, resolve_small_cycles=True)
+        self.assertLess(np.linalg.norm(result[:2, 2]-expected[:2, 2]), .001)
+        self.assertLess(abs(math.atan2(result[1, 0], result[0, 0])-.006), .0005)
+        self.assertEqual(quality['convergence'], 'bounded_two_cycle')
+        self.assertLess(quality['closure_translation_m'], .001)
+
+    def test_cycle_must_repeat_and_remain_below_translation_and_angle_bounds(self):
+        a, b = transform(), transform(.0002, 0, .0001)
+        chosen, _ = _small_two_cycle([(a, 2.), (b, 1.), (a, 2.), (b, 1.)])
+        np.testing.assert_array_equal(chosen, b)
+        for other in (transform(.000501, 0, 0), transform(0, 0, .000201)):
+            self.assertIsNone(_small_two_cycle([(a, 2.), (other, 1.), (a, 2.), (other, 1.)]))
+        drift = transform(.000002, 0, 0)
+        self.assertIsNone(_small_two_cycle([(a, 2.), (b, 1.), (drift@a, 2.), (drift@b, 1.)]))
+        self.assertIsNone(_small_two_cycle([(a, 2.), (b, 1.), (a, 2.)]))
+
+    def test_cycle_option_does_not_admit_degenerate_or_nonoverlapping_geometry(self):
+        cloud = room()
+        for source, target, reason in (
+                (Cloud(cloud.points[:100], cloud.normals[:100]),
+                 Cloud(cloud.points[:100], cloud.normals[:100]), 'Degenerate'),
+                (Cloud(cloud.points+[4., 4.], cloud.normals), cloud, 'overlap')):
+            with self.assertRaisesRegex(LocalizationRejected, reason):
+                register_pair(source, target, resolve_small_cycles=True)
+
     def test_recovers_translation_and_yaw_with_correct_direction(self):
         previous = room()
         expected = transform(.028, -.019, math.radians(2.3))

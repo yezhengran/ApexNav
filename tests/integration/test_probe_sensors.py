@@ -39,7 +39,7 @@ class TestProbeSensorPipeline(unittest.TestCase):
                   patch.object(sensors, 'URG_BINARY', binary),
                   patch.object(sensors, 'URG_SHA256', hashlib.sha256(binary.read_bytes()).hexdigest()),
                   patch.dict(os.environ, {'URG_TEST_DEVICE': emulator.path})):
-                session = sensors.ProbeSensors(Path(directory))
+                session = sensors.ProbeSensors(Path(directory), resolve_small_cycles=True)
                 try:
                     session.start_laser()
                 finally:
@@ -47,6 +47,7 @@ class TestProbeSensorPipeline(unittest.TestCase):
                 self.assertFalse(session.laser_worker.is_alive())
                 self.assertEqual(session.laser.returncode, 0)
                 self.assertTrue(result['laser_summary']['sensor_idle'])
+                self.assertTrue(result['resolve_small_cycles'])
                 self.assertEqual(emulator.commands.count(b'MD0044072501050'), 1)
                 self.assertIsNone(emulator.error)
                 return result, session.poses
