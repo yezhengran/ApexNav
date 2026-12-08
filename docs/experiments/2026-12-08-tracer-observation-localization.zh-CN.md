@@ -40,9 +40,12 @@ Hokuyo设备。只允许临时SCIP2.0协议选择与VV/PP/II信息命令；不�
 
 厂商参考：上面的[SCIP2.0规范](https://www.hokuyo-aut.jp/dl/URG_SCIP20_1491897295.pdf)
 第20–22页及[URG Network信息报文示例](https://sourceforge.net/p/urgnetwork/wiki/scip_status_en/)。
-已请用户执行修正版004查询，保存到
-`experiment_notes/tracer-mini-bringup-20261207/urg-identify-004.json`，不覆盖旧结果。
-密码不进入聊天或代码；具体型号仍待复查，不能报告雷达测距已通过。
+用户已执行修正版004查询（脚本对应提交`fd16339`），保存到
+`experiment_notes/tracer-mini-bringup-20261207/urg-identify-004.json`，未覆盖旧结果。
+确认型号URG-04LX-UG01(Simple-URG)，固件3.4.03(17/Dec./2012)、SCIP2.0；
+DMIN/DMAX=20/5600mm，ARES=1024、AMIN/AMAX=44/725、AFRT=384、SCAN=600rpm。
+设备状态Sensor works well、LASR OFF、MESM IDLE。查询通过，不等于测距或定位已通过。
+密码不进入聊天或代码。
 
 ## USB换口复查
 
@@ -58,7 +61,17 @@ udev的设备序列号匹配与`SYSTEMD_WANTS=apexnav-can0.service`均存在，�
 用户确认雷达已固定、扫描面水平，但朝向未知。外壳前后边距底盘前缘约3–8cm，
 左右边位于中轴线左侧约1–6cm；按外壳几何中心暂估base平面位置为
 x=0.15875m、y=0.035m（底盘长0.4275m）。这是待核对的外壳位置，不等于已标定光学中心。
-高度只知安装在底盘上，尚未确认扫描面离地高度；yaw保持未知，不擅自写成0。
+高度只知安装在底盘上，尚未确认扫描面离地高度；用户进一步确认USB接头朝机器人右侧。
+yaw仍待结合实测核验，不擅自写成0。
+
+## 首次静止扫描准备
+
+`urg_capture.c`封装官方urg_c库，默认离线，显式采集才核对固定USB设备并获取50帧
+（约5秒），不包含CAN或底盘控制。结束校验QT回复及II的LASR OFF/MESM IDLE；
+12秒流程检查、15秒软超时，实际调用另加15秒timeout与2秒强制退出界限。
+详情、软件包版本和重建命令见[雷达接入说明](../../real_world_test_example/URG.zh-CN.md)。
+7项真实SDK+PTY模拟器集成测试通过；正式程序已用`-Wall -Wextra -Werror`构建，
+默认入口确认不访问设备。尚未运行真实测距，下一次须单独等待操作者放稳设备。
 
 ## 定位验证边界
 

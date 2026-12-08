@@ -176,3 +176,8 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_tracer_sc
 厂商固定VV/PP/II报文验证信息行分号不参与校验，状态行保持普通算法；另覆盖错误
 包含命令和行号但不泄露序列号、分段接收及错误分隔符/校验码拒绝。
 这不代表实际雷达型号或测距已经通过检查。
+
+`integration/test_urg_capture.py`含7项真实urg_c驱动+PTY雷达模拟测试，不连接真实设备。
+设置`URG_SDK_PREFIX`为本机解包C库前缀后运行，未设置时明确skip。
+覆盖50帧与设备tick回绕、坏校验、超时/重复tick、停止验证失败、错误参数、取消和默认离线；
+构建与命令见[雷达接入说明](../real_world_test_example/URG.zh-CN.md)。
