@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Real RGB-D/CAN -> ROS2, without motion commands, models or Habitat.
+"""Real RGB-D/environmental pose -> ROS2; no motion, models or Habitat.
 
-Default prints a plan. --run starts receive-only CAN and loopback camera input.
-The first wheel sample defines world; this is dead reckoning, not SLAM.
+Default prints a plan. --run reads environmental history and loopback RGB-D.
+CAN dead reckoning is an explicit diagnostic mode on separate topics.
 """
 import argparse
 import json
@@ -20,6 +20,8 @@ def arguments(argv=None):
     parser.add_argument('--camera-url', default='http://127.0.0.1:8765/snapshot.npz')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--seconds', type=int, default=30)
+    parser.add_argument('--odometry-source', choices=('environment', 'can-diagnostic'), default='environment')
+    parser.add_argument('--environment-pose', type=Path)
     args = parser.parse_args(argv)
     url = urlsplit(args.camera_url)
     if (url.scheme!='http' or url.hostname not in ('127.0.0.1', 'localhost', '::1')
@@ -29,6 +31,8 @@ def arguments(argv=None):
         parser.error('--seconds must be in [1,3600]')
     if args.run and (args.output is None or args.calibration is None):
         parser.error('--run requires --output and --calibration')
+    if args.run and args.odometry_source == 'environment' and args.environment_pose is None:
+        parser.error('Environmental odometry requires --environment-pose; no CAN fallback')
     return args
 
 
@@ -52,7 +56,12 @@ def run(args):
     mount = CameraMount.from_dict(mount_data, args.allow_diagnostic_calibration)
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output/'mount.json').write_text(json.dumps(mount_data, indent=2)+'\n')
-    receiver = ReceiveOnlyOdometry()
+    environmental = args.odometry_source == 'environment'
+    if environmental:
+        from .environment_pose import EnvironmentReceiver
+        receiver = EnvironmentReceiver(args.environment_pose)
+    else:
+        receiver = ReceiveOnlyOdometry()
 
     def stamp(value):
         ns = int(value*1e9)
@@ -71,12 +80,14 @@ def run(args):
             self.rgb = self.create_publisher(Image, '/camera/camera/color/image_raw', qos_profile_sensor_data)
             self.depth = self.create_publisher(Image, '/camera/camera/aligned_depth_to_color/image_raw', qos_profile_sensor_data)
             self.info = self.create_publisher(CameraInfo, '/camera/camera/color/camera_info', qos_profile_sensor_data)
-            self.odom = self.create_publisher(Odometry, '/localization/odom', 10)
+            self.odom = self.create_publisher(Odometry,
+                '/localization/odom' if environmental else '/diagnostics/chassis/odom', 10)
             self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10)
             self.sensor_pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10)
             self.stop = self.create_publisher(Empty, '/traj_server/stop', 10)
             self.status = self.create_publisher(String, '/real_world/sensor_status',
                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.localization_status = self.create_publisher(String, '/real_world/localization_status', 10) if environmental else None
             self.tf, self.static_tf = TransformBroadcaster(self), StaticTransformBroadcaster(self)
             transform = TransformStamped()
             transform.header.frame_id, transform.child_frame_id = 'base_link', 'camera_color_optical_frame'
@@ -84,7 +95,7 @@ def run(args):
             transform.transform.translation.x, transform.transform.translation.y, transform.transform.translation.z = map(float, mount.translation)
             q = transform.transform.rotation
             q.x, q.y, q.z, q.w = map(float, mount.quaternion)
-            self.static_tf.sendTransform(transform)
+            if environmental: self.static_tf.sendTransform(transform)
             self.started = time.monotonic()
             self.frames, self.odom_samples, self.failure = 0, 0, None
             self.session, self.last_frame, self.last_odom, self.last_stamp = None, -1, 0., 0.
@@ -96,9 +107,12 @@ def run(args):
             self.state('waiting_for_sensors')
 
         def state(self, state, **extra):
-            data = dict(state=state, odometry='wheel_distance_and_reported_angular_velocity',
+            data = dict(state=state, odometry='lidar' if environmental else 'can_diagnostic_only',
                 diagnostic_calibration=mount.diagnostic_only, starts_motion=False, frames=self.frames, **extra)
             self.status.publish(String(data=json.dumps(data)))
+            if environmental and state == 'error':
+                self.localization_status.publish(String(data=json.dumps(dict(state='error', source='lidar',
+                    stamp_ns=self.get_clock().now().nanoseconds, **extra))))
 
         def fail(self, reason):
             if self.failure is None:
@@ -131,13 +145,17 @@ def run(args):
                 transform = TransformStamped(header=msg.header, child_frame_id='base_link')
                 transform.transform.translation.x, transform.transform.translation.y = float(x), float(y)
                 transform.transform.rotation = msg.pose.pose.orientation
-                self.tf.sendTransform(transform)
+                if environmental:
+                    self.tf.sendTransform(transform)
+                    self.localization_status.publish(String(data=json.dumps(dict(state='tracking', source='lidar',
+                        stamp_ns=int(t*1e9), time_is_synchronized=False, time_uncertainty_s=.10,
+                        mount_estimated=True))))
                 self.odom_samples += 1
             except LookupError:
                 if time.monotonic()-self.started>3:
-                    self.fail('CAN startup timed out')
+                    self.fail('Pose startup timed out')
             except Exception as exc:
-                self.fail('CAN: '+str(exc))
+                self.fail('Pose: '+str(exc))
 
         def publish_camera(self):
             try:
@@ -156,9 +174,9 @@ def run(args):
                 try:
                     _, x, y, yaw, _, _ = receiver.sample(frame['stamp'])
                     _, dx, dy, dyaw, _, _ = receiver.sample(frame['depth_stamp'])
-                except (LookupError, ValueError):
-                    if time.monotonic()-self.started<3:
-                        return  # Initial exposure can precede the CAN origin.
+                except LookupError:
+                    if time.monotonic()-self.last_camera<.5 or time.monotonic()-self.started<3:
+                        return  # Wait for two real poses bracketing exposure; never extrapolate.
                     raise
                 translation, quaternion = mount.world_pose(dx, dy, dyaw)
                 rgb, depth = rectify_rgbd(frame['rgb'], frame['depth'], frame['intrinsic'], frame['distortion'])
@@ -180,7 +198,8 @@ def run(args):
                 camera.header.stamp, camera.header.frame_id = depth_msg.header.stamp, 'world'
                 camera.child_frame_id = rgb_msg.header.frame_id
                 pose(camera.pose.pose, translation, quaternion)
-                self.sensor_pose.publish(camera); self.map_depth.publish(mapped)
+                if environmental:
+                    self.sensor_pose.publish(camera); self.map_depth.publish(mapped)
                 self.last_frame, self.last_stamp = frame['frame_number'], frame['stamp']
                 self.last_camera = time.monotonic()
                 self.frames += 1
@@ -227,7 +246,8 @@ def main(argv=None):
     args = arguments(argv)
     if not args.run:
         print(json.dumps(dict(mode='preview', starts_motion=False, opens_can=False,
-            needs='schema-v2 RGB-D preview + camera mount + fresh CAN feedback')))
+            pose_source=args.odometry_source,
+            needs='schema-v2 RGB-D preview + camera mount + fresh environmental pose history')))
         return 0
     return run(args)
 

@@ -13,6 +13,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -25,8 +26,21 @@ URG_SHA256 = '57b7be5564760e13f4acf7210fd597bb81f784745b69f2de7d034054b9846b94'
 
 
 class ProbeSensors:
-    def __init__(self, output, *, resolve_small_cycles=False):
+    def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None):
         self.output = output
+        self.revolution = revolution
+        self.scan_count = 600 if revolution else 50
+        self.camera_seconds = 80 if revolution else 20
+        self.binary = laser_binary
+        self.binary_sha256 = laser_sha256 or URG_SHA256
+        self.session_id = uuid.uuid4().hex
+        self.base_poses = []
+        self.base_converter = None
+        if revolution:
+            from .environment_pose import BasePose
+            mount = json.loads((Path(__file__).parent/'config/tracer_mini_laser_estimated.json').read_text())
+            self.base_converter = BasePose(mount)
+            (output/'laser-mount.json').write_text(json.dumps(mount, indent=2)+'\n')
         self.resolve_small_cycles = resolve_small_cycles
         self.lock = threading.Lock()
         self.quit_camera = threading.Event()
@@ -46,7 +60,7 @@ class ProbeSensors:
         (self.output/'frames').mkdir()
         self.camera_log = (self.output/'camera.log').open('w')
         self.camera = subprocess.Popen([CAMERA_PYTHON, '-m', 'real_world_test_example.rgbd_viewer',
-            '--seconds', '20', '--target', '桌子上的书包'], cwd=ROOT, stdin=subprocess.DEVNULL,
+            '--seconds', str(self.camera_seconds), '--target', '桌子上的书包'], cwd=ROOT, stdin=subprocess.DEVNULL,
             stdout=self.camera_log, stderr=subprocess.STDOUT, start_new_session=True)
         self.camera_worker = threading.Thread(target=self._record_camera, daemon=True)
         self.camera_worker.start()
@@ -54,7 +68,7 @@ class ProbeSensors:
     def _record_camera(self):
         session, previous_number, previous_stamp = None, -1, 0.
         try:
-            while not self.quit_camera.is_set() and time.monotonic()-self.started < 20:
+            while not self.quit_camera.is_set() and time.monotonic()-self.started < self.camera_seconds:
                 if self.camera.poll() is not None:
                     raise RuntimeError('Camera process exited')
                 try:
@@ -92,18 +106,21 @@ class ProbeSensors:
 
     def start_laser(self):
         if self.laser is not None: raise RuntimeError('No repeated laser start')
-        if hashlib.sha256(URG_BINARY.read_bytes()).hexdigest() != URG_SHA256:
+        binary = self.binary or URG_BINARY
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != self.binary_sha256:
             raise RuntimeError('Unreviewed finite laser executable')
         self.laser_log = (self.output/'laser-stderr.log').open('w')
         self.laser_started_wall = time.time()
-        self.laser = subprocess.Popen(['/usr/bin/timeout', '--signal=INT', '--kill-after=2s', '15s',
-            str(URG_BINARY), '--capture'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        self.laser = subprocess.Popen(['/usr/bin/timeout', '--signal=INT', '--kill-after=2s',
+            '70s' if self.revolution else '15s', str(binary),
+            '--capture-revolution' if self.revolution else '--capture'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=self.laser_log, start_new_session=True)
         self.laser_worker = threading.Thread(target=self._record_laser, daemon=True)
         self.laser_worker.start()
 
     def _record_laser(self):
-        stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles)
+        stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles,
+            scan_count=self.scan_count, close_revolution=self.revolution)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -112,7 +129,7 @@ class ProbeSensors:
                     if len(line) > 65536 or not line.endswith(b'\n'):
                         raise ValueError('Oversized or truncated laser line')
                     self.raw.extend(line)
-                    if len(self.raw) > 1_000_000: raise ValueError('Oversized laser stream')
+                    if len(self.raw) > 20_000*self.scan_count: raise ValueError('Oversized laser stream')
                     saved.write(line)
                     if stream.error is None:
                         try:
@@ -121,14 +138,20 @@ class ProbeSensors:
                             with self.lock:
                                 self.laser_error = type(exc).__name__+': '+str(exc)
                                 self.latest_pose = None
+                            self._publish_state('error')
                         else:
                             if stream.records:
+                                converted = None
+                                if self.base_converter is not None and row_is_scan(line):
+                                    converted = self.base_converter.convert(stream.records[-1])
+                                    self.base_poses.append(converted)
+                                    self._publish_state('tracking')
                                 with self.lock:
-                                    self.latest_pose = copy.deepcopy(stream.records[-1])
+                                    self.latest_pose = copy.deepcopy(converted or stream.records[-1])
                     # After tracking failure keep draining the SAME finite
                     # acquisition so QT/II can finish; never recover the pose.
             if stream.error is None: stream.finish()
-            _, summary = validate_laser(self.raw, self.laser_started_wall, time.time())
+            _, summary = validate_laser(self.raw, self.laser_started_wall, time.time(), scan_count=self.scan_count)
             with self.lock: self.laser_summary = summary
         except Exception as exc:
             with self.lock:
@@ -136,6 +159,14 @@ class ProbeSensors:
                 self.latest_pose = None
         finally:
             with self.lock: self.poses = list(stream.records)
+            self._publish_state('stopped')
+
+    def _publish_state(self, state):
+        if self.base_converter is None: return
+        temporary = self.output/'environment-pose.tmp'
+        temporary.write_text(json.dumps(dict(state=state, source='lidar', session_id=self.session_id,
+            history=self.base_poses[-30:]))+'\n')
+        temporary.replace(self.output/'environment-pose.json')
 
     def laser_pose(self):
         with self.lock:
@@ -172,7 +203,7 @@ class ProbeSensors:
             self.camera.terminate()
         self._end_process(self.camera, 4, errors, 'camera')
         # Normal completion retains all 50 scans including the stopped tail.
-        self._end_process(self.laser, 6, errors, 'laser')
+        self._end_process(self.laser, 65 if self.revolution else 6, errors, 'laser')
         if self.laser_worker is not None: self.laser_worker.join(timeout=1)
         if any(worker is not None and worker.is_alive() for worker in (self.camera_worker, self.laser_worker)):
             errors.append('Sensor worker did not exit')
@@ -186,7 +217,13 @@ class ProbeSensors:
             summary = self.laser_summary
         (self.output/'frames.json').write_text(json.dumps(frames, indent=2)+'\n')
         (self.output/'laser-poses.json').write_text(json.dumps(poses, indent=2)+'\n')
-        return dict(completed=not errors and len(frames) >= 5 and len(poses) == 50 and summary is not None,
+        if self.base_converter is not None:
+            (self.output/'base-poses.json').write_text(json.dumps(self.base_poses, indent=2)+'\n')
+        return dict(completed=not errors and len(frames) >= 5 and len(poses) == self.scan_count and summary is not None,
                     resolve_small_cycles=self.resolve_small_cycles,
                     errors=errors, camera_frames=len(frames), laser_poses=len(poses), laser_summary=summary,
                     laser_sha256=hashlib.sha256(self.raw).hexdigest(), cloud_api_calls=0)
+
+
+def row_is_scan(line):
+    return json.loads(line).get('type') == 'scan'

@@ -20,15 +20,15 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-CAMERA_PYTHON = '/tmp/apexnav-d435i-check-4vn64rhk/bin/python'
+CAMERA_PYTHON = str(ROOT/'experiment_notes/tracer-mini-bringup-20261207/camera-venv/bin/python')
 LIMIT_S = 20
 
 
-def validate_laser(raw, started_wall, ended_wall):
+def validate_laser(raw, started_wall, ended_wall, *, scan_count=50):
     """Validate complete finite acquisition, not just a successful final line."""
     rows = [json.loads(line) for line in raw.splitlines()]
-    if len(rows) != 52:
-        raise ValueError('Expected metadata, 50 scans and summary')
+    if scan_count not in (50, 600) or len(rows) != scan_count+2:
+        raise ValueError('Expected metadata, bounded scans and summary')
     meta, scans, summary = rows[0], rows[1:-1], rows[-1]
     expected = dict(type='metadata', model='URG-04LX-UG01', frame='laser_unaligned',
                     count=682, scan_period_s=.1, range_min_m=.02, range_max_m=5.6,
@@ -39,7 +39,7 @@ def validate_laser(raw, started_wall, ended_wall):
             or not math.isclose(meta.get('angle_increment_rad', 0), 2*math.pi/1024, abs_tol=1e-10)):
         raise ValueError('Unexpected laser geometry')
     if (summary.get('type') != 'summary' or summary.get('completed') is not True
-            or summary.get('scans') != 50 or summary.get('stop_acknowledged') is not True
+            or summary.get('scans') != scan_count or summary.get('stop_acknowledged') is not True
             or summary.get('sensor_idle') is not True or summary.get('signal') != 0
             or summary.get('error') is not None or summary.get('starts_motion') is not False):
         raise ValueError('Laser capture/stop/idle verification failed')

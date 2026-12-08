@@ -102,10 +102,14 @@ int main(int argc, char **argv) {
              "\"soft_wall_limit_seconds\":15,\"external_timeout_required\":true}");
         return 0;
     }
-    if (argc != 2 || strcmp(argv[1], "--capture")) {
-        fputs("Usage: urg_capture [--capture]\n", stderr);
+    if (argc != 2 || (strcmp(argv[1], "--capture") && strcmp(argv[1], "--capture-revolution"))) {
+        fputs("Usage: urg_capture [--capture|--capture-revolution]\n", stderr);
         return 2;
     }
+    /* SCIP's two-digit count cannot encode 600. Stream mode is bounded here
+     * by count, wall time, alarm AND the caller's external timeout. */
+    const int revolution = !strcmp(argv[1], "--capture-revolution");
+    const int scan_count = revolution ? 600 : SCANS;
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction action = {0};
     action.sa_handler = on_signal;
@@ -114,7 +118,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGALRM, &action, NULL);
     sigaction(SIGPIPE, &action, NULL);
-    alarm(15);
+    alarm(revolution ? 70 : 15);
     double started = now(CLOCK_MONOTONIC);
     const char *error = NULL;
     int lockfd = -1, opened = 0, have_settings = 0, exclusive = 0, captured = 0;
@@ -156,12 +160,12 @@ int main(int argc, char **argv) {
            "\"count\":682,\"scan_period_s\":0.1,\"range_min_m\":0.02,\"range_max_m\":5.6,"
            "\"starts_motion\":false,\"time_is_synchronized\":false}\n",
            urg_step2rad(&urg, first), urg_step2rad(&urg, 1));
-    if (urg_start_measurement(&urg, URG_DISTANCE, SCANS, 0) < 0) {
+    if (urg_start_measurement(&urg, URG_DISTANCE, revolution ? 0 : SCANS, 0) < 0) {
         error = "Scan start failed"; goto finish;
     }
     long previous = -1;
-    for (int i = 0; i < SCANS && !interrupted; ++i) {
-        if (now(CLOCK_MONOTONIC) - started > 12) { error = "Capture time limit reached"; break; }
+    for (int i = 0; i < scan_count && !interrupted; ++i) {
+        if (now(CLOCK_MONOTONIC) - started > (revolution ? 67 : 12)) { error = "Capture time limit reached"; break; }
         long sensor_ms = -1;
         unsigned long long sdk_stamp = 0;
         double before = now(CLOCK_MONOTONIC);
@@ -198,7 +202,7 @@ finish:
         close(lockfd);
     }
     alarm(0);
-    int ok = !error && !interrupted && captured == SCANS && stop_ok && idle;
+    int ok = !error && !interrupted && captured == scan_count && stop_ok && idle;
     printf("{\"type\":\"summary\",\"completed\":%s,\"scans\":%d,"
            "\"stop_acknowledged\":%s,\"sensor_idle\":%s,\"signal\":%d,\"starts_motion\":false,",
            ok ? "true" : "false", captured, stop_ok ? "true" : "false", idle ? "true" : "false", interrupted);

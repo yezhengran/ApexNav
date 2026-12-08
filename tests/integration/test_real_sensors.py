@@ -20,8 +20,9 @@ from rclpy.qos import qos_profile_sensor_data
 ROOT = Path(__file__).resolve().parents[2]
 CHILD = r'''
 import sys, time
-from real_world_test_example import can_odometry, sensor_node
+from real_world_test_example import environment_pose, sensor_node
 class Receiver:
+    def __init__(self, path): pass
     def start(self):
         self.origin=time.time()
         if sys.argv[4]=='startup': raise RuntimeError('synthetic unavailable interface')
@@ -31,8 +32,9 @@ class Receiver:
             raise RuntimeError('synthetic CAN feedback lost')
         stamp=time.time()-.005 if stamp is None else stamp
         return stamp, .05*(stamp-self.origin), 0., 0., .05, 0.
-can_odometry.ReceiveOnlyOdometry=Receiver
+environment_pose.EnvironmentReceiver=Receiver
 raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
+    '--environment-pose','synthetic-pose.json',
     '--allow-diagnostic-calibration','--camera-url',sys.argv[2],
     '--output',sys.argv[3],'--seconds','4']))
 '''

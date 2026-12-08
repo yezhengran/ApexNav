@@ -15,7 +15,12 @@ from .laser_registration import LocalizationRejected, register_pair, scan_cloud
 class LaserTracker:
     MAX_AGE_S = .20
 
-    def __init__(self, metadata, *, resolve_small_cycles=False):
+    def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False):
+        if scan_count not in (50, 600):
+            raise ValueError('Only bounded 50/600-frame sessions are supported')
+        self.scan_count = scan_count
+        self.close_revolution = close_revolution
+        self.first_cloud = None
         expected = dict(type='metadata', model='URG-04LX-UG01', frame='laser_unaligned',
                         count=682, scan_period_s=.1, range_min_m=.02, range_max_m=5.6,
                         starts_motion=False, time_is_synchronized=False)
@@ -46,7 +51,7 @@ class LaserTracker:
     def _update(self, row, now):
         mono, tick = row.get('receive_monotonic_s'), row.get('sensor_ms')
         if (row.get('type') != 'scan' or type(row.get('index')) is not int
-                or row['index'] != self.sequence+1 or not 0 <= row['index'] < 50
+                or row['index'] != self.sequence+1 or not 0 <= row['index'] < self.scan_count
                 or type(tick) is not int or not 0 <= tick < 2**24
                 or type(mono) not in (int, float) or not math.isfinite(mono)
                 or not math.isfinite(now) or not 0 <= now-mono <= self.MAX_AGE_S
@@ -61,19 +66,34 @@ class LaserTracker:
             if not .05 <= sensor_dt <= .25 or not 0 < host_dt <= .25 or abs(host_dt-sensor_dt) > .10:
                 raise LocalizationRejected('Laser time discontinuity or queued stream')
         current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'])
+        if self.first_cloud is None:
+            self.first_cloud = current
         quality = None
         if self.previous is not None:
             delta, quality = register_pair(current, self.previous,
                                            resolve_small_cycles=self.resolve_small_cycles)
             self.pose = self.pose@delta
             self.yaw += math.atan2(delta[1, 0], delta[0, 0])
+        closure = None
+        if self.close_revolution and math.radians(355) <= self.yaw <= math.radians(365):
+            absolute, closure = register_pair(current, self.first_cloud, initial=self.pose,
+                resolve_small_cycles=self.resolve_small_cycles)
+            corrected = 2*math.pi + math.atan2(absolute[1, 0], absolute[0, 0])
+            angle_correction = corrected-self.yaw
+            position_correction = float(np.linalg.norm(absolute[:2, 2]-self.pose[:2, 2]))
+            if abs(angle_correction) > math.radians(5) or position_correction > .06:
+                raise LocalizationRejected('Revolution closure disagrees with sequential laser tracking')
+            closure = dict(closure, yaw_correction_rad=angle_correction,
+                           position_correction_m=position_correction)
+            self.pose, self.yaw = absolute, corrected
         self.previous = current
         self.previous_row = dict(sensor_ms=tick, receive_monotonic_s=mono)
         self.sequence = row['index']
         self.last_result = dict(sequence=self.sequence, receive_monotonic_s=mono,
+            receive_wall_s=row.get('receive_wall_s'),
             xy_m=self.pose[:2, 2].tolist(), yaw_rad=self.yaw, matched=self.sequence > 0,
             coordinate_frame='laser_unaligned', time_is_synchronized=False,
-            diagnostic_only=True, navigation_ready=False, quality=quality)
+            diagnostic_only=True, navigation_ready=False, quality=quality, loop_closure=closure)
         return self.sample(now)
 
     def sample(self, now_monotonic):
@@ -91,7 +111,9 @@ class LaserTracker:
 
 class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
-    def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False):
+    def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False):
+        if scan_count not in (50, 600): raise ValueError('Invalid finite scan count')
+        self.scan_count, self.close_revolution = scan_count, close_revolution
         self.clock = clock
         self.resolve_small_cycles = resolve_small_cycles
         self.buffer = bytearray()
@@ -106,7 +128,7 @@ class LiveLaserStream:
             raise LocalizationRejected('Stream is latched invalid: '+self.error)
         try:
             self.total_bytes += len(block)
-            if self.total_bytes > 1_000_000:
+            if self.total_bytes > 20_000*self.scan_count:
                 raise LocalizationRejected('Finite laser stream exceeded size limit')
             self.buffer.extend(block)
             while b'\n' in self.buffer:
@@ -116,7 +138,8 @@ class LiveLaserStream:
                 if self.summary is not None:
                     raise LocalizationRejected('Data after laser summary')
                 if self.tracker is None:
-                    self.tracker = LaserTracker(row, resolve_small_cycles=self.resolve_small_cycles)
+                    self.tracker = LaserTracker(row, resolve_small_cycles=self.resolve_small_cycles,
+                        scan_count=self.scan_count, close_revolution=self.close_revolution)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)
@@ -128,8 +151,8 @@ class LiveLaserStream:
                                   receipt_to_result_seconds=end-row['receive_monotonic_s'])
                     self.records.append(result)
                 elif row.get('type') == 'summary':
-                    if (self.tracker.sequence != 49 or row.get('completed') is not True
-                            or row.get('scans') != 50 or row.get('sensor_idle') is not True
+                    if (self.tracker.sequence != self.scan_count-1 or row.get('completed') is not True
+                            or row.get('scans') != self.scan_count or row.get('sensor_idle') is not True
                             or row.get('stop_acknowledged') is not True or row.get('signal') != 0
                             or row.get('starts_motion') is not False or row.get('error') is not None):
                         raise LocalizationRejected('Incomplete live tracking or unverified laser stop')
@@ -145,7 +168,7 @@ class LiveLaserStream:
             raise LocalizationRejected('Stream is latched invalid: '+self.error)
         # After the fixed final scan, the producer performs QT/II instead of
         # producing more poses. No control consumer may use this as a heartbeat.
-        if self.tracker is not None and 0 <= self.tracker.sequence < 49:
+        if self.tracker is not None and 0 <= self.tracker.sequence < self.scan_count-1:
             try:
                 self.tracker.sample(self.clock())
             except Exception as exc:
@@ -153,5 +176,5 @@ class LiveLaserStream:
                 raise
 
     def finish(self):
-        if self.error is not None or self.buffer or self.summary is None or len(self.records) != 50:
+        if self.error is not None or self.buffer or self.summary is None or len(self.records) != self.scan_count:
             raise LocalizationRejected('Live laser stream did not finish cleanly')

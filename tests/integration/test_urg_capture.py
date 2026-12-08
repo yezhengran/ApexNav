@@ -53,6 +53,7 @@ class Emulator:
         buffer = b''
         scan = None
         next_scan = 0
+        continuous = False
         try:
             while not self.done.is_set():
                 if select.select([self.master], [], [], .002)[0]:
@@ -85,7 +86,8 @@ class Emulator:
                             if self.fault == 'stop_state':
                                 packet = packet.replace(b'LASR:OFF;7', b'LASR:OFF;8')
                             self.write(packet)
-                        elif command == b'MD0044072501050':
+                        elif command in (b'MD0044072501050', b'MD0044072501000'):
+                            continuous = command.endswith(b'000')
                             self.write(command+b'\n00P\n\n')
                             scan = 0
                             next_scan = time.monotonic()+.005
@@ -96,13 +98,14 @@ class Emulator:
                     if self.fault == 'time' and scan == 1:
                         tick = (1<<24)-1000
                     payload = b''.join(encoded(value, 3) for value in self.ranges_mm)
-                    packet = (f'MD00440725010{49-scan:02d}\n'.encode()+b'99b\n'
+                    remaining = 0 if continuous else 49-scan
+                    packet = (f'MD00440725010{remaining:02d}\n'.encode()+b'99b\n'
                               +checked(encoded(tick, 4)))
                     packet += b''.join(checked(payload[i:i+64]) for i in range(0, len(payload), 64))+b'\n'
                     if self.fault == 'checksum' and scan == 2:
                         packet = packet[:-3]+b'!\n\n'
                     self.write(packet)
-                    scan = scan+1 if scan < 49 else None
+                    scan = scan+1 if continuous or scan < 49 else None
                     next_scan = time.monotonic()+self.interval_s
         except BaseException as exc:
             self.error = exc
@@ -133,11 +136,11 @@ class TestUrgCapture(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def capture(self, fault=None, cancel=False):
+    def capture(self, fault=None, cancel=False, revolution=False):
         em = Emulator(fault)
         try:
             env = dict(os.environ, URG_TEST_DEVICE=em.path)
-            p = subprocess.Popen([str(self.binary), '--capture'], env=env,
+            p = subprocess.Popen([str(self.binary), '--capture-revolution' if revolution else '--capture'], env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             prefix = ''
             if cancel:
@@ -175,6 +178,23 @@ class TestUrgCapture(unittest.TestCase):
         self.assertEqual(records[-1]['scans'], 2)
         self.assertTrue(records[-1]['sensor_idle'])
         self.assertEqual(commands.count(b'MD0044072501050'), 1)
+
+    def test_revolution_stream_is_bounded_and_closes_laser(self):
+        code, records, commands = self.capture(revolution=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(records), 602)
+        self.assertEqual(records[-1]['scans'], 600)
+        self.assertTrue(records[-1]['completed'])
+        self.assertTrue(records[-1]['sensor_idle'])
+        self.assertEqual(commands.count(b'MD0044072501000'), 1)
+
+    def test_revolution_cancel_and_checksum_failure_do_not_retry(self):
+        for fault, cancel in [(None, True), ('checksum', False)]:
+            with self.subTest(fault=fault):
+                code, records, commands = self.capture(fault, cancel=cancel, revolution=True)
+                self.assertNotEqual(code, 0)
+                self.assertTrue(records[-1]['sensor_idle'])
+                self.assertEqual(commands.count(b'MD0044072501000'), 1)
 
     def test_timeout_and_repeated_time_stop(self):
         for fault in ('timeout', 'time'):
