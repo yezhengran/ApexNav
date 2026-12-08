@@ -46,8 +46,9 @@ RGB-D映射使用曝光时刻的插值位姿，失联/更换原点/帧停滞则�
 显式 `--odometry-source can-diagnostic` 仅发布 `/diagnostics/chassis/odom`，
 不发布世界TF或地图深度/位姿，不能冒充主要定位来源。
 
-此有限动作程序还不是 `objectnav/action_request` 的自动执行器；目标导航自动避障、
-动作回执和长程闭环地图仍需后续接入，不能把一次转圈验收写成完整自主找物成功。
+此有限转圈程序不接 `objectnav/action_request`；该接口的新实现见
+[有界动作执行器](ACTION_EXECUTION.zh-CN.md)，目前仅完成合成控制/碰撞/回执验证。
+真实行走、地图与停止距离尚待联合验收，不能把一次转圈验收写成完整自主找物成功。
 第三次实测独立首尾核验为RGB-D 359.44°、近同时刻雷达359.54°，实际约一圈；
 在线累计位姿在闭合前保护退出，约3.94°/8.4cm累计差尚需处理。详见
 [独立实验记录](../docs/experiments/2026-12-08-tracer-environment-motion.zh-CN.md)，不将停车后核验冒充在线正常完成。

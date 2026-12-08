@@ -28,6 +28,10 @@ def arguments(argv=None):
     p.add_argument('--navigate', action='store_true')
     p.add_argument('--output', type=Path)
     p.add_argument('--budget-cny', type=float, default=1.)
+    p.add_argument('--budget-ledger', type=Path,
+                   help='Reuse this task\'s existing ledger without resetting spend or limit')
+    p.add_argument('--task-token', type=int,
+                   help='Explicit positive token shared with the physical executor')
     p.add_argument('--task-timeout', type=float, default=300.)
     p.add_argument('--rgb-topic', default='/camera/camera/color/image_raw')
     p.add_argument('--depth-topic', default='/camera/camera/aligned_depth_to_color/image_raw')
@@ -42,7 +46,25 @@ def arguments(argv=None):
         p.error('Invalid budget or task timeout')
     if a.fusion_threshold is not None and not 0 < a.fusion_threshold <= 1:
         p.error('Fusion threshold must be in (0,1]')
+    if a.task_token is not None and a.task_token <= 0:
+        p.error('--task-token must be positive')
     return a
+
+
+def budget_ledger(args):
+    """Never replenish a task budget when moving from diagnosis to navigation."""
+    if args.budget_ledger is not None:
+        ledger = args.budget_ledger.resolve(strict=True)
+        state = json.loads(ledger.read_text())
+        limit = state.get('limit_cny')
+        if (type(limit) not in (int, float) or not math.isfinite(limit)
+                or not 0 < limit <= args.budget_cny or not isinstance(state.get('calls'), dict)):
+            raise ValueError('Existing ledger exceeds this task budget or is invalid')
+        return ledger
+    ledger = args.output/'budget.json'
+    with ledger.open('x') as stream:
+        json.dump(dict(limit_cny=args.budget_cny, initial_spent_cny=0, calls={}), stream)
+    return ledger
 
 
 def validate_action_receipt(request, receipt):
@@ -92,8 +114,7 @@ def run(args):
     from .objectnav_review import WorldFrame, WorldTargetReviewer, target_policy, proposals
 
     args.output.mkdir(parents=True, exist_ok=False)
-    ledger = args.output/'budget.json'
-    ledger.write_text(json.dumps(dict(limit_cny=args.budget_cny, initial_spent_cny=0, calls={})))
+    ledger = budget_ledger(args)
     query = args.detector_text
     if query is None:
         query = QwenReviewer(ledger, target_confidence=True, target_mode='description').resolve_target(
@@ -102,12 +123,13 @@ def run(args):
     backend = QwenReviewer(ledger, target_confidence=True, choice_id_policy='image_order_v1',
         prompt_policy='semantic_guard_v2', target_mode='description' if policy['description_mode'] else 'objectnav',
         context_views=policy['description_mode'])
-    token = time.time_ns()
+    token = args.task_token or time.time_ns()
     view = WorldTargetReviewer(policy, backend, args.output, token)
     detector, sam, itm = GroundingDINOClient(), MobileSAMClient(), BLIP2ITMClient()
     (args.output/'target.json').write_text(json.dumps({**{k:v for k,v in policy.items() if k != 'target'},
         **vars(policy['target']), 'task_token': token, 'step_deadline': None,
-        'task_timeout_s': args.task_timeout, 'starts_can_driver': False}, ensure_ascii=False, indent=2)+'\n')
+        'task_timeout_s': args.task_timeout, 'budget_ledger': str(ledger),
+        'starts_can_driver': False}, ensure_ascii=False, indent=2)+'\n')
 
     class Transport(Node):
         def __init__(self):

@@ -1,0 +1,291 @@
+"""Opt-in finite ROS action executor; default preview never opens CAN.
+
+Requires an already-running finite environmental sensor session, a fixed task
+token, observed floor coverage and explicit per-run action/distance budgets.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+from pathlib import Path
+import signal
+import struct
+import tempfile
+import threading
+import time
+
+from . import tracer_move_10cm as can
+from .action_execution import ActionGuard, StopProbe, motion_payload, validate_pose, validate_request
+from .environment_pose import relative_motion
+
+
+class Feedback(can.Feedback):
+    @staticmethod
+    def validate_value(can_id, value):
+        if can_id == 0x221:
+            v, w, lateral, steering = value
+            if not -5 <= v <= 50 or abs(w) > 180 or lateral or steering:
+                raise StopProbe('Unhealthy execution speed feedback')
+        else:
+            can.Feedback.validate_value(can_id, value)
+
+
+class ActionCanIO(can.CanIO):
+    feedback_type = Feedback
+
+    @staticmethod
+    def validate_outgoing(can_id, payload):
+        if can_id == 0x111 and len(payload) == 8:
+            v, w, lateral, steering = struct.unpack('>hhhh', payload)
+            if not lateral and not steering and payload == motion_payload(v, w):
+                return
+        elif can_id == 0x421 and payload == bytes([1])+bytes(7):
+            return
+        raise StopProbe('Disallowed execution CAN frame')
+
+
+class CommandWatchdog:
+    """Latched command lock: a stalled main loop cannot resume nonzero TX."""
+    def __init__(self, io):
+        self.io = io
+        self.lock, self.quit = threading.Lock(), threading.Event()
+        self.tick = time.monotonic()
+        self.reason = None
+        self.worker = threading.Thread(target=self._watch, daemon=True)
+
+    def start(self): self.worker.start()
+
+    def trip(self, reason):
+        with self.lock:
+            self.reason = self.reason or reason
+            self.io.send(0x111, motion_payload(0, 0))
+
+    def send(self, v, w):
+        with self.lock:
+            if self.reason: raise StopProbe(self.reason)
+            if time.monotonic()-self.tick > .1:
+                self.reason = 'Independent command watchdog expired'
+                self.io.send(0x111, motion_payload(0, 0))
+                raise StopProbe(self.reason)
+            self.io.send(0x111, motion_payload(v, w))
+            self.tick = time.monotonic()
+
+    def _watch(self):
+        tripped = None
+        while not self.quit.wait(.02):
+            with self.lock:
+                if time.monotonic()-self.tick > .10:
+                    self.reason = self.reason or 'Independent command watchdog expired'
+                if self.reason:
+                    tripped = time.monotonic() if tripped is None else tripped
+                    try: self.io.send(0x111, motion_payload(0, 0))
+                    except Exception: pass  # Main finally still records stop verification.
+                    if time.monotonic()-tripped > 3.: return
+
+    def close(self):
+        self.quit.set()
+        if self.worker.is_alive(): self.worker.join(timeout=.3)
+
+
+def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False):
+    """Stop first; only then emit a success receipt backed by environment pose."""
+    receipt = {k: request[k] for k in ('task_token', 'request_id', 'action')}
+    receipt.update(status='failed', stopped=False, pose_source='lidar')
+    guard = None
+    try:
+        pose = sensors.pose()
+        io.feedback.check(time.monotonic(), stationary=True, commanded=True)
+        guard = ActionGuard(request, pose, io.feedback.wheels(), time.monotonic())
+        while True:
+            tick = time.monotonic()
+            if cancelled() or io.cancelled: raise StopProbe('Task cancelled')
+            io.receive(0)
+            io.feedback.check(time.monotonic(), commanded=True)
+            pose = sensors.pose()
+            command, measured = guard.command(pose, io.feedback.wheels(), time.monotonic())
+            receipt['measurement'] = measured
+            if command == (0, 0): break
+            sensors.check(pose, command)
+            if cancelled() or io.cancelled: raise StopProbe('Task cancelled before TX')
+            watchdog.send(*command)
+            time.sleep(max(0., .02-(time.monotonic()-tick)))
+    except Exception as exc:
+        receipt['error'] = type(exc).__name__+': '+str(exc)
+        watchdog.trip(receipt['error'])
+    finally:
+        # Deliberately stop the watchdog before the bounded stop helper; no
+        # nonzero sender remains and the helper supplies its own zero stream.
+        watchdog.close()
+        stopped = can.stop_and_check(io)
+        receipt['stop'] = stopped
+        receipt['stopped'] = stopped['stationary_feedback_verified']
+    try:
+        if 'error' in receipt or not receipt['stopped'] or guard is None:
+            raise StopProbe(receipt.get('error', 'CAN stop not verified'))
+        first = sensors.pose()
+        receipt['measurement'] = guard.final(first, time.monotonic())
+        started = time.monotonic()
+        while time.monotonic()-started < .5:
+            if cancelled() or io.cancelled: raise StopProbe('Cancelled during stop verification')
+            io.receive(.02)
+            io.feedback.check(time.monotonic(), stationary=True)
+            current = sensors.pose(); validate_pose(current, time.monotonic())
+            d = relative_motion(first, current)
+            if d['displacement_m'] > .01 or abs(d['angle_deg']) > .5:
+                raise StopProbe('Environmental stop not verified')
+        receipt.update(status='completed', environmental_stop_verified=True)
+    except Exception as exc:
+        receipt['error'] = str(exc)
+    receipt['stamp_ns'] = time.time_ns()
+    return receipt
+
+
+def arguments(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--execute', action='store_true')
+    p.add_argument('--task-token', type=int)
+    p.add_argument('--sensor-directory', type=Path)
+    p.add_argument('--calibration', type=Path)
+    p.add_argument('--laser-self-mask', type=Path)
+    p.add_argument('--output', type=Path)
+    p.add_argument('--allow-diagnostic-calibration', action='store_true')
+    p.add_argument('--padding', type=float, default=.20)
+    p.add_argument('--max-actions', type=int, default=1)
+    p.add_argument('--max-forward-m', type=float, default=.25)
+    p.add_argument('--max-turn-deg', type=float, default=18.)
+    p.add_argument('--seconds', type=float, default=45.)
+    args = p.parse_args(argv)
+    if args.execute and (not args.task_token or args.task_token <= 0 or any(v is None for v in
+                        (args.sensor_directory, args.calibration, args.output))):
+        p.error('--execute needs positive task token, sensor directory, calibration and new output')
+    if not (1 <= args.max_actions <= 8 and 0 <= args.max_forward_m <= 1.
+            and 0 <= args.max_turn_deg <= 90 and 1 <= args.seconds <= 50 and .08 <= args.padding <= .30):
+        p.error('Finite action/session limits exceeded')
+    return args
+
+
+def main(argv=None):
+    args = arguments(argv)
+    if not args.execute:
+        print(json.dumps(dict(mode='offline-plan', opens_device=False, starts_motion=False,
+            action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
+            max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
+            requires_observed_floor=True, no_can_pose_fallback=True)))
+        return 0
+    import rclpy
+    from rclpy.signals import SignalHandlerOptions
+    from std_msgs.msg import String, Empty
+    from .action_sensors import ActionSensors
+    from .can_odometry import interface_info
+    from .tracer_turn_10deg import require_idle_commands
+    args.output.mkdir(parents=True, exist_ok=False)
+    report = dict(task_token=args.task_token, receipts=[], completed=False,
+        pose_source='lidar', can_role='fault_checks_only',
+        limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,
+                    max_turn_deg=args.max_turn_deg, seconds=args.seconds, padding_m=args.padding),
+        source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                       for p in Path(__file__).parent.glob('*.py')})
+    io = sensors = node = watchdog = can_lock = None
+    executor_thread = None
+    stop_event = threading.Event()
+    request_lock = threading.Lock()
+    pending = []
+    handlers = {}
+    try:
+        # Keep this lock until final stop verification and socket closure.
+        can_lock = (Path(tempfile.gettempdir())/'apexnav-tracer-can0.lock').open('a')
+        fcntl.flock(can_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        can.validate_interface(interface_info()); require_idle_commands()
+        sensors = ActionSensors(args.sensor_directory, args.calibration,
+            allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
+            self_mask=args.laser_self_mask)
+        report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
+        sensors.start()
+        io = ActionCanIO()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers[sig] = signal.signal(sig, lambda *_: stop_event.set())
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        node = rclpy.create_node('environment_action_executor')
+        pub = node.create_publisher(String, '/real_world/objectnav/action_receipt', 10)
+        def request(msg):
+            try:
+                data = json.loads(msg.data)
+                with request_lock:
+                    if pending or data.get('task_token') != args.task_token: raise StopProbe('Concurrent or wrong-task request')
+                    pending.append(data)
+            except Exception:
+                stop_event.set()
+        node.create_subscription(String, '/real_world/objectnav/action_request', request, 10)
+        for topic in ('/real_world/objectnav/stop', '/traj_server/stop'):
+            node.create_subscription(Empty, topic, lambda _: stop_event.set(), 10)
+        # Separate ROS callback thread keeps stop messages responsive while
+        # the main thread executes a bounded physical action.
+        executor_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+        executor_thread.start()
+        started = time.monotonic()
+        def cancelled():
+            return (stop_event.is_set() or not rclpy.ok() or not executor_thread.is_alive()
+                    or time.monotonic()-started >= args.seconds)
+        while time.monotonic()-started < 2.:
+            if cancelled(): raise StopProbe('Cancelled before enable')
+            io.receive(.02)
+        io.feedback.check(time.monotonic(), stationary=True)
+        pose = sensors.pose(); validate_pose(pose, time.monotonic())
+        sensors.check(pose, (0, 0))  # Unknown floor rejects even BEFORE enable.
+        io.send(0x111, motion_payload(0, 0))
+        if io.feedback.latest[0x211][0][1] == 0:
+            io.send(0x421, bytes([1])+bytes(7))
+            enabled = time.monotonic()
+            while io.feedback.latest[0x211][0][1] != 1:
+                if cancelled() or time.monotonic()-enabled > .8:
+                    raise StopProbe('CAN control mode acknowledgement missing')
+                io.send(0x111, motion_payload(0, 0)); io.receive(.02)
+                io.feedback.check(time.monotonic(), stationary=True)
+        previous_id, used_forward, used_turn = 0, 0., 0.
+        while not cancelled():
+            tick = time.monotonic()
+            io.receive(0); io.feedback.check(time.monotonic(), stationary=True, commanded=True)
+            pose = sensors.pose(); validate_pose(pose, time.monotonic())
+            with request_lock: item = pending[0] if pending else None
+            if item is not None:
+                item = validate_request(item, args.task_token, previous_id, time.time_ns())
+                used_forward += item['forward_m']; used_turn += abs(math.degrees(item['yaw_rad']))
+                if (len(report['receipts']) >= args.max_actions or used_forward > args.max_forward_m+1e-9
+                        or used_turn > args.max_turn_deg+1e-9
+                        or time.monotonic()+item['max_duration_s']+2 > started+args.seconds):
+                    raise StopProbe('Approved action/session budget exceeded')
+                watchdog = CommandWatchdog(io); watchdog.start()
+                receipt = execute_action(item, io, sensors, watchdog, cancelled=cancelled)
+                report['receipts'].append(receipt); previous_id = item['request_id']
+                with request_lock: pending.clear()
+                pub.publish(String(data=json.dumps(receipt)))
+                if receipt['status'] != 'completed': raise StopProbe(receipt.get('error', 'Action failed'))
+                if len(report['receipts']) == args.max_actions: break
+            else:
+                io.send(0x111, motion_payload(0, 0))
+                time.sleep(max(0., .02-(time.monotonic()-tick)))
+        report['completed'] = bool(report['receipts']) and all(r['status']=='completed' for r in report['receipts'])
+        report['task_navigation_success'] = False  # A bounded action receipt is not semantic arrival.
+    except Exception as exc:
+        report['error'] = type(exc).__name__+': '+str(exc)
+    finally:
+        if watchdog is not None: watchdog.close()
+        if io is not None:
+            report['final_stop'] = can.stop_and_check(io)
+            if not report['final_stop']['stationary_feedback_verified']: report['completed'] = False
+            io.sock.close()
+            (args.output/'can-events.json').write_text(json.dumps(io.events)+'\n')
+        if sensors is not None: sensors.close()
+        if can_lock is not None: can_lock.close()
+        if node is not None:
+            rclpy.shutdown()
+            if executor_thread is not None: executor_thread.join(timeout=1)
+            node.destroy_node()
+        for sig, handler in handlers.items(): signal.signal(sig, handler)
+        (args.output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
+    print(json.dumps(report))
+    return 0 if report.get('completed') else 1
+
+
+if __name__ == '__main__': raise SystemExit(main())

@@ -61,6 +61,13 @@ docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
 
 ## 后续维护
 
+2026-12-08盆栽任务动作接口：完整454项unit通过；3项
+`integration/test_action_executor.py` 与2项 `integration/test_physical_objectnav.py` 通过。
+新执行器测试使用合成CAN/环境位姿，覆盖真实ROS请求、延迟控制模式回执、障碍拒绝、
+运动期间停止和环境停稳回执；单元测试另覆盖共享预算、支架限定距离过滤和独立看门狗。
+这些结果不等于真实行走或完整找物验收。现场静止结果见
+[盆栽检查记录](../docs/experiments/2026-12-08-tracer-plant-approach.zh-CN.md)。
+
 2026-12-08环境位姿迁移、关键帧及小循环修正：完整437项unit通过；`test_environment_pose.py` 覆盖
 雷达→底盘杠杆臂、连续yaw/插值、关键帧抑制静止累计漂移、轮轴/车身中心区别、
 前进与转圈环境完成条件和全流程故障停车。

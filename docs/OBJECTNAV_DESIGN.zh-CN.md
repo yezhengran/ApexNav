@@ -106,7 +106,7 @@ Habitat目标真值只用于评测指标与离线检查，不进入在线Qwen请
 | 结果 | `basic_utils/record_episode/experiment.py` | 唯一身份与事件 → CSV、视频、provenance和恢复边界 |
 | 离线验收 | `docker/audit_annular.py`及各冻结批次审计器 | 原件 → 像素/几何/调用/费用/视频检查，不修改在线分数 |
 
-`llm/answers/`是已有语义先验缓存；最终配置不需要另启在线Ollama。ROS2连续速度控制/轨迹模块和原`real_world_test_example/` Habitat示例不属于本次离散评测主链。迁移分支已完成Tracer Mini有界10 cm前进验证及[自由文本目标接口](../real_world_test_example/TARGET_SEARCH.zh-CN.md)。2026-12-08新增[实机共享 ObjectNav](../real_world_test_example/OBJECTNAV_SHARED.zh-CN.md)：直接复用本页最终版FSM/复查链，以真实RGB-D/TF与动作完成回执替换仿真输入/执行，不依赖Habitat运行时。实机取消400步观测截止，并继续禁用按步数放宽候选；仿真保持原行为。旧连续FSM保留兼容，没有另复制一套C2算法。环境定位与有界CAN执行器尚须按新协议完成对接和整机验收，不能把接口测试视作自主找物成功，也不得与仿真已验收结果合并统计。
+`llm/answers/`是已有语义先验缓存；最终配置不需要另启在线Ollama。ROS2连续速度控制/轨迹模块和原`real_world_test_example/` Habitat示例不属于本次离散评测主链。迁移分支已完成Tracer Mini有界10 cm前进验证及[自由文本目标接口](../real_world_test_example/TARGET_SEARCH.zh-CN.md)。2026-12-08新增[实机共享 ObjectNav](../real_world_test_example/OBJECTNAV_SHARED.zh-CN.md)：直接复用本页最终版FSM/复查链，以真实RGB-D/TF与动作完成回执替换仿真输入/执行，不依赖Habitat运行时。实机取消400步观测截止，并继续禁用按步数放宽候选；仿真保持原行为。旧连续FSM保留兼容，没有另复制一套C2算法。环境定位与[有界CAN执行器](../real_world_test_example/ACTION_EXECUTION.zh-CN.md)已完成协议和合成控制测试；真实行走、地图可达性和承载家具停止距离仍待联合验收，不能把接口测试视作自主找物成功，也不得与仿真已验收结果合并统计。
 
 ## 3. 一回合实际流程
 

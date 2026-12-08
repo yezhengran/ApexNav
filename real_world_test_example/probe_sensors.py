@@ -26,9 +26,12 @@ URG_SHA256 = '57b7be5564760e13f4acf7210fd597bb81f784745b69f2de7d034054b9846b94'
 
 
 class ProbeSensors:
-    def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None):
+    def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
+                 close_revolution=None, target='实机传感器检查'):
         self.output = output
         self.revolution = revolution
+        self.close_revolution = revolution if close_revolution is None else close_revolution
+        self.target = target
         self.scan_count = 600 if revolution else 50
         self.camera_seconds = 80 if revolution else 20
         self.binary = laser_binary
@@ -60,7 +63,7 @@ class ProbeSensors:
         (self.output/'frames').mkdir()
         self.camera_log = (self.output/'camera.log').open('w')
         self.camera = subprocess.Popen([CAMERA_PYTHON, '-m', 'real_world_test_example.rgbd_viewer',
-            '--seconds', str(self.camera_seconds), '--target', '桌子上的书包'], cwd=ROOT, stdin=subprocess.DEVNULL,
+            '--seconds', str(self.camera_seconds), '--target', self.target], cwd=ROOT, stdin=subprocess.DEVNULL,
             stdout=self.camera_log, stderr=subprocess.STDOUT, start_new_session=True)
         self.camera_worker = threading.Thread(target=self._record_camera, daemon=True)
         self.camera_worker.start()
@@ -120,7 +123,7 @@ class ProbeSensors:
 
     def _record_laser(self):
         stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles,
-            scan_count=self.scan_count, close_revolution=self.revolution, keyframes=self.revolution)
+            scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -141,11 +144,18 @@ class ProbeSensors:
                             self._publish_state('error')
                         else:
                             if stream.records:
+                                row = json.loads(line)
                                 converted = None
                                 if self.base_converter is not None and row_is_scan(line):
                                     converted = self.base_converter.convert(stream.records[-1])
                                     self.base_poses.append(converted)
                                     self._publish_state('tracking')
+                                    # Only a successfully tracked, timestamp-checked scan
+                                    # is exposed to the independent collision consumer.
+                                    scan_file = self.output/'laser-scan.tmp'
+                                    scan_file.write_text(json.dumps(dict(session_id=self.session_id,
+                                        metadata=stream.tracker.metadata, scan=row, pose=converted))+'\n')
+                                    scan_file.replace(self.output/'laser-scan.json')
                                 with self.lock:
                                     self.latest_pose = copy.deepcopy(converted or stream.records[-1])
                     # After tracking failure keep draining the SAME finite
