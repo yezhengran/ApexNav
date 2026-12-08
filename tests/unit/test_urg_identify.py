@@ -24,6 +24,22 @@ class TestUrgIdentify(unittest.TestCase):
             with self.subTest(packet=packet), self.assertRaises(ValueError):
                 urg.decode_response(b'VV',packet)
 
+    def test_scip2_switch_rejection_can_continue_to_metadata(self):
+        packet = b'SCIP2.0\n'+line(b'0E')+b'\n\n'
+        self.assertEqual(urg.decode_response(b'SCIP2.0', packet),
+                         {'switch_command_status': '0E'})
+        # A switch rejection never licenses an error in an information query.
+        for command in (b'VV', b'PP', b'II'):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'status 0E'):
+                urg.decode_response(command, command+b'\n'+line(b'0E')+b'\n\n')
+
+    def test_switch_compatibility_still_checks_checksum_echo_and_shape(self):
+        for packet in (b'SCIP2.0\n0E0\n\n', b'VV\n'+line(b'0E')+b'\n\n',
+                       b'SCIP2.0\n'+line(b'0E')+b'\n'+line(b'extra:field;')+b'\n\n',
+                       b'SCIP2.0\n'+line(b'0I')+b'\n\n'):
+            with self.subTest(packet=packet), self.assertRaises(ValueError):
+                urg.decode_response(b'SCIP2.0', packet)
+
     def test_scan_motor_reset_and_arbitrary_commands_cannot_be_sent(self):
         with patch.object(urg.os,'write') as write:
             for command in (b'BM',b'QT',b'MD0000072501001',b'GD0000072501',b'RS',b'CR00',b'SS115200',b'VV\nBM'):

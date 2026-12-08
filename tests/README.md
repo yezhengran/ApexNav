@@ -169,6 +169,8 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_tracer_sc
 扫描、原10°/10cm及真实传感器单元测试共73项通过；传感器与扫描地图的ROS合成
 集成共5项通过。旧001的离线CAN回放也核对了原生角速度积分，不启动真实设备。
 
-`unit/test_urg_identify.py`新增4项纯离线协议测试，覆盖Hokuyo信息查询校验和、
+`unit/test_urg_identify.py`包含6项纯离线协议测试，覆盖Hokuyo信息查询校验和、
 状态/echo错误、设备序列号脱敏、禁止测距/激光/转速/复位命令，以及默认不开设备。
+另覆盖已处于SCIP2的设备拒绝模式切换时继续信息查询的兼容处理；仅切换命令可接受
+校验正确且无额外数据的`0E`，VV/PP/II的错误及坏校验和仍拒绝。
 这不代表实际雷达型号或测距已经通过检查。

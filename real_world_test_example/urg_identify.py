@@ -36,8 +36,12 @@ def decode_response(command, payload):
     if command == b'SCIP2.0' and lines == [command, b'0']:
         return {}  # SCIP1 -> SCIP2 transition reply has no checksum.
     status = checked_line(lines[1])
+    if command == b'SCIP2.0' and status == b'0E' and len(lines) == 2:
+        # A device already using SCIP2 may reject the SCIP1 mode switch.
+        # This is not identification success: VV/PP/II must still validate.
+        return {'switch_command_status': '0E'}
     if status != b'00':
-        raise ValueError('SCIP device status '+status.decode('ascii'))
+        raise ValueError('SCIP '+command.decode('ascii')+' status '+status.decode('ascii'))
     result = {}
     for line in lines[2:]:
         value = checked_line(line).decode('ascii')
@@ -113,7 +117,8 @@ def identify():
                 and 0 < parameters['SCAN'] <= 6000):
             raise ValueError('Implausible sensor parameters')
         return dict(device=str(device), model=pp.get('MODL'), version=records['VV'],
-                    parameters=parameters, state=records['II'], starts_motion=False,
+                    parameters=parameters, state=records['II'],
+                    protocol_switch=records['SCIP2.0'], starts_motion=False,
                     enables_laser=False, changes_permissions=False)
     finally:
         try:
