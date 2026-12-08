@@ -190,3 +190,11 @@ tick回绕、扫描与停止确认完整性、旧/异常时间、无效距离保
 ```bash
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_record_static_sensors tests.unit.test_real_sensors -v
 ```
+
+`unit/test_urg_access_setup.py`含7项离线测试，覆盖精确USB端口/账号匹配、规则文本注入拒绝、
+sudo原用户识别、冲突或不安全文件保留、仅目标tty触发、应用后校验及默认只读。
+全程模拟udev和权限，不写系统规则，不打开串口：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_urg_access_setup -v
+```

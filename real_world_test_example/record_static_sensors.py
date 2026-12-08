@@ -1,7 +1,7 @@
 """Bounded stationary RGB-D/CAN recording alongside a piped finite URG capture.
 
-Default is offline. --record runs as the normal user; only the separate URG
-program needs sudo. No motion publisher, CAN transmit, cloud call or TF output.
+Default is offline. --record runs as the normal user; the separate URG program
+needs sudo until device access is configured. No motion, cloud call or TF output.
 """
 import argparse
 import hashlib

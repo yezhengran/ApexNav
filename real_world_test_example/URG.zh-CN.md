@@ -8,6 +8,32 @@
 `urg_identify.py`只查询元信息；`urg_capture.c`使用官方`urg_c`库进行单次静止采集。
 均默认离线，不启动底盘。每次真实采集先通知操作者并等待设备放稳。
 
+## 用户授权的串口访问配置
+
+用户2026-12-08要求不再为每次雷达采集输入sudo密码，明确授权此次定向权限配置。
+`urg_access_setup.py`默认只读预览；操作者一次执行以下安装命令：
+
+```bash
+sudo /usr/bin/python3 -I /home/yezhengran/My_projects/ApexNav/real_world_test_example/urg_access_setup.py --install
+```
+
+只创建root所有、0644的`/etc/udev/rules.d/99-apexnav-urg-access.rules`：匹配
+ttyACM、Hokuyo的15d1:0000及厂商/产品字符串、当前USB `ID_PATH`，将匹配串口设为
+原sudo调用者UID所有、0600。无设备USB序列号，因此以当前物理USB接口限定，
+同接口重插仍适用；改插其他接口不会自动放开权限。规则无RUN/PROGRAM命令，
+安装器仅重载规则、触发该tty的change事件并检查结果，不打开串口或启动采集。
+已有不同内容、符号链接或保护权限不合格的同名文件均拒绝覆盖。
+不修改组成员、sudoers、系统服务或Docker；不保存密码，无后台特权程序。
+
+依据[systemd udev手册](https://www.freedesktop.org/software/systemd/man/latest/udev.html)：
+OWNER/MODE设置设备节点权限，`:=`阻止后续规则改写；本机udev249支持该操作符。
+首次安装仍需操作者终端sudo，成功后普通账号可直接运行相同有限采集工具；
+无需退出登录，代理仍按每次实测准备确认启动，免sudo不等于持续运动授权。
+
+撤销方法：操作者删除上述唯一规则并执行`sudo udevadm control --reload-rules`，
+停止采集后重插雷达，使新设备节点恢复发行版默认权限。若要换USB接口，先撤销旧规则、
+再在新接口重跑只读预览和安装；不要把匹配扩大到所有串口。
+
 ## 驱动与本地构建
 
 宿主使用Ubuntu22.04，因此只将对应发行版的C库解包在项目忽略目录。
@@ -67,11 +93,11 @@ URG_SDK_PREFIX="$PWD/experiment_notes/tracer-mini-bringup-20261207/urg-sdk/root/
 厂商[尺寸图](https://www.hokuyo-aut.jp/p/plan/urg_04lx_ug01_ed.png)与
 [产品规格](https://www.hokuyo-aut.jp/search/single.php?serial=166)供安装核对。
 
-## 静止联合记录（待实测）
+## 静止联合记录
 
 `record_static_sensors.py`默认只打印离线计划，`--record`以普通账号启动本机相机
 与只读CAN，并接收另一个有限URG进程的JSONL管道；拒绝root运行、普通文件输入和
-复用已有输出目录。仅URG串口采集使用sudo，不修改设备权限或持久授权。
+复用已有输出目录。串口权限配置前仅URG采集使用sudo；配置成功后管道两侧均为普通账号。
 整体采集预算20秒，另预留最多8秒清理；相机仅绑定127.0.0.1，关闭本次启动的相机进程。
 上游雷达仍固定50帧，并使用15秒timeout/2秒强制退出界限，不自动重试。
 
@@ -96,3 +122,8 @@ sudo -v && sudo -n /usr/bin/timeout --signal=INT --kill-after=2s 15s experiment_
 `sudo -v`在管道启动前完成用户终端密码输入，避免输密码时间耗尽记录预算；
 这不是永久sudo授权。原始雷达、RGB-D和CAN只留本地，summary明确记录
 `time_is_synchronized=false`、`navigation_ready=false`。
+
+串口权限安装并验证后，移除上面命令中的`sudo -v && sudo -n`即可；继续保留timeout。
+首次联合记录001已在源码`9646697`完成：50帧雷达、28帧RGB-D、282条CAN，
+23张图像与雷达接收区间重叠，耗时7.58秒、零反馈运动、关闭验证通过。
+棋盘格板靠椅子，用户说明不完全竖直；只能作方向诊断，外参和时钟未完成标定。
