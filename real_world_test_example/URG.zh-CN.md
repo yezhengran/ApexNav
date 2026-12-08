@@ -2,7 +2,8 @@
 
 2026-12-08元信息查询004确认Hokuyo URG-04LX-UG01（Simple-URG），SCIP2.0，
 固件3.4.03；状态为Sensor works well、LASR OFF、MESM IDLE。
-实际测距、安装朝向、时间同步与定位尚待验证。
+首次静止测距001已完成50帧，QT及LASR OFF/MESM IDLE均确认。
+安装朝向、时间同步与运动定位尚待验证。
 
 `urg_identify.py`只查询元信息；`urg_capture.c`使用官方`urg_c`库进行单次静止采集。
 均默认离线，不启动底盘。每次真实采集先通知操作者并等待设备放稳。
@@ -65,3 +66,33 @@ URG_SDK_PREFIX="$PWD/experiment_notes/tracer-mini-bringup-20261207/urg-sdk/root/
 相对底盘几何中心前0.159m、左0.035m。光学中心高度及yaw仍需核验。
 厂商[尺寸图](https://www.hokuyo-aut.jp/p/plan/urg_04lx_ug01_ed.png)与
 [产品规格](https://www.hokuyo-aut.jp/search/single.php?serial=166)供安装核对。
+
+## 静止联合记录（待实测）
+
+`record_static_sensors.py`默认只打印离线计划，`--record`以普通账号启动本机相机
+与只读CAN，并接收另一个有限URG进程的JSONL管道；拒绝root运行、普通文件输入和
+复用已有输出目录。仅URG串口采集使用sudo，不修改设备权限或持久授权。
+整体采集预算20秒，另预留最多8秒清理；相机仅绑定127.0.0.1，关闭本次启动的相机进程。
+上游雷达仍固定50帧，并使用15秒timeout/2秒强制退出界限，不自动重试。
+
+完整校验元信息、全部扫描、设备tick/主机时间连续性及关闭确认；至少需要5张RGB-D
+曝光时间位于雷达接收时间区间内，并记录有效CAN反馈。管道阻塞、相机退出、反馈失联、
+收到运动反馈或重叠不足均失败。收到运动反馈只能终止记录，此工具没有底盘停车发送功能。
+它不运行ROS、规划、目标识别或云端调用，也不发布位姿或TF；CAN积分只作诊断。
+时间区间重叠**不等于时钟已同步**，更不能直接拿来验证运动中的定位精度。
+
+首次联合记录拟让操作者在底盘正前方约0.8–1m、对齐中轴线放置不透明纸箱
+（高至少40cm、宽至少25cm），保持设备和纸箱静止，用已知前方物体核对雷达yaw，
+并结合RGB-D检查7–22cm近回波是否来自机身/支架；不预设USB面与零度射线关系。
+近回波尚未分类，不建立自动自体过滤，未命中/无效射线仍为未知。
+
+每次执行前另行通知并等待现场准备。命令模式如下（OUTPUT必须为新的本地目录）：
+
+```bash
+cd /home/yezhengran/My_projects/ApexNav
+sudo -v && sudo -n /usr/bin/timeout --signal=INT --kill-after=2s 15s experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture --capture | /usr/bin/python3 -m real_world_test_example.record_static_sensors --record --output OUTPUT
+```
+
+`sudo -v`在管道启动前完成用户终端密码输入，避免输密码时间耗尽记录预算；
+这不是永久sudo授权。原始雷达、RGB-D和CAN只留本地，summary明确记录
+`time_is_synchronized=false`、`navigation_ready=false`。

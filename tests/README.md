@@ -181,3 +181,12 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_tracer_sc
 设置`URG_SDK_PREFIX`为本机解包C库前缀后运行，未设置时明确skip。
 覆盖50帧与设备tick回绕、坏校验、超时/重复tick、停止验证失败、错误参数、取消和默认离线；
 构建与命令见[雷达接入说明](../real_world_test_example/URG.zh-CN.md)。
+
+`unit/test_record_static_sensors.py`含11项静止联合记录离线测试：完整管道及清理、
+tick回绕、扫描与停止确认完整性、旧/异常时间、无效距离保留、RGB/深度区间重叠、
+默认不开设备、root/非管道拒绝、CAN启动失败、管道阻塞时限、相机退出/启动过迟。
+硬件与时钟均模拟，不打开相机/CAN/雷达；运行：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_record_static_sensors tests.unit.test_real_sensors -v
+```
