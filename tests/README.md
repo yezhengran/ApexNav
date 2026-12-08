@@ -282,3 +282,10 @@ ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-shared-tests \
 
 只在无活动评测/实机实验时执行。测试通过不代表环境定位/CAN动作后端已经对接，
 也不代表完成了现实导航验收；接口边界见 [共享入口说明](../real_world_test_example/OBJECTNAV_SHARED.zh-CN.md)。
+
+单源雷达模式新增 `unit/test_laser_plane.py`、`unit/test_target_approach.py`：二维射线、
+初始空地声明被障碍覆盖、失效/遮挡不清空、停车、已知目标与传感器杠杆对齐、
+角速度增益误差下的雷达闭环、无进展/走偏和故障停止。配准测试覆盖仅数值耗尽回退、
+默认保持、几何/双向失败不可绕过；`test_action_sensors`检查没有相机依赖及支架外廓。
+均不打开真实硬件；真实采集必须另获本轮准备确认。
+本次完整单元505项、雷达管道2项、ROS执行器3项通过；完整单元命令须含 `PYTHONPATH=.:docker`。

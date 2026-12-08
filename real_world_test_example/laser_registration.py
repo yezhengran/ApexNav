@@ -14,6 +14,10 @@ class LocalizationRejected(ValueError):
     """No usable pose; callers must not substitute identity or CAN as success."""
 
 
+class NumericalConvergenceRejected(LocalizationRejected):
+    """Iteration cap only; geometric failures must never enter a retry path."""
+
+
 @dataclass(frozen=True)
 class Cloud:
     points: np.ndarray
@@ -131,9 +135,10 @@ def _small_cycle(history):
     return None
 
 
-def _fit(source, target, initial, *, resolve_small_cycles=False):
+def _fit(source, target, initial, *, resolve_small_cycles=False, resolution_tolerance=False):
     pose = initial.copy()
     history, termination = [], dict(convergence='small_update')
+    translation_tolerance, angle_tolerance = (.001, .0005) if resolution_tolerance else (.0001, .0001)
     for iteration in range(30):
         residual, jacobian, q = _matches(source, target, pose)
         _condition(jacobian, q)
@@ -154,10 +159,10 @@ def _fit(source, target, initial, *, resolve_small_cycles=False):
         # Numerical tolerance, not a claimed pose accuracy: ranges are stored
         # in millimetres. A 0.1mm / 0.0001rad update is already sub-resolution;
         # demanding 20 micrometres caused nearest-neighbour limit cycles.
-        if np.linalg.norm(delta[:2]) < .0001 and abs(delta[2]) < .0001:
+        if np.linalg.norm(delta[:2]) < translation_tolerance and abs(delta[2]) < angle_tolerance:
             break
     else:
-        raise LocalizationRejected('Registration did not converge')
+        raise NumericalConvergenceRejected('Registration did not converge')
     residual, jacobian, q = _matches(source, target, pose)
     condition = _condition(jacobian, q)
     median, p90 = np.quantile(np.abs(residual), [.5, .9])
@@ -168,7 +173,24 @@ def _fit(source, target, initial, *, resolve_small_cycles=False):
                      normalized_condition=condition, iterations=iteration+1, **termination)
 
 
-def register_pair(current, previous, initial=None, *, resolve_small_cycles=False):
+def _fit_with_fallback(source, target, initial, resolve_small_cycles, allow_resolution_fallback):
+    try:
+        return _fit(source, target, initial, resolve_small_cycles=resolve_small_cycles)
+    except NumericalConvergenceRejected:
+        if not allow_resolution_fallback:
+            raise
+    # One deterministic numerical retry from the SAME initial pose. No sensor
+    # retry, CAN prior, identity substitution or relaxation of geometric gates.
+    # 1mm / 0.0005rad are solver stopping tolerances, NOT accuracy guarantees.
+    pose, quality = _fit(source, target, initial, resolve_small_cycles=resolve_small_cycles,
+                         resolution_tolerance=True)
+    quality.update(numerical_fallback='range_resolution', strict_iterations=30,
+                   translation_tolerance_m=.001, angle_tolerance_rad=.0005)
+    return pose, quality
+
+
+def register_pair(current, previous, initial=None, *, resolve_small_cycles=False,
+                  allow_resolution_fallback=False):
     """Return T_previous_current plus quality, or raise without a pose.
 
     Small adjacent-scan estimator only: <=0.12m and <=10 degrees. No global
@@ -182,11 +204,12 @@ def register_pair(current, previous, initial=None, *, resolve_small_cycles=False
     limit_angle = math.radians(10)
     if np.linalg.norm(initial[:2, 2]) > .12 or abs(math.atan2(initial[1, 0], initial[0, 0])) > limit_angle:
         raise LocalizationRejected('Initial guess exceeds adjacent-scan limits')
-    forward, quality = _fit(current, previous, initial, resolve_small_cycles=resolve_small_cycles)
+    forward, quality = _fit_with_fallback(current, previous, initial, resolve_small_cycles,
+                                         allow_resolution_fallback)
     if np.linalg.norm(forward[:2, 2]) > .12 or abs(math.atan2(forward[1, 0], forward[0, 0])) > limit_angle:
         raise LocalizationRejected('Observed increment exceeds adjacent-scan limits')
-    backward, reverse_quality = _fit(previous, current, np.linalg.inv(forward),
-                                     resolve_small_cycles=resolve_small_cycles)
+    backward, reverse_quality = _fit_with_fallback(previous, current, np.linalg.inv(forward),
+                                                   resolve_small_cycles, allow_resolution_fallback)
     closure = forward@backward
     translation = float(np.linalg.norm(closure[:2, 2]))
     angle = abs(math.atan2(closure[1, 0], closure[0, 0]))

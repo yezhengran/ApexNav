@@ -16,6 +16,39 @@ from tests.unit.test_record_static_sensors import fixture
 
 
 class ActionSensorTests(unittest.TestCase):
+    def test_extended_side_support_mask_expands_only_its_body_side(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'mask.json';mount=dict(translation_m=[.15,.035,.25],yaw_rad=0.)
+            data=dict(user_confirmed_supports=True,max_support_range_mm=300,
+                laser_mount_sha256=hashlib.sha256(json.dumps(mount,sort_keys=True).encode()).hexdigest(),
+                source_scan_sha256='fixture',source='confirmed support edge',beam_windows_mm=[[608,220,280]])
+            path.write_text(json.dumps(data));mask=LaserSelfMask(path,mount)
+            self.assertGreater(mask.left_extent_m,.30);self.assertEqual(mask.right_extent_m,.208)
+            ranges=np.full(682,1000);ranges[608]=250;self.assertTrue(mask.excluded(ranges)[608])
+            ranges[608]=500;self.assertFalse(mask.excluded(ranges)[608])
+            data['beam_windows_mm']=[[340,220,280]];path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):LaserSelfMask(path,mount)
+
+    def test_laser_plane_worker_has_no_camera_dependency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)
+            (path/'laser-mount.json').write_text(json.dumps(dict(translation_m=[.15,0,.25],yaw_rad=0)))
+            rows=fixture(); row=rows[1]; row.update(receive_wall_s=1000.,receive_monotonic_s=100.)
+            row['ranges_mm']=[2000]*682
+            (path/'laser-scan.json').write_text(json.dumps(dict(metadata=rows[0],scan=row,
+                pose=pose(sequence=row['index']),session_id='laser')))
+            receiver=Mock(session='laser',status=pose())
+            with patch('real_world_test_example.action_sensors.EnvironmentReceiver',return_value=receiver):
+                sensors=ActionSensors(path,None,collision_source='lidar-plane',padding=.08,initial_clearance=.4)
+            sensors.quit=Mock(); sensors.quit.is_set.side_effect=[False,True]
+            with patch('time.time',return_value=1000.05), patch('time.monotonic',return_value=100.05), patch(
+                    'real_world_test_example.action_sensors.urlopen',side_effect=AssertionError('camera opened')) as camera:
+                sensors._run()
+                self.assertIsNone(sensors.error)
+                sensors.check(pose(),(30,0))
+            camera.assert_not_called()
+            self.assertIsNone(sensors.scene.frame_stamp)
+
     def test_support_exclusion_preserves_external_and_front_returns(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'mask.json'; mount=dict(translation_m=[.15,0,.25],yaw_rad=0)

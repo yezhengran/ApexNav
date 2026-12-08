@@ -1,12 +1,14 @@
 """Synthetic geometric checks; never connect a sensor or CAN socket."""
 import math
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from real_world_test_example.laser_registration import (
     Cloud, LocalizationRejected, register_pair, scan_cloud, transform, _small_cycle,
 )
+from real_world_test_example import laser_registration as registration
 
 
 def room():
@@ -23,6 +25,47 @@ def observe(cloud, pose):
 
 
 class LaserRegistrationTests(unittest.TestCase):
+    def test_resolution_fallback_recovers_motion_only_after_iteration_cap(self):
+        previous = room(); expected = transform(.025, -.018, .04)
+        current = observe(previous, expected)
+        original = registration._fit
+        calls = []
+        def capped_once(source, target, initial, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise registration.NumericalConvergenceRejected('Registration did not converge')
+            return original(source, target, initial, **kwargs)
+        with patch.object(registration, '_fit', side_effect=capped_once):
+            result, quality = register_pair(current, previous, allow_resolution_fallback=True)
+        np.testing.assert_allclose(result, expected, atol=1e-5)
+        self.assertEqual(quality['numerical_fallback'], 'range_resolution')
+        self.assertEqual(len(calls), 3)  # failed strict, one numerical retry, independent reverse
+        self.assertTrue(calls[1]['resolution_tolerance'])
+        self.assertLess(quality['closure_translation_m'], 1e-5)
+
+    def test_resolution_fallback_is_opt_in_and_never_retries_bad_geometry(self):
+        cloud = room()
+        for error, enabled, attempts in (
+                (registration.NumericalConvergenceRejected('cap'), False, 1),
+                (registration.NumericalConvergenceRejected('cap'), True, 2),
+                (LocalizationRejected('bad geometry'), True, 1)):
+            with patch.object(registration, '_fit', side_effect=error) as fit:
+                with self.assertRaises(LocalizationRejected):
+                    register_pair(cloud, cloud, allow_resolution_fallback=enabled)
+                self.assertEqual(fit.call_count, attempts)
+        for source, target in (
+                (Cloud(cloud.points[:100], cloud.normals[:100]), Cloud(cloud.points[:100], cloud.normals[:100])),
+                (Cloud(cloud.points+[4., 4.], cloud.normals), cloud)):
+            with self.assertRaises(LocalizationRejected):
+                register_pair(source, target, allow_resolution_fallback=True)
+
+    def test_resolution_fallback_retains_bidirectional_rejection(self):
+        with patch.object(registration, '_fit', side_effect=[
+                registration.NumericalConvergenceRejected('cap'),
+                (transform(.01), {}), (transform(.01), {})]):
+            with self.assertRaisesRegex(LocalizationRejected, 'Bidirectional'):
+                register_pair(room(), room(), allow_resolution_fallback=True)
+
     def test_repeated_small_cycle_on_noisy_uneven_surfaces_recovers_known_motion(self):
         rng = np.random.default_rng(169)
         a, b = rng.uniform(-1.4, 1.4, 100), rng.uniform(.3, 2., 100)

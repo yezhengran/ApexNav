@@ -148,6 +148,9 @@ def arguments(argv=None):
     p.add_argument('--sensor-directory', type=Path)
     p.add_argument('--calibration', type=Path)
     p.add_argument('--laser-self-mask', type=Path)
+    p.add_argument('--collision-source', choices=('rgbd-lidar','lidar-plane'), default='rgbd-lidar')
+    p.add_argument('--initial-clearance-m', type=float, default=0.,
+                   help='Explicit operator-checked clearance around the starting body, laser-plane mode only')
     p.add_argument('--output', type=Path)
     p.add_argument('--allow-diagnostic-calibration', action='store_true')
     p.add_argument('--padding', type=float, default=.20)
@@ -157,10 +160,14 @@ def arguments(argv=None):
     p.add_argument('--seconds', type=float, default=45.)
     args = p.parse_args(argv)
     if args.execute and (not args.task_token or args.task_token <= 0 or any(v is None for v in
-                        (args.sensor_directory, args.calibration, args.output))):
-        p.error('--execute needs positive task token, sensor directory, calibration and new output')
+                        (args.sensor_directory, args.output))
+                        or (args.collision_source == 'rgbd-lidar' and args.calibration is None)):
+        p.error('--execute needs token, sensor directory, new output and camera calibration for RGB-D collision')
+    if args.initial_clearance_m and args.collision_source != 'lidar-plane':
+        p.error('Starting clearance only applies to explicit laser-plane mode')
     if not (1 <= args.max_actions <= 8 and 0 <= args.max_forward_m <= 1.
-            and 0 <= args.max_turn_deg <= 90 and 1 <= args.seconds <= 50 and .08 <= args.padding <= .30):
+            and 0 <= args.max_turn_deg <= 90 and 1 <= args.seconds <= 50 and .08 <= args.padding <= .30
+            and 0 <= args.initial_clearance_m <= .4):
         p.error('Finite action/session limits exceeded')
     return args
 
@@ -171,7 +178,9 @@ def main(argv=None):
         print(json.dumps(dict(mode='offline-plan', opens_device=False, starts_motion=False,
             action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
-            requires_observed_floor=True, no_can_pose_fallback=True)))
+            requires_observed_floor=args.collision_source=='rgbd-lidar',
+            collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
+            no_can_pose_fallback=True)))
         return 0
     import rclpy
     from rclpy.signals import SignalHandlerOptions
@@ -182,6 +191,7 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=False)
     report = dict(task_token=args.task_token, receipts=[], completed=False,
         pose_source='lidar', can_role='fault_checks_only',
+        collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
         limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,
                     max_turn_deg=args.max_turn_deg, seconds=args.seconds, padding_m=args.padding),
         source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -199,7 +209,8 @@ def main(argv=None):
         can.validate_interface(interface_info()); require_idle_commands()
         sensors = ActionSensors(args.sensor_directory, args.calibration,
             allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
-            self_mask=args.laser_self_mask)
+            self_mask=args.laser_self_mask, collision_source=args.collision_source,
+            initial_clearance=args.initial_clearance_m)
         report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
         sensors.start()
         io = ActionCanIO()

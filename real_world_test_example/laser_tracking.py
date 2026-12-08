@@ -15,7 +15,8 @@ from .laser_registration import LocalizationRejected, register_pair, scan_cloud
 class LaserTracker:
     MAX_AGE_S = .20
 
-    def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False):
+    def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
+                 allow_resolution_fallback=False):
         if scan_count not in (50, 600):
             raise ValueError('Only bounded 50/600-frame sessions are supported')
         self.scan_count = scan_count
@@ -35,6 +36,7 @@ class LaserTracker:
             raise LocalizationRejected('Unexpected laser metadata')
         self.metadata = dict(metadata)
         self.resolve_small_cycles = resolve_small_cycles
+        self.allow_resolution_fallback = allow_resolution_fallback
         self.previous = None
         self.previous_row = None
         self.pose = np.eye(3)
@@ -78,7 +80,8 @@ class LaserTracker:
             if self.keyframes:
                 delta, quality = register_pair(current, self.key_cloud,
                     initial=np.linalg.inv(self.key_pose)@self.pose,
-                    resolve_small_cycles=self.resolve_small_cycles)
+                    resolve_small_cycles=self.resolve_small_cycles,
+                    allow_resolution_fallback=self.allow_resolution_fallback)
                 self.pose = self.key_pose@delta
                 self.yaw = self.key_yaw+math.atan2(delta[1, 0], delta[0, 0])
                 if abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(5) or np.linalg.norm(delta[:2, 2]) > .04:
@@ -86,13 +89,15 @@ class LaserTracker:
                     self.key_yaw, self.key_index = self.yaw, row['index']
             else:
                 delta, quality = register_pair(current, self.previous,
-                                               resolve_small_cycles=self.resolve_small_cycles)
+                                               resolve_small_cycles=self.resolve_small_cycles,
+                                               allow_resolution_fallback=self.allow_resolution_fallback)
                 self.pose = self.pose@delta
                 self.yaw += math.atan2(delta[1, 0], delta[0, 0])
         closure = None
         if self.close_revolution and math.radians(355) <= self.yaw <= math.radians(365):
             absolute, closure = register_pair(current, self.first_cloud, initial=self.pose,
-                resolve_small_cycles=self.resolve_small_cycles)
+                resolve_small_cycles=self.resolve_small_cycles,
+                allow_resolution_fallback=self.allow_resolution_fallback)
             corrected = 2*math.pi + math.atan2(absolute[1, 0], absolute[0, 0])
             angle_correction = corrected-self.yaw
             position_correction = float(np.linalg.norm(absolute[:2, 2]-self.pose[:2, 2]))
@@ -130,12 +135,14 @@ class LaserTracker:
 
 class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
-    def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False):
+    def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
+                 allow_resolution_fallback=False):
         if scan_count not in (50, 600): raise ValueError('Invalid finite scan count')
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
         self.clock = clock
         self.resolve_small_cycles = resolve_small_cycles
+        self.allow_resolution_fallback = allow_resolution_fallback
         self.buffer = bytearray()
         self.total_bytes = 0
         self.tracker = None
@@ -159,7 +166,8 @@ class LiveLaserStream:
                     raise LocalizationRejected('Data after laser summary')
                 if self.tracker is None:
                     self.tracker = LaserTracker(row, resolve_small_cycles=self.resolve_small_cycles,
-                        scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.keyframes)
+                        scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.keyframes,
+                        allow_resolution_fallback=self.allow_resolution_fallback)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)

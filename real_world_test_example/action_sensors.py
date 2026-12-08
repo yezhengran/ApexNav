@@ -9,7 +9,7 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from .action_execution import ObservedFloor, StopProbe, validate_pose
+from .action_execution import ObservedFloor, LaserPlane, StopProbe, validate_pose
 from .environment_pose import EnvironmentReceiver
 from .laser_tracking import LaserTracker
 from .sensor_geometry import CameraMount, read_snapshot
@@ -27,18 +27,26 @@ def dense_points(depth, intrinsic, rotation, translation):
 
 
 class ActionSensors:
-    def __init__(self, directory, calibration, *, allow_diagnostic=False, padding=.1, self_mask=None):
+    def __init__(self, directory, calibration, *, allow_diagnostic=False, padding=.1, self_mask=None,
+                 collision_source='rgbd-lidar', initial_clearance=0.):
         self.directory = Path(directory)
-        self.mount = CameraMount.from_dict(json.loads(Path(calibration).read_text()), allow_diagnostic)
+        if collision_source not in ('rgbd-lidar', 'lidar-plane'):
+            raise ValueError('Unknown collision source')
+        self.collision_source = collision_source
+        self.mount = (CameraMount.from_dict(json.loads(Path(calibration).read_text()), allow_diagnostic)
+                      if collision_source == 'rgbd-lidar' else None)
         # Estimated camera fore/aft placements disagree by ~16 cm. Until a new
         # calibrated mount exists, never silently use a 10 cm error allowance.
-        if self.mount.diagnostic_only and padding < .20:
+        if self.mount is not None and self.mount.diagnostic_only and padding < .20:
             raise ValueError('Diagnostic camera mounting needs at least 20 cm padding')
         self.laser_mount = json.loads((self.directory/'laser-mount.json').read_text())
         from .laser_self_mask import LaserSelfMask
         self.self_mask = LaserSelfMask(self_mask, self.laser_mount) if self_mask is not None else None
         self.receiver = EnvironmentReceiver(self.directory/'environment-pose.json')
-        self.scene = ObservedFloor(padding=padding)
+        extents = (dict(left_extent=self.self_mask.left_extent_m,right_extent=self.self_mask.right_extent_m)
+                   if self.self_mask is not None else {})
+        self.scene = (LaserPlane(padding=padding, initial_clearance=initial_clearance,**extents)
+                      if collision_source == 'lidar-plane' else ObservedFloor(padding=padding,**extents))
         self.lock, self.quit = threading.Lock(), threading.Event()
         self.error = self.frame_session = self.latest = None
         self.last_frame = self.last_scan = -1
@@ -78,6 +86,12 @@ class ActionSensors:
                     if self.self_mask is not None:
                         valid &= ~self.self_mask.excluded(scan['ranges_mm'])
                     angles = meta['angle_min_rad']+np.arange(len(ranges))*meta['angle_increment_rad']
+                    if self.collision_source == 'lidar-plane':
+                        scene = copy.copy(self.scene)
+                        scene.update_scan(ranges, angles, valid, self.laser_mount, pose, scan['receive_wall_s'])
+                        with self.lock: self.scene = scene
+                        self.last_scan = scan['index']
+                        continue
                     points = np.column_stack((ranges[valid]*np.cos(angles[valid]), ranges[valid]*np.sin(angles[valid])))
                     yaw = self.laser_mount['yaw_rad']; c, s = math.cos(yaw), math.sin(yaw)
                     points = points@np.array([[c, s], [-s, c]])+self.laser_mount['translation_m'][:2]
@@ -87,6 +101,9 @@ class ActionSensors:
                     scene.update_laser(points, scan['receive_wall_s'])
                     with self.lock: self.scene = scene
                     self.last_scan = scan['index']
+                if self.collision_source == 'lidar-plane':
+                    self.quit.wait(.01)
+                    continue
                 with urlopen('http://127.0.0.1:8765/snapshot.npz', timeout=.2) as reply:
                     raw = reply.read(4_000_001)
                 if len(raw) > 4_000_000:

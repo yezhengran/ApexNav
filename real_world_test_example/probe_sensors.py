@@ -27,7 +27,7 @@ URG_SHA256 = '57b7be5564760e13f4acf7210fd597bb81f784745b69f2de7d034054b9846b94'
 
 class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
-                 close_revolution=None, target='实机传感器检查'):
+                 close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False):
         self.output = output
         self.revolution = revolution
         self.close_revolution = revolution if close_revolution is None else close_revolution
@@ -45,6 +45,7 @@ class ProbeSensors:
             self.base_converter = BasePose(mount)
             (output/'laser-mount.json').write_text(json.dumps(mount, indent=2)+'\n')
         self.resolve_small_cycles = resolve_small_cycles
+        self.allow_resolution_fallback = allow_resolution_fallback
         self.lock = threading.Lock()
         self.quit_camera = threading.Event()
         self.camera = self.laser = None
@@ -123,7 +124,8 @@ class ProbeSensors:
 
     def _record_laser(self):
         stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles,
-            scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution)
+            scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution,
+            allow_resolution_fallback=self.allow_resolution_fallback)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -231,6 +233,7 @@ class ProbeSensors:
             (self.output/'base-poses.json').write_text(json.dumps(self.base_poses, indent=2)+'\n')
         return dict(completed=not errors and len(frames) >= 5 and len(poses) == self.scan_count and summary is not None,
                     resolve_small_cycles=self.resolve_small_cycles,
+                    allow_resolution_fallback=self.allow_resolution_fallback,
                     errors=errors, camera_frames=len(frames), laser_poses=len(poses), laser_summary=summary,
                     laser_sha256=hashlib.sha256(self.raw).hexdigest(), cloud_api_calls=0)
 

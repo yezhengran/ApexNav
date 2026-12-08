@@ -83,13 +83,14 @@ class LaserTrackingTests(unittest.TestCase):
 
     def test_cycle_option_is_explicit_and_does_not_bypass_failure_latch(self):
         for enabled in (False, True):
-            tracker = LaserTracker(self.rows[0], resolve_small_cycles=enabled)
+            tracker = LaserTracker(self.rows[0], resolve_small_cycles=enabled, allow_resolution_fallback=enabled)
             with (patch('real_world_test_example.laser_tracking.scan_cloud', return_value=object()),
                   patch('real_world_test_example.laser_tracking.register_pair',
                         side_effect=LocalizationRejected('bad geometry')) as fit):
                 tracker.update(self.rows[1], 100.01)
                 with self.assertRaises(LocalizationRejected): tracker.update(self.rows[2], 100.11)
                 self.assertEqual(fit.call_args.kwargs['resolve_small_cycles'], enabled)
+                self.assertEqual(fit.call_args.kwargs['allow_resolution_fallback'], enabled)
                 with self.assertRaises(LocalizationRejected): tracker.sample(100.11)
 
     def test_replay_default_is_offline_and_output_cannot_overwrite_source(self):

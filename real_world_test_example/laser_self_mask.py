@@ -16,16 +16,25 @@ class LaserSelfMask:
                 or not data.get('source_scan_sha256') or not data.get('source')):
             raise ValueError('Self mask requires confirmed supports and matching installation')
         self.windows = data['beam_windows_mm']
+        max_range = data.get('max_support_range_mm', 200)
+        if type(max_range) is not int or max_range not in (200, 300):
+            raise ValueError('Unsupported side-support envelope')
+        self.half_width_m = .208
+        self.left_extent_m = self.right_extent_m = .208
         if not isinstance(self.windows, list) or not 1 <= len(self.windows) <= 160:
             raise ValueError('Invalid self-mask size')
         indices = set()
         for index, low, high in self.windows:
             angle = math.degrees((index-340)*2*math.pi/1024)
             if (any(type(v) is not int for v in (index, low, high)) or index in indices
-                    or not 80 <= abs(angle) <= 115 or not 20 <= low < high <= 200
+                    or not 80 <= abs(angle) <= 115 or not 20 <= low < high <= max_range
                     or high-low > 70):
                 raise ValueError('Self mask may only exclude bounded side support returns')
             indices.add(index)
+            y = mount['translation_m'][1]+high/1000*math.sin(math.radians(angle)+mount['yaw_rad'])
+            self.half_width_m = max(self.half_width_m, abs(y))
+            self.left_extent_m = max(self.left_extent_m, y)
+            self.right_extent_m = max(self.right_extent_m, -y)
         self.sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
     def excluded(self, ranges_mm):

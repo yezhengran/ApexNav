@@ -134,10 +134,12 @@ class ObservedFloor:
     """
     resolution = .05
 
-    def __init__(self, *, padding=.10, height=1.1):
-        if not .08 <= padding <= .30 or not .25 <= height <= 1.8:
+    def __init__(self, *, padding=.10, height=1.1, left_extent=.208, right_extent=.208):
+        if (not .08 <= padding <= .30 or not .25 <= height <= 1.8
+                or not .208 <= left_extent <= .40 or not .208 <= right_extent <= .40):
             raise ValueError('Invalid measured footprint envelope')
         self.padding, self.height = padding, height
+        self.left_extent, self.right_extent = left_extent, right_extent
         self.free, self.obstacles = set(), set()
         self.frame_stamp = self.scan_stamp = None
 
@@ -170,16 +172,22 @@ class ObservedFloor:
         # Dense samples include both edges; padding includes cell discretization
         # and mounting error, in addition to the actual rectangular body size.
         xx, yy = np.meshgrid(np.linspace(-.21375-self.padding, .21375+self.padding, 29),
-                             np.linspace(-.208-self.padding, .208+self.padding, 29))
+                             np.linspace(-self.right_extent-self.padding, self.left_extent+self.padding, 29))
         c, s = math.cos(yaw), math.sin(yaw)
         return self.cells(np.column_stack((x+c*xx.ravel()-s*yy.ravel(), y+s*xx.ravel()+c*yy.ravel())))
 
     def check(self, pose, command, now, *, horizon=.6):
+        self.check_fresh(now)
+        return self.check_geometry(pose, command, horizon=horizon)
+
+    def check_fresh(self, now):
         if (self.frame_stamp is None or self.scan_stamp is None
                 or not 0 <= now-self.frame_stamp <= .5 or not 0 <= now-self.scan_stamp <= .25):
             raise StopProbe('Collision sensors stale or missing')
-        # Never mark a robot's starting footprint as observed free. Body corners
-        # and the entire new swept area must be in actual observed floor cells.
+
+    def check_geometry(self, pose, command, *, horizon=.6):
+        # Both profiles check all body corners and the new swept area. Coverage
+        # comes only from that profile's measured inputs and explicit start seed.
         v, w = np.array(command)/1000
         x, y = pose['xy_m']; yaw = pose['yaw_rad']
         offset = pose.get('drive_axle_offset_m', [0., 0.])
@@ -198,5 +206,52 @@ class ObservedFloor:
             raise StopProbe('Obstacle intersects inflated swept footprint')
         unknown = swept-self.free
         if unknown:
-            raise StopProbe(f'Unobserved floor in swept footprint ({len(unknown)} cells)')
+            raise StopProbe(f'Unobserved area in swept footprint ({len(unknown)} cells)')
         return dict(swept_cells=len(swept), unknown_cells=0, obstacle_cells=0)
+
+
+class LaserPlane(ObservedFloor):
+    """Explicit flat-floor 2-D mode, independent of RGB-D floor coverage.
+
+    Free rays describe the scan plane only. The operator-checked starting
+    clearance is recorded separately; invalid or self-occluded rays add no free
+    cells. Real returns always override both sources of initial clearance.
+    """
+    def __init__(self, *, padding=.08, initial_clearance=0., left_extent=.208, right_extent=.208):
+        super().__init__(padding=padding, left_extent=left_extent, right_extent=right_extent)
+        if not math.isfinite(initial_clearance) or not 0 <= initial_clearance <= .4:
+            raise ValueError('Starting clearance must be explicitly bounded to 0..40 cm')
+        self.initial_clearance = initial_clearance
+        self.seeded = False
+
+    def update_scan(self, ranges, angles, valid, mount, pose, stamp):
+        ranges, angles, valid = np.asarray(ranges), np.asarray(angles), np.asarray(valid)
+        if (ranges.shape != (682,) or angles.shape != ranges.shape or valid.shape != ranges.shape
+                or valid.dtype.kind != 'b' or not np.isfinite(ranges).all() or not np.isfinite(angles).all()):
+            raise ValueError('Invalid collision scan')
+        valid = valid & (ranges >= .02) & (ranges <= 5.6)
+        if np.count_nonzero(valid) < 40:
+            raise StopProbe('Insufficient valid collision beams')
+        yaw = pose['yaw_rad']; c, s = math.cos(yaw), math.sin(yaw)
+        origin = np.asarray(pose['xy_m']) + np.array([[c,-s],[s,c]])@mount['translation_m'][:2]
+        bearing = angles[valid]+mount['yaw_rad']+yaw
+        rays = np.column_stack((np.cos(bearing),np.sin(bearing)))
+        self.update_laser(origin+rays*ranges[valid,None],stamp)
+        if not self.seeded:
+            # This seed is an operator assertion, not invented sensor evidence.
+            margin = self.initial_clearance
+            xx, yy = np.meshgrid(np.arange(-.21375-margin,.21375+margin+.0125,.025),
+                                  np.arange(-self.right_extent-margin,self.left_extent+margin+.0125,.025))
+            points = np.column_stack((c*xx.ravel()-s*yy.ravel(),s*xx.ravel()+c*yy.ravel()))+pose['xy_m']
+            self.free = self.free | self.cells(points)
+            self.seeded = True
+        # Local free-space integration is bounded to 2.5 m; all obstacle returns
+        # out to the sensor maximum are retained. No clearing through endpoints.
+        steps = np.arange(.025,2.5,.025)
+        samples = origin+rays[:,None,:]*steps[None,:,None]
+        observed = steps[None,:] < ranges[valid,None]-.05
+        self.free = self.free | self.cells(samples[observed])
+
+    def check_fresh(self, now):
+        if self.scan_stamp is None or not 0 <= now-self.scan_stamp <= .25:
+            raise StopProbe('Laser collision scan stale or missing')
