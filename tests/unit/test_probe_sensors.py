@@ -1,5 +1,6 @@
 """Bounded worker transport/cleanup and stale health; no device I/O."""
 import io
+import hashlib
 import json
 from pathlib import Path
 import signal
@@ -51,6 +52,27 @@ class ProbeSensorTests(unittest.TestCase):
             session = sensors.ProbeSensors(Path(directory))
             with patch.object(sensors, 'URG_BINARY', binary), self.assertRaisesRegex(RuntimeError, 'Unreviewed'):
                 session.start_laser()
+        launch.assert_not_called()
+
+    def test_revolution_default_uses_reviewed_600_scan_build(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sensors.subprocess, 'Popen') as launch:
+            binary = Path(directory)/'urg_capture_revolution'
+            binary.write_bytes(b'reviewed 600-scan executable')
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            manifest = dict(source_sha256=hashlib.sha256(sensors.URG_SOURCE.read_bytes()).hexdigest(),
+                            binary_sha256=digest)
+            binary.with_suffix('.json').write_text(json.dumps(manifest))
+            session = sensors.ProbeSensors(Path(directory), revolution=True, close_revolution=False)
+            with patch.object(sensors, 'URG_REVOLUTION_BINARY', binary):
+                self.assertEqual(session.validate_laser_binary(), (binary, digest))
+                self.assertEqual(session.scan_count, 600)
+                for field in ('source_sha256', 'binary_sha256'):
+                    with self.subTest(field=field):
+                        bad = dict(manifest); bad[field] = '0'*64
+                        binary.with_suffix('.json').write_text(json.dumps(bad))
+                        with self.assertRaises(RuntimeError): session.start_laser()
+                binary.with_suffix('.json').unlink()
+                with self.assertRaises(FileNotFoundError): session.start_laser()
         launch.assert_not_called()
 
     def test_owned_group_shutdown_has_finite_escalation(self):

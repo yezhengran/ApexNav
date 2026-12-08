@@ -28,6 +28,8 @@ ObjectNav探索—主动观测状态机；原入口及其复查机制保留。
 
 默认 `python -m real_world_test_example.target_approach --plan <本轮plan.json>` 只打印计划。
 另加 `--execute --output <新目录> --laser-self-mask <安装窗口>` 才打开设备。
+启动硬件前校验600帧采集程序 `urg_capture_revolution` 的构建清单、源码及二进制SHA；
+不使用旧50帧程序处理600帧请求。二进制缺失或哈希变化时直接退出，不尝试打开设备。
 计划绑定Qwen确认结果与参考扫描SHA，对齐失败或目标不在前方12°内即退出。
 前进最多1m，速度0.03m/s、修正角速度0.06rad/s、运动最多45秒，不倒车/绕行/重试。
 雷达位姿200ms、碰撞扫描250ms、控制心跳100ms、障碍或未知区触发停车。

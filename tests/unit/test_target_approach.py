@@ -1,5 +1,9 @@
 """Direct target approach geometry and faults; no devices, ROS or cloud."""
 import math
+import io
+import json
+from pathlib import Path
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
@@ -14,6 +18,24 @@ from tests.unit.test_laser_registration import room, observe
 
 
 class TargetApproachTests(unittest.TestCase):
+    def test_missing_revolution_build_fails_before_can_or_camera_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); plan=root/'plan.json'; plan.write_text('{}')
+            output=root/'result'
+            with (patch.object(approach,'load_plan',return_value=dict(target='plant')),
+                  patch('real_world_test_example.probe_sensors.URG_REVOLUTION_BINARY',root/'missing'),
+                  patch('real_world_test_example.probe_sensors.subprocess.Popen') as launch,
+                  patch('real_world_test_example.can_odometry.interface_info') as interface,
+                  patch.object(approach,'ActionCanIO') as can_io,
+                  patch('sys.stdout',new_callable=io.StringIO)):
+                code=approach.main(['--execute','--plan',str(plan),'--output',str(output),
+                                    '--laser-self-mask',str(root/'mask.json')])
+            self.assertEqual(code,1)
+            result=json.loads((output/'summary.json').read_text())
+            self.assertFalse(result['nonzero_command_sent'])
+            self.assertIn('FileNotFoundError',result['error'])
+            launch.assert_not_called();interface.assert_not_called();can_io.assert_not_called()
+
     def test_lidar_feedback_reaches_one_metre_goal_despite_yaw_gain_and_zero_can_odometry(self):
         p=pose(x=0.,mono=100.);p['yaw_rad']=0.
         goal=np.array([.92,-.098]);guard=approach.ApproachGuard(goal,p,(0,0),100.)

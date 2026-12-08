@@ -289,3 +289,13 @@ ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-shared-tests \
 默认保持、几何/双向失败不可绕过；`test_action_sensors`检查没有相机依赖及支架外廓。
 均不打开真实硬件；真实采集必须另获本轮准备确认。
 本次完整单元505项、雷达管道2项、ROS执行器3项通过；完整单元命令须含 `PYTHONPATH=.:docker`。
+
+600帧启动修复另在 `test_probe_sensors` / `test_target_approach` 覆盖默认二进制选择、
+构建清单缺失/哈希变化时禁止硬件访问；雷达PTY管道新增默认600帧全程及QT/IDLE检查，
+约60秒，不连接真实雷达或底盘。相关单元与PTY可一起运行：
+
+```bash
+URG_SDK_PREFIX="$PWD/experiment_notes/tracer-mini-bringup-20261207/urg-sdk/root/opt/ros/humble" \
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /usr/bin/python3 -m unittest \
+  tests.unit.test_probe_sensors tests.unit.test_target_approach tests.integration.test_probe_sensors -v
+```

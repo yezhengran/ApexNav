@@ -23,6 +23,8 @@ from .sensor_geometry import read_snapshot
 
 URG_BINARY = ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture'
 URG_SHA256 = '57b7be5564760e13f4acf7210fd597bb81f784745b69f2de7d034054b9846b94'
+URG_REVOLUTION_BINARY = URG_BINARY.with_name('urg_capture_revolution')
+URG_SOURCE = Path(__file__).with_name('urg_capture.c')
 
 
 class ProbeSensors:
@@ -35,7 +37,7 @@ class ProbeSensors:
         self.scan_count = 600 if revolution else 50
         self.camera_seconds = 80 if revolution else 20
         self.binary = laser_binary
-        self.binary_sha256 = laser_sha256 or URG_SHA256
+        self.binary_sha256 = laser_sha256
         self.session_id = uuid.uuid4().hex
         self.base_poses = []
         self.base_converter = None
@@ -108,11 +110,25 @@ class ProbeSensors:
         if any(not 0 <= now-frame[key] <= .5 for key in ('rgb_stamp', 'depth_stamp')):
             raise RuntimeError('Camera data expired')
 
+    def validate_laser_binary(self):
+        """Resolve the finite capture mode before any device/process is opened."""
+        binary = self.binary
+        expected = self.binary_sha256
+        if binary is None and self.revolution:
+            binary = URG_REVOLUTION_BINARY
+            manifest = json.loads(binary.with_suffix('.json').read_text())
+            if manifest['source_sha256'] != hashlib.sha256(URG_SOURCE.read_bytes()).hexdigest():
+                raise RuntimeError('URG source changed since reviewed build')
+            expected = manifest['binary_sha256']
+        elif binary is None:
+            binary, expected = URG_BINARY, expected or URG_SHA256
+        if expected is None or hashlib.sha256(binary.read_bytes()).hexdigest() != expected:
+            raise RuntimeError('Unreviewed finite laser executable')
+        return binary, expected
+
     def start_laser(self):
         if self.laser is not None: raise RuntimeError('No repeated laser start')
-        binary = self.binary or URG_BINARY
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != self.binary_sha256:
-            raise RuntimeError('Unreviewed finite laser executable')
+        binary, _ = self.validate_laser_binary()
         self.laser_log = (self.output/'laser-stderr.log').open('w')
         self.laser_started_wall = time.time()
         self.laser = subprocess.Popen(['/usr/bin/timeout', '--signal=INT', '--kill-after=2s',

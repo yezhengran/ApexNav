@@ -1,5 +1,6 @@
 """Actual C driver + pipe + worker + tracking, using PTY only (no CAN/camera)."""
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -31,16 +32,21 @@ class TestProbeSensorPipeline(unittest.TestCase):
     def tearDownClass(cls):
         driver_test.TestUrgCapture.tearDownClass()
 
-    def run_pipeline(self, ranges):
+    def run_pipeline(self, ranges, *, revolution=False):
         emulator = driver_test.Emulator(ranges_mm=ranges, interval_s=.1)
         binary = driver_test.TestUrgCapture.binary
+        binary.with_suffix('.json').write_text(json.dumps(dict(
+            source_sha256=hashlib.sha256(sensors.URG_SOURCE.read_bytes()).hexdigest(),
+            binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())))
         try:
             with (tempfile.TemporaryDirectory() as directory,
                   patch.object(sensors, 'URG_BINARY', binary),
+                  patch.object(sensors, 'URG_REVOLUTION_BINARY', binary),
                   patch.object(sensors, 'URG_SHA256', hashlib.sha256(binary.read_bytes()).hexdigest()),
                   patch.dict(os.environ, {'URG_TEST_DEVICE': emulator.path})):
                 session = sensors.ProbeSensors(Path(directory), resolve_small_cycles=True,
-                                                allow_resolution_fallback=True)
+                                                allow_resolution_fallback=True,
+                                                revolution=revolution, close_revolution=False)
                 try:
                     session.start_laser()
                 finally:
@@ -50,7 +56,8 @@ class TestProbeSensorPipeline(unittest.TestCase):
                 self.assertTrue(result['laser_summary']['sensor_idle'])
                 self.assertTrue(result['resolve_small_cycles'])
                 self.assertTrue(result['allow_resolution_fallback'])
-                self.assertEqual(emulator.commands.count(b'MD0044072501050'), 1)
+                command=b'MD0044072501000' if revolution else b'MD0044072501050'
+                self.assertEqual(emulator.commands.count(command), 1)
                 self.assertIsNone(emulator.error)
                 return result, session.poses
         finally:
@@ -70,6 +77,13 @@ class TestProbeSensorPipeline(unittest.TestCase):
         self.assertTrue(any('Degenerate' in error for error in result['errors']))
         self.assertEqual(len(poses), 1)
         self.assertFalse(result['completed'])
+
+    def test_default_revolution_build_tracks_all_600_scans_and_stops(self):
+        result, poses = self.run_pipeline(room_ranges(), revolution=True)
+        self.assertEqual(result['errors'], [], result)
+        self.assertEqual(len(poses), 600)
+        self.assertEqual(result['laser_summary']['scans'], 600)
+        self.assertLess(max(p['receipt_to_result_seconds'] for p in poses), .20)
 
 
 if __name__ == '__main__': unittest.main()

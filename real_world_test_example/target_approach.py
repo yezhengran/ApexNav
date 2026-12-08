@@ -180,15 +180,17 @@ def main(argv=None):
         source_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob('*.py')})
     io=owned=collision=lock=None;handlers={};cancel=threading.Event()
     try:
+        owned=ProbeSensors(args.output,resolve_small_cycles=True,allow_resolution_fallback=True,
+            revolution=True,close_revolution=False,target=plan['target'])
+        binary,digest=owned.validate_laser_binary()
+        report['laser_executable']=dict(path=str(binary),sha256=digest)
+        if json.loads((args.output/'laser-mount.json').read_text())!=plan['laser_mount']:
+            raise StopProbe('Frozen laser mounting differs from current mounting')
         lock=(Path(tempfile.gettempdir())/'apexnav-tracer-can0.lock').open('a')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         can.validate_interface(interface_info());require_idle_commands()
         io=ActionCanIO()
         for sig in (signal.SIGINT,signal.SIGTERM):handlers[sig]=signal.signal(sig,lambda *_:cancel.set())
-        owned=ProbeSensors(args.output,resolve_small_cycles=True,allow_resolution_fallback=True,
-            revolution=True,close_revolution=False,target=plan['target'])
-        if json.loads((args.output/'laser-mount.json').read_text())!=plan['laser_mount']:
-            raise StopProbe('Frozen laser mounting differs from current mounting')
         owned.start_camera();owned.start_laser()
         started=time.monotonic()
         while True:
