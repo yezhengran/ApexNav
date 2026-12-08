@@ -36,6 +36,27 @@ def angle(rotation):
     return float(np.linalg.norm(cv2.Rodrigues(rotation)[0]))
 
 
+def feature_depths(depth, pixels):
+    """Same 3x3 median/valid-count/spread rule, evaluated in one NumPy batch."""
+    pixels = np.rint(np.asarray(pixels)).astype(int)
+    result = np.full(len(pixels), np.nan)
+    if not len(pixels):
+        return result
+    dx, dy = np.meshgrid(np.arange(-1, 2), np.arange(-1, 2))
+    xx, yy = pixels[:, 0, None]+dx.ravel(), pixels[:, 1, None]+dy.ravel()
+    inside = (xx >= 0) & (xx < depth.shape[1]) & (yy >= 0) & (yy < depth.shape[0])
+    patches = depth[np.clip(yy, 0, depth.shape[0]-1), np.clip(xx, 0, depth.shape[1]-1)]
+    valid = inside & np.isfinite(patches) & (patches > .2) & (patches < 4.8)
+    counts = valid.sum(axis=1)
+    rows = np.flatnonzero(counts >= 5)
+    ordered = np.sort(np.where(valid[rows], patches[rows], np.inf), axis=1)
+    n = counts[rows]; idx = np.arange(len(rows))
+    keep = ordered[idx, n-1]-ordered[:, 0] < .08
+    median = (ordered[idx, (n-1)//2]+ordered[idx, n//2])/2
+    result[rows[keep]] = median[keep]
+    return result
+
+
 class Features:
     def __init__(self, frame):
         self.frame = frame
@@ -47,13 +68,7 @@ class Features:
         if descriptors is None:
             raise RgbdRejected('RGB-D image has no usable texture')
         uv = np.array([p.pt for p in keypoints], float)
-        depths = []
-        for u, v in uv:
-            x, y = int(round(u)), int(round(v))
-            patch = frame['depth'][max(0, y-1):y+2, max(0, x-1):x+2]
-            valid = patch[np.isfinite(patch) & (patch > .2) & (patch < 4.8)]
-            depths.append(np.median(valid) if len(valid) >= 5 and np.ptp(valid) < .08 else np.nan)
-        depths = np.asarray(depths)
+        depths = feature_depths(frame['depth'], uv)
         keep = np.isfinite(depths)
         self.uv, self.descriptors = uv[keep], descriptors[keep]
         if len(self.uv) < 60:

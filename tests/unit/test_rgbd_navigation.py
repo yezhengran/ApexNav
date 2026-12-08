@@ -17,7 +17,7 @@ import numpy as np
 from real_world_test_example import rgbd_approach as approach
 from real_world_test_example.action_execution import validate_pose, StopProbe
 from real_world_test_example.environment_pose import EnvironmentReceiver, relative_motion
-from real_world_test_example.rgbd_odometry import Features, RgbdOdometry, RgbdRejected, extrinsic, register_features
+from real_world_test_example.rgbd_odometry import Features, RgbdOdometry, RgbdRejected, extrinsic, register_features, feature_depths
 from real_world_test_example.rgbd_sensors import RgbdFloor, RgbdSensors, observed_ground
 from real_world_test_example.sensor_geometry import CameraMount
 from real_world_test_example.target_perception import evidence_images
@@ -56,6 +56,23 @@ def pose(x=0., yaw=0., now=100., sequence=2):
 class RgbdNavigationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls): cv2.setNumThreads(1)
+
+    def test_batched_feature_depths_match_scalar_rule_at_edges_holes_and_discontinuities(self):
+        rng = np.random.default_rng(93)
+        for dtype in (np.float32, np.float64):
+            depth = rng.normal(2., .01, (40, 60)).astype(dtype)
+            depth[::4, ::3] = np.nan; depth[::3, ::5] = 0
+            depth[:, 25:35] = .2; depth[10:15] = 4.8; depth[30:] = .21
+            pixels = np.c_[rng.uniform(0, 59, 1000), rng.uniform(0, 39, 1000)]
+            pixels = np.r_[pixels, [[0,0],[59,39],[0,20],[59,20],[1.5,2.5],[25,20]]]
+            expected = []
+            for u, v in pixels:
+                x, y = int(round(u)), int(round(v))
+                patch = depth[max(0,y-1):y+2, max(0,x-1):x+2]
+                valid = patch[np.isfinite(patch) & (patch > .2) & (patch < 4.8)]
+                expected.append(np.median(valid) if len(valid) >= 5 and np.ptp(valid) < .08 else np.nan)
+            np.testing.assert_array_equal(feature_depths(depth, pixels), expected)
+        self.assertEqual(feature_depths(depth, np.empty((0, 2))).size, 0)
 
     def test_independent_pnp_recovers_known_translation_and_rotation(self):
         delta = np.eye(4)
@@ -306,10 +323,15 @@ class RgbdNavigationTests(unittest.TestCase):
                     self.assertIsNone(sensors.error)
                     self.assertGreaterEqual(len(sensors.history), 4)
                     self.assertEqual(sensors.pose()['source'], 'rgbd')
+                    published = sensors.pose()
+                    self.assertGreaterEqual(published['publication_age_s'], 0.)
+                    self.assertAlmostEqual(published['publish_monotonic_s']-published['exposure_monotonic_s'],
+                        published['publication_age_s'])
                 finally: result = sensors.close()
             self.assertEqual(start.call_count, 1)
             self.assertIn('real_world_test_example.rgbd_viewer', start.call_args.args[0])
             self.assertTrue(result['camera_closed'] and result['worker_closed'])
+            self.assertGreater(result['publication_age_p95_s'], 0.)
             self.assertFalse(result['uses_lidar'])
             self.assertEqual(json.loads((root/'environment-pose.json').read_text())['state'], 'stopped')
 

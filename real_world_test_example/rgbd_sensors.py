@@ -125,6 +125,7 @@ class RgbdSensors:
         self.error = self.latest = self.frame = None
         self.worker = self.camera = self.log = None
         self.history, self.durations = [], []
+        self.publication_ages = []
 
     def start(self):
         if self.camera is not None:
@@ -181,6 +182,9 @@ class RgbdSensors:
                 if pose['matched']:
                     validate_pose(pose, time.monotonic())
                 (self.output/'frames'/f'{len(self.history):04d}.npz').write_bytes(raw)
+                pose['publish_monotonic_s'] = time.monotonic()
+                pose['publication_age_s'] = pose['publish_monotonic_s']-pose['exposure_monotonic_s']
+                self.publication_ages.append(pose['publication_age_s'])
                 self.history.append(pose)
                 self._publish('tracking' if pose['matched'] else 'initializing')
                 with self.lock:
@@ -236,6 +240,7 @@ class RgbdSensors:
         return dict(source='rgbd', frames=len(self.history), error=self.error,
             camera_closed=self.camera is None or self.camera.poll() is not None,
             worker_closed=self.worker is None or not self.worker.is_alive(), uses_lidar=False,
+            publication_age_p95_s=float(np.quantile(self.publication_ages, .95)) if self.publication_ages else None,
             compute_p95_s=float(np.quantile(self.durations, .95)) if self.durations else None)
 
 

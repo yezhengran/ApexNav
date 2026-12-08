@@ -84,6 +84,10 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 机器人移远后的显式1.2m计划上限：69项相关unit通过；默认仍为1m，补充扩展距离
 的45秒完成、独立预算/越界拒绝、冻结计划及50cm停车几何测试，无真实运动。
 
+第二次纯RGB-D起步因0.5秒位姿过期停车；批量深度特征计算优化后70项相关unit通过。
+新增边缘/空洞/断层/舍入的旧算法逐项等值测试，真实20帧位姿重算完全一致；
+离线处理P95从153.8ms降至107.2ms，实际运行发布年龄另行记录，未放宽过期门槛。
+
 2026-12-08盆栽任务动作接口：完整454项unit通过；3项
 `integration/test_action_executor.py` 与2项 `integration/test_physical_objectnav.py` 通过。
 新执行器测试使用合成CAN/环境位姿，覆盖真实ROS请求、延迟控制模式回执、障碍拒绝、
