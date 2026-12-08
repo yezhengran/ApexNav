@@ -98,6 +98,25 @@ class EnvironmentPoseTests(unittest.TestCase):
             with self.assertRaisesRegex(LocalizationRejected, 'closure disagrees'): tracker.update(rows[2], 100.11)
             with self.assertRaises(LocalizationRejected): tracker.sample(100.11)
 
+    def test_stationary_keyframe_does_not_accumulate_pairwise_bias(self):
+        rows = fixture(); tracker = LaserTracker(rows[0], keyframes=True)
+        with patch('real_world_test_example.laser_tracking.scan_cloud', return_value=object()), \
+             patch('real_world_test_example.laser_tracking.register_pair', return_value=(transform(.001, 0, .0001), {})):
+            for row in rows[1:-1]: result = tracker.update(row, row['receive_monotonic_s'])
+        self.assertAlmostEqual(result['xy_m'][0], .001)
+        self.assertAlmostEqual(result['yaw_rad'], .0001)
+        self.assertEqual(result['keyframe_index'], 0)
+
+    def test_keyframe_switch_preserves_world_origin_and_unwrapped_yaw(self):
+        rows = fixture(); tracker = LaserTracker(rows[0], keyframes=True)
+        with patch('real_world_test_example.laser_tracking.scan_cloud', return_value=object()), \
+             patch('real_world_test_example.laser_tracking.register_pair', return_value=(transform(yaw=math.radians(6)), {})):
+            tracker.update(rows[1], 100)
+            first = tracker.update(rows[2], 100.1)
+            second = tracker.update(rows[3], 100.2)
+        self.assertEqual(first['keyframe_index'], 1)
+        self.assertAlmostEqual(math.degrees(second['yaw_rad']), 12)
+
 
 class EnvironmentGuardTests(unittest.TestCase):
     def setUp(self):
@@ -152,6 +171,18 @@ class EnvironmentGuardTests(unittest.TestCase):
         self.assertEqual(guard.command(self.feedback, pose(x=.099), 100.04)[0], 0)
         for p in (pose(x=.116), pose(x=.05, y=.031), pose(4), pose(x=-.011)):
             with self.assertRaises(StopProbe): guard.measure(self.feedback, p, 100.05)
+
+    def test_body_arc_is_reported_but_real_axle_drift_still_stops(self):
+        origin = dict(pose(), drive_axle_offset_m=[.13, 0.])
+        guard = EnvironmentScanGuard(self.feedback, origin, 100)
+        angle = math.radians(90)
+        current = dict(pose(90, x=.13*(1-math.cos(angle)), y=-.13*math.sin(angle)),
+                       drive_axle_offset_m=[.13, 0.])
+        measured = guard.measure(self.feedback, current, 100.01)
+        self.assertGreater(measured['displacement_m'], .18)
+        self.assertAlmostEqual(measured['drive_axle_displacement_m'], 0)
+        current['xy_m'][0] += .121
+        with self.assertRaisesRegex(StopProbe, 'axle drift'): guard.measure(self.feedback, current, 100.01)
 
 
 class EnvironmentLifecycleTests(unittest.TestCase):

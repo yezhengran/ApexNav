@@ -15,12 +15,17 @@ from .laser_registration import LocalizationRejected, register_pair, scan_cloud
 class LaserTracker:
     MAX_AGE_S = .20
 
-    def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False):
+    def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False):
         if scan_count not in (50, 600):
             raise ValueError('Only bounded 50/600-frame sessions are supported')
         self.scan_count = scan_count
         self.close_revolution = close_revolution
         self.first_cloud = None
+        self.keyframes = keyframes
+        self.key_cloud = None
+        self.key_pose = np.eye(3)
+        self.key_yaw = 0.
+        self.key_index = 0
         expected = dict(type='metadata', model='URG-04LX-UG01', frame='laser_unaligned',
                         count=682, scan_period_s=.1, range_min_m=.02, range_max_m=5.6,
                         starts_motion=False, time_is_synchronized=False)
@@ -67,13 +72,23 @@ class LaserTracker:
                 raise LocalizationRejected('Laser time discontinuity or queued stream')
         current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'])
         if self.first_cloud is None:
-            self.first_cloud = current
+            self.first_cloud = self.key_cloud = current
         quality = None
         if self.previous is not None:
-            delta, quality = register_pair(current, self.previous,
-                                           resolve_small_cycles=self.resolve_small_cycles)
-            self.pose = self.pose@delta
-            self.yaw += math.atan2(delta[1, 0], delta[0, 0])
+            if self.keyframes:
+                delta, quality = register_pair(current, self.key_cloud,
+                    initial=np.linalg.inv(self.key_pose)@self.pose,
+                    resolve_small_cycles=self.resolve_small_cycles)
+                self.pose = self.key_pose@delta
+                self.yaw = self.key_yaw+math.atan2(delta[1, 0], delta[0, 0])
+                if abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(5) or np.linalg.norm(delta[:2, 2]) > .04:
+                    self.key_cloud, self.key_pose = current, self.pose.copy()
+                    self.key_yaw, self.key_index = self.yaw, row['index']
+            else:
+                delta, quality = register_pair(current, self.previous,
+                                               resolve_small_cycles=self.resolve_small_cycles)
+                self.pose = self.pose@delta
+                self.yaw += math.atan2(delta[1, 0], delta[0, 0])
         closure = None
         if self.close_revolution and math.radians(355) <= self.yaw <= math.radians(365):
             absolute, closure = register_pair(current, self.first_cloud, initial=self.pose,
@@ -86,6 +101,9 @@ class LaserTracker:
             closure = dict(closure, yaw_correction_rad=angle_correction,
                            position_correction_m=position_correction)
             self.pose, self.yaw = absolute, corrected
+            if self.keyframes:
+                self.key_cloud, self.key_pose = current, self.pose.copy()
+                self.key_yaw, self.key_index = self.yaw, row['index']
         self.previous = current
         self.previous_row = dict(sensor_ms=tick, receive_monotonic_s=mono)
         self.sequence = row['index']
@@ -93,7 +111,8 @@ class LaserTracker:
             receive_wall_s=row.get('receive_wall_s'),
             xy_m=self.pose[:2, 2].tolist(), yaw_rad=self.yaw, matched=self.sequence > 0,
             coordinate_frame='laser_unaligned', time_is_synchronized=False,
-            diagnostic_only=True, navigation_ready=False, quality=quality, loop_closure=closure)
+            diagnostic_only=True, navigation_ready=False, quality=quality, loop_closure=closure,
+            keyframe_index=self.key_index if self.keyframes else None)
         return self.sample(now)
 
     def sample(self, now_monotonic):
@@ -111,9 +130,10 @@ class LaserTracker:
 
 class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
-    def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False):
+    def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False):
         if scan_count not in (50, 600): raise ValueError('Invalid finite scan count')
         self.scan_count, self.close_revolution = scan_count, close_revolution
+        self.keyframes = keyframes
         self.clock = clock
         self.resolve_small_cycles = resolve_small_cycles
         self.buffer = bytearray()
@@ -139,7 +159,7 @@ class LiveLaserStream:
                     raise LocalizationRejected('Data after laser summary')
                 if self.tracker is None:
                     self.tracker = LaserTracker(row, resolve_small_cycles=self.resolve_small_cycles,
-                        scan_count=self.scan_count, close_revolution=self.close_revolution)
+                        scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.keyframes)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)

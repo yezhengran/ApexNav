@@ -61,8 +61,9 @@ docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
 
 ## 后续维护
 
-2026-12-08环境位姿迁移：完整432项unit通过；`test_environment_pose.py` 覆盖
-雷达→底盘杠杆臂、连续yaw/插值、前进与转圈环境完成条件和全流程故障停车。
+2026-12-08环境位姿迁移及关键帧修正：完整435项unit通过；`test_environment_pose.py` 覆盖
+雷达→底盘杠杆臂、连续yaw/插值、关键帧抑制静止累计漂移、轮轴/车身中心区别、
+前进与转圈环境完成条件和全流程故障停车。
 `test_real_sensors.py` 的4项合成ROS集成通过；`test_urg_capture.py` 的9项伪终端
 集成通过（设置既有 `URG_SDK_PREFIX`），包括600帧有界流与激光关闭验证。均不启动真实设备。
 

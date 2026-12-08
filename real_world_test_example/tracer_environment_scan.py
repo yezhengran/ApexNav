@@ -44,8 +44,9 @@ class EnvironmentScanGuard:
         result = relative_motion(self.origin, pose)
         result.update(sequence=pose['sequence'], loop_closure=pose.get('loop_closure'),
             can_diagnostic_angle_deg=math.degrees(feedback.angle_rad-self.origin_can))
-        if not -1 <= result['angle_deg'] <= 364 or result['displacement_m'] > .12:
-            raise StopProbe('Environmental reverse, overshoot or base displacement > 12 cm')
+        if (not -1 <= result['angle_deg'] <= 364 or result['drive_axle_displacement_m'] > .12
+                or result['displacement_m'] > .40):
+            raise StopProbe('Environmental reverse, overshoot, axle drift > 12 cm or body excursion > 40 cm')
         return result
 
     def command(self, feedback, pose, now):
@@ -222,7 +223,8 @@ def main(argv=None):
     parser.add_argument('--action', choices=('left360', 'forward10'), default='left360')
     args = parser.parse_args(argv)
     plan = dict(target_deg=360, direction='left', max_angular_rad_s=.2, linear_m_s=0,
-        motion_timeout_s=45, acquisition_s=60, process_timeout_s=85, max_base_displacement_m=.12,
+        motion_timeout_s=45, acquisition_s=60, process_timeout_s=85, max_drive_axle_displacement_m=.12,
+        max_body_center_excursion_m=.40,
         automatic_retry=False, pose_source='lidar', can_pose_fallback=False)
     plan['action'] = args.action
     if args.action == 'forward10':

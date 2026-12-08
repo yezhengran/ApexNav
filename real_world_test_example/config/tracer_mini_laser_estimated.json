@@ -6,5 +6,8 @@
   "estimated": true,
   "translation_uncertainty_m": 0.04,
   "yaw_uncertainty_deg": 3.0,
+  "drive_axle_offset_m": [0.13, 0.0],
+  "drive_axle_offset_uncertainty_m": 0.025,
+  "drive_axle_offset_source": "Estimated from the manual dimension drawing (PDF page 20, printed page 21): drive axle lies about 13 cm forward of the body geometric center. This is a drawing-scale estimate, not a dimensioned/calibrated value.",
   "source": "User mounting bounds and 427.5 mm manual body length; board bearing supports near-forward laser axis (-1.36 deg), not +90 deg. Approximate housing center; not calibrated optical extrinsics. Camera-laser 15 cm estimate conflicts with old camera rear offset; do not treat camera translation as calibrated."
 }

@@ -21,6 +21,9 @@ class BasePose:
         if math.hypot(*values[:2]) > .30 or abs(values[3]) > math.pi:
             raise ValueError('Laser mount outside robot envelope')
         self.mount = dict(mount)
+        self.axle = mount.get('drive_axle_offset_m', [0., 0.])
+        if len(self.axle) != 2 or not all(math.isfinite(v) for v in self.axle) or math.hypot(*self.axle) > .2:
+            raise ValueError('Invalid axle offset')
         self.extrinsic = transform(values[0], values[1], values[3])
 
     def convert(self, laser):
@@ -33,7 +36,8 @@ class BasePose:
             child_frame='base_link', source='lidar', state='tracking',
             stamp_ns=int(laser['receive_wall_s']*1e9),
             time_uncertainty_s=.10, mount_estimated=True, navigation_ready=False,
-            diagnostic_only=False)
+            diagnostic_only=False, drive_axle_offset_m=self.axle,
+            drive_axle_world_xy_m=(result[:2, :2]@self.axle+result[:2, 2]).tolist())
 
 
 def relative_motion(origin, current):
@@ -42,8 +46,14 @@ def relative_motion(origin, current):
         raise ValueError('Environmental pose required; CAN is not a substitute')
     dx, dy = np.asarray(current['xy_m'])-origin['xy_m']
     c, s = math.cos(origin['yaw_rad']), math.sin(origin['yaw_rad'])
+    offset = current.get('drive_axle_offset_m', [0., 0.])
+    if offset != origin.get('drive_axle_offset_m', [0., 0.]):
+        raise ValueError('Axle reference changed during motion')
+    a = transform(*origin['xy_m'], origin['yaw_rad'])@np.array([*offset, 1.])
+    b = transform(*current['xy_m'], current['yaw_rad'])@np.array([*offset, 1.])
     return dict(source='lidar', forward_m=float(c*dx+s*dy), lateral_m=float(-s*dx+c*dy),
         displacement_m=float(math.hypot(dx, dy)),
+        drive_axle_displacement_m=float(np.linalg.norm(b[:2]-a[:2])),
         yaw_rad=current['yaw_rad']-origin['yaw_rad'],
         angle_deg=math.degrees(current['yaw_rad']-origin['yaw_rad']))
 

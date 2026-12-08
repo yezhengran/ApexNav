@@ -120,7 +120,7 @@ class ProbeSensors:
 
     def _record_laser(self):
         stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles,
-            scan_count=self.scan_count, close_revolution=self.revolution)
+            scan_count=self.scan_count, close_revolution=self.revolution, keyframes=self.revolution)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:

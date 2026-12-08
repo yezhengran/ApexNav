@@ -75,8 +75,13 @@ def verify(directory, mount_path):
             wrapped = math.atan2(rotation[1, 0], rotation[0, 0])
             yaw += math.atan2(math.sin(wrapped-previous_yaw), math.cos(wrapped-previous_yaw))
             previous_yaw = wrapped
-            report['pairs'].append(dict(index=i, stamp=current_stamp, cumulative_yaw_deg=math.degrees(yaw), **quality))
+            report['pairs'].append(dict(index=i, stamp=current_stamp, cumulative_yaw_deg=math.degrees(yaw),
+                camera_translation_level_m=(level@world[:3, 3]).tolist(),
+                camera_rotation_level=rotation.tolist(), **quality))
             previous, stamp = current, current_stamp
+        report.update(sequential_completed=True, sequential_yaw_deg=math.degrees(yaw),
+            sequential_camera_translation_level_m=(level@world[:3, 3]).tolist(),
+            first_stamp=first_stamp, last_stamp=stamp)
         endpoint, quality = pair(previous, first)
         rotation = level@endpoint[:3, :3]@level.T
         wrapped = math.atan2(rotation[1, 0], rotation[0, 0])
