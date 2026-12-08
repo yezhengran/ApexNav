@@ -1,8 +1,9 @@
 # 实机迁移前的 GPU 故障诊断与重启恢复
 
-分支 `codex/tracer-mini-migration`，诊断基准 `5ebfc50`。本次无 Habitat
-episode/seed，不启动传感器或底盘，不上传图像。当前状态：**诊断完成，待操作者保存工作并重启；
-GPU 恢复尚未验收**。前一阶段的同权重 CPU 推理验证见
+分支 `codex/tracer-mini-migration`，诊断基准 `5ebfc50`，重启后验收源码 `1c04792`。
+本次无 Habitat episode/seed，不启动传感器或底盘，不上传图像。
+当前状态：**用户重启后，主机/容器 CUDA 与 DINO/SAM 实际 GPU 推理均已通过验收**。
+前一阶段的同权重 CPU 推理验证见
 [CPU 恢复记录](2026-12-08-local-model-cpu-recovery.zh-CN.md)。
 
 ## 故障证据
@@ -27,7 +28,35 @@ SHA256 `7bb00d64ba0359e502326fc4f296b02c5a3922fc662ea63951a0d856b449472a`。
 记录时间、源码 SHA、boot ID、CUDA 返回值、筛选内核事件、GPU 状态及 CAN 计数。
 原件不提交。采样时 CAN TX 仍为 552，错误/丢包为 0；未运行导航或实机采集进程。
 
-## 恢复操作与验收顺序
+## 重启后实际验收（2026-12-08）
+
+- 新 boot ID 与故障记录不同。主机 `cuInit(0)=0 / CUDA_SUCCESS`、设备数 1，
+  `GPU Recovery Action=None`；本次启动至模型推理结束的内核日志没有 NVIDIA Xid。
+- 原容器重启后为 stopped，显式启动原入口。容器 NVML 正常，PyTorch
+  `2.10.0+cu128` 在 `cuda:0` 完成张量分配、32×32 矩阵乘法、同步和精确数值断言。
+- 确认原 CPU runtime 进程均不存在、模型端口未占用后，显式启动
+  DINO/SAM `--device cuda`，保留原权重与预处理，启用离线模型缓存，监听
+  `127.0.0.1:12181/12183`。实际 CUDA 计算进程为主机 PID 8808/8862，
+  对应容器 PID 80/93；推理后分别占用显存 1172/466 MiB，服务保持运行。
+- 冻结输入 `outputs/real_world/search-static-20261207-001/input.npz`，查询
+  `black backpack`，检测阈值 0.4/文本阈值 0.25。实际 HTTP 检测和分割得到 1 个候选，
+  分数 **0.4983960092**，框 `[379,30,475,147]`，mask **8204 像素**，
+  深度有效率 100%，投影 2735 点。保存帧处理耗时 **1.4741 秒**，包含 HTTP 和结果落盘，
+  不包含模型服务启动；该单次测量不是导航帧率或持续吞吐量指标。
+- 与此前 CPU 验证相比，输入哈希、检测框和逐像素 mask 相同，分数相差约
+  `5.29e-5`。旧样本验证的是计算链路，不代表当前目标位置或完整描述已重新确认。
+- CAN 只枚举，重启后 TX 保持 0；相机仍在 USB 3（5000 Mbps），Hokuyo 串口
+  当前普通账号可读写。未打开传感器或 CAN 收包 socket，未复验传感器采集链或运动。
+
+原始输出同在 `experiment_notes/tracer-mini-bringup-20261207/gpu-recovery-001/`：
+`cuda-after-reboot.json`、`model-gpu-validation.source.json`（代码/权重/输入哈希）、
+`model-gpu-validation-001/`（检测、mask、深度投影、耗时），以及 `after-reboot.json`
+（驱动、进程、boot ID、CAN、CPU 对照）。最后一项 SHA256 为
+`8e50a99c041b3c4c2cafd44625cc35e58c86ee8feab7d922ac4dabab196ed61d`。
+仅提交本记录，不提交图像、权重或原始日志。没有修改驱动版本或系统权限；
+本次恢复成功不证明休眠后问题不会复发，后续实验仍需在开始时核对 GPU 实际计算。
+
+## 恢复操作与验收顺序（本次已完成）
 
 1. 操作者保存其他桌面工作，通过系统菜单重启电脑，重新打开本对话。
    重启会中断当前桌面会话，不能在操作者未准备时自动执行。
