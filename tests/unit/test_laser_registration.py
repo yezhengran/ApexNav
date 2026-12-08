@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from real_world_test_example.laser_registration import (
-    Cloud, LocalizationRejected, register_pair, scan_cloud, transform, _small_two_cycle,
+    Cloud, LocalizationRejected, register_pair, scan_cloud, transform, _small_cycle,
 )
 
 
@@ -43,18 +43,38 @@ class LaserRegistrationTests(unittest.TestCase):
         result, quality = register_pair(current, previous, resolve_small_cycles=True)
         self.assertLess(np.linalg.norm(result[:2, 2]-expected[:2, 2]), .001)
         self.assertLess(abs(math.atan2(result[1, 0], result[0, 0])-.006), .0005)
-        self.assertEqual(quality['convergence'], 'bounded_two_cycle')
+        self.assertEqual(quality['convergence'], 'bounded_cycle')
+        self.assertEqual(quality['cycle_period'], 2)
         self.assertLess(quality['closure_translation_m'], .001)
 
     def test_cycle_must_repeat_and_remain_below_translation_and_angle_bounds(self):
         a, b = transform(), transform(.0002, 0, .0001)
-        chosen, _ = _small_two_cycle([(a, 2.), (b, 1.), (a, 2.), (b, 1.)])
+        chosen, _ = _small_cycle([(a, 2.), (b, 1.), (a, 2.), (b, 1.)])
         np.testing.assert_array_equal(chosen, b)
         for other in (transform(.000501, 0, 0), transform(0, 0, .000201)):
-            self.assertIsNone(_small_two_cycle([(a, 2.), (other, 1.), (a, 2.), (other, 1.)]))
+            self.assertIsNone(_small_cycle([(a, 2.), (other, 1.), (a, 2.), (other, 1.)]))
         drift = transform(.000002, 0, 0)
-        self.assertIsNone(_small_two_cycle([(a, 2.), (b, 1.), (drift@a, 2.), (drift@b, 1.)]))
-        self.assertIsNone(_small_two_cycle([(a, 2.), (b, 1.), (a, 2.)]))
+        self.assertIsNone(_small_cycle([(a, 2.), (b, 1.), (drift@a, 2.), (drift@b, 1.)]))
+        self.assertIsNone(_small_cycle([(a, 2.), (b, 1.), (a, 2.)]))
+
+    def test_three_and_four_state_cycles_choose_observed_lowest_cost_pose(self):
+        for period in (3, 4):
+            states = [(transform(i*.0001, 0, i*.00004), float(period-i)) for i in range(period)]
+            chosen, quality = _small_cycle(states+states)
+            np.testing.assert_array_equal(chosen, states[-1][0])
+            self.assertEqual(quality['cycle_period'], period)
+            # An incomplete second period and a slowly drifting cycle are not convergence.
+            self.assertIsNone(_small_cycle(states+states[:-1]))
+            drifted = [(transform(.000002)@p, c) for p, c in states]
+            self.assertIsNone(_small_cycle(states+drifted))
+
+    def test_cycle_diameter_not_just_individual_steps_is_bounded(self):
+        for states in ([transform(-.0003), transform(), transform(.0003)],
+                       [transform(yaw=-.00011), transform(), transform(yaw=.00011)]):
+            history = [(p, 1.) for p in states]*2
+            self.assertIsNone(_small_cycle(history))
+        # A non-repeating narrow cluster is not a cycle either.
+        self.assertIsNone(_small_cycle([(transform(i*.00001), 1.) for i in range(8)]))
 
     def test_cycle_option_does_not_admit_degenerate_or_nonoverlapping_geometry(self):
         cloud = room()

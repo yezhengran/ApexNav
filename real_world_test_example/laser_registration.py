@@ -99,30 +99,36 @@ def _condition(jacobian, q):
     return float(eigenvalues[-1]/eigenvalues[0])
 
 
-def _small_two_cycle(history):
-    """Recognize a repeated sub-mm A/B/A/B cycle, not arbitrary stagnation.
+def _small_cycle(history):
+    """Recognize a repeated sub-mm cycle of 2..4 states, not stagnation.
 
     Nearest-point surface normals can switch at a Voronoi boundary even when
-    the range data have only millimetre resolution. Require BOTH alternating
-    solutions to repeat within 0.1 micrometre / 1e-7 rad, and cap their span.
+    the range data have only millimetre resolution. Require BOTH
+    consecutive periods to repeat within 0.1 micrometre / 1e-7 rad, and cap
+    EVERY pair of states, not just adjacent updates, at 0.5mm / 0.0002rad.
     Larger cycles, slow drift and exhausted iterations still fail. This is a
     numerical termination rule; all physical quality checks remain mandatory.
     """
-    if len(history) < 4:
-        return None
     def difference(a, b):
         d = a@np.linalg.inv(b)
         return float(np.linalg.norm(d[:2, 2])), abs(math.atan2(d[1, 0], d[0, 0]))
-    a, b, c, d = history[-4:]
-    if any(x > 1e-7 or y > 1e-7 for x, y in (difference(a[0], c[0]), difference(b[0], d[0]))):
-        return None
-    distance, angle = difference(c[0], d[0])
-    if distance > .0005 or angle > .0002:
-        return None
-    # Both candidates were evaluated with their own correspondences. Return
-    # the lower robust mean cost, then recompute its full geometric quality.
-    chosen = min((c, d), key=lambda entry: entry[1])
-    return chosen[0].copy(), dict(cycle_translation_m=distance, cycle_yaw_rad=angle)
+    for period in range(2, 5):
+        if len(history) < 2*period:
+            continue
+        old, recent = history[-2*period:-period], history[-period:]
+        if any(x > 1e-7 or y > 1e-7 for x, y in
+               (difference(a[0], b[0]) for a, b in zip(old, recent))):
+            continue
+        spans = [difference(a[0], b[0]) for i, a in enumerate(recent) for b in recent[i+1:]]
+        distance, angle = max(d[0] for d in spans), max(d[1] for d in spans)
+        if distance > .0005 or angle > .0002:
+            continue
+        # Each candidate was evaluated with its own correspondences. Return
+        # the lowest robust mean cost and recheck full geometric quality.
+        chosen = min(recent, key=lambda entry: entry[1])
+        return chosen[0].copy(), dict(cycle_period=period,
+            cycle_translation_m=distance, cycle_yaw_rad=angle)
+    return None
 
 
 def _fit(source, target, initial, *, resolve_small_cycles=False):
@@ -134,11 +140,11 @@ def _fit(source, target, initial, *, resolve_small_cycles=False):
         if resolve_small_cycles:
             absolute = np.abs(residual)
             cost = float(np.mean(np.where(absolute <= .015, .5*residual**2, .015*(absolute-.0075))))
-            history = (history+[(pose.copy(), cost)])[-4:]
-            cycle = _small_two_cycle(history)
+            history = (history+[(pose.copy(), cost)])[-8:]
+            cycle = _small_cycle(history)
             if cycle is not None:
                 pose, details = cycle
-                termination = dict(convergence='bounded_two_cycle', **details)
+                termination = dict(convergence='bounded_cycle', **details)
                 break
         weights = np.sqrt(np.minimum(1., .015/np.maximum(np.abs(residual), 1e-9)))
         delta = np.linalg.lstsq(jacobian*weights[:, None], -residual*weights, rcond=None)[0]
