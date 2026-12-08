@@ -1,0 +1,108 @@
+"""Synthetic geometric checks; never connect a sensor or CAN socket."""
+import math
+import unittest
+
+import numpy as np
+
+from real_world_test_example.laser_registration import (
+    Cloud, LocalizationRejected, register_pair, scan_cloud, transform,
+)
+
+
+def room():
+    a = np.linspace(-1.4, 1.4, 100)
+    b = np.linspace(.3, 2., 100)
+    return Cloud(np.concatenate((np.column_stack((np.full(100, 2.), a)),
+                                 np.column_stack((b, np.full(100, 1.5))),
+                                 np.column_stack((b*.7, np.full(100, -1.7))))),
+                 np.repeat([[1., 0.], [0., 1.], [0., 1.]], 100, axis=0))
+
+
+def observe(cloud, pose):
+    return Cloud((cloud.points-pose[:2, 2])@pose[:2, :2], cloud.normals@pose[:2, :2])
+
+
+class LaserRegistrationTests(unittest.TestCase):
+    def test_recovers_translation_and_yaw_with_correct_direction(self):
+        previous = room()
+        expected = transform(.028, -.019, math.radians(2.3))
+        observed, quality = register_pair(observe(previous, expected), previous)
+        np.testing.assert_allclose(observed, expected, atol=1e-5)
+        self.assertLess(quality['closure_translation_m'], 1e-5)
+        self.assertFalse(quality['navigation_ready'])
+        self.assertEqual(quality['coordinate_frame'], 'laser_unaligned')
+
+    def test_rotation_about_base_preserves_sensor_lever_arm_motion(self):
+        base_to_sensor = transform(.16, .035, -.02)
+        base_motion = transform(0., 0., .05)
+        sensor_motion = np.linalg.inv(base_to_sensor)@base_motion@base_to_sensor
+        previous = room()
+        result, _ = register_pair(observe(previous, sensor_motion), previous)
+        self.assertGreater(np.linalg.norm(result[:2, 2]), .005)
+        np.testing.assert_allclose(base_to_sensor@result@np.linalg.inv(base_to_sensor), base_motion, atol=1e-5)
+
+    def test_stationary_noise_is_bounded_without_can_prior(self):
+        previous = room()
+        noise = np.random.default_rng(51).normal(0, .003, previous.points.shape)
+        result, quality = register_pair(Cloud(previous.points+noise, previous.normals), previous)
+        self.assertLess(np.linalg.norm(result[:2, 2]), .002)
+        self.assertLess(abs(math.atan2(result[1, 0], result[0, 0])), .002)
+        self.assertLess(quality['median_residual_m'], .004)
+
+    def test_outliers_do_not_force_motion(self):
+        previous = room()
+        p = previous.points.copy()
+        p[::10] += [3., 2.]
+        result, quality = register_pair(Cloud(p, previous.normals), previous)
+        np.testing.assert_allclose(result, np.eye(3), atol=1e-6)
+        self.assertLess(quality['overlap'], 1.)
+
+    def test_single_wall_and_parallel_corridor_rejected(self):
+        previous = room()
+        for selection in (slice(0, 100), slice(100, None)):
+            degenerate = Cloud(previous.points[selection], previous.normals[selection])
+            with self.subTest(selection=selection), self.assertRaisesRegex(LocalizationRejected, 'Degenerate'):
+                register_pair(degenerate, degenerate)
+
+    def test_missing_overlap_does_not_return_identity(self):
+        previous = room()
+        shifted = Cloud(previous.points+[4., 4.], previous.normals)
+        with self.assertRaisesRegex(LocalizationRejected, 'overlap'):
+            register_pair(shifted, previous)
+
+    def test_invalid_or_large_prior_rejected(self):
+        previous = room()
+        cases = [np.full((3, 3), np.nan), np.diag([2., 1., 1.]), np.eye(4),
+                 transform(.13, 0., 0.), transform(0., 0., math.radians(11))]
+        for initial in cases:
+            with self.subTest(initial=initial), self.assertRaises(LocalizationRejected):
+                register_pair(previous, previous, initial)
+
+    def test_nonfinite_or_missing_cloud_rejected(self):
+        previous = room()
+        for p, n in [(previous.points[:10], previous.normals[:10]),
+                     (previous.points*np.nan, previous.normals),
+                     (previous.points, previous.normals*2)]:
+            with self.assertRaises(LocalizationRejected):
+                register_pair(Cloud(p, n), previous)
+
+    def test_laser_windows_do_not_bridge_invalid_returns_or_change_input(self):
+        angle = -.7+np.arange(240)*.006
+        raw = np.rint(2000/np.cos(angle)).astype(int)
+        raw[115:125] = 7
+        original = raw.copy()
+        cloud = scan_cloud(raw, -.7, .006)
+        np.testing.assert_array_equal(raw, original)
+        self.assertTrue(np.all(np.abs(cloud.points[:, 0]-2) < .001))
+        self.assertTrue(np.all(np.abs(cloud.normals[:, 0]) > .99))
+        bearings = np.arctan2(cloud.points[:, 1], cloud.points[:, 0])
+        self.assertFalse(np.any((bearings >= angle[113]) & (bearings <= angle[126])))
+
+    def test_invalid_or_only_near_far_ranges_rejected(self):
+        for raw in ([7]*682, [299]*682, [5600]*682, [True]*682, [1000.]*682, [-1]*682):
+            with self.subTest(sample=raw[0]), self.assertRaises(LocalizationRejected):
+                scan_cloud(raw, -2., .006)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -42,7 +42,8 @@ OWNER/MODE设置设备节点权限，`:=`阻止后续规则改写；本机udev24
 
 宿主使用Ubuntu22.04，因此只将对应发行版的C库解包在项目忽略目录。
 此库只依赖libc，不运行Humble ROS节点；现有Jazzy容器与ROS运行环境保持不变。
-未安装系统软件、修改dialout/udev/sudoers或Docker设备权限。
+SDK解包阶段未安装系统软件或修改权限；随后按上面的用户授权另行配置了专用udev规则。
+未修改dialout组、sudoers或Docker设备权限。
 
 本次包：`ros-humble-urg-c=1.0.4001-4jammy.20261031.125207`，来自ROS软件源；
 deb SHA256：`8c20a57a108c552f2ca309d7070133cfd4c58073e1b7f2ef66a39dd598c0217b`。
@@ -77,7 +78,7 @@ LASR OFF与MESM IDLE。收满帧数、QT成功及空闲状态验证全部通过�
 程序有12秒采集流程检查及15秒软超时；调用时必须外加
 `/usr/bin/timeout --signal=INT --kill-after=2s 15s`，避免第三方驱动异常阻塞。
 强制终止或串口断连时不能保证收到关闭激光确认，需检查输出summary，不能自动宣布通过。
-不包含CAN、相机、ROS、网络监听器或底盘速度控制；读取串口需操作者在自己的终端使用sudo。
+不包含CAN、相机、ROS、网络监听器或底盘速度控制；专用udev规则安装后可由普通账号读取串口。
 
 ## 离线验证
 
@@ -120,14 +121,43 @@ URG_SDK_PREFIX="$PWD/experiment_notes/tracer-mini-bringup-20261207/urg-sdk/root/
 
 ```bash
 cd /home/yezhengran/My_projects/ApexNav
-sudo -v && sudo -n /usr/bin/timeout --signal=INT --kill-after=2s 15s experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture --capture | /usr/bin/python3 -m real_world_test_example.record_static_sensors --record --output OUTPUT
+set -o pipefail
+/usr/bin/timeout --signal=INT --kill-after=2s 15s experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture --capture | /usr/bin/python3 -m real_world_test_example.record_static_sensors --record --output OUTPUT
 ```
 
-`sudo -v`在管道启动前完成用户终端密码输入，避免输密码时间耗尽记录预算；
-这不是永久sudo授权。原始雷达、RGB-D和CAN只留本地，summary明确记录
+上面为权限配置后的普通账号命令，两个进程均不使用sudo。
+原始雷达、RGB-D和CAN只留本地，summary明确记录
 `time_is_synchronized=false`、`navigation_ready=false`。
 
-串口权限安装并验证后，移除上面命令中的`sudo -v && sudo -n`即可；继续保留timeout。
 首次联合记录001已在源码`9646697`完成：50帧雷达、28帧RGB-D、282条CAN，
 23张图像与雷达接收区间重叠，耗时7.58秒、零反馈运动、关闭验证通过。
 棋盘格板靠椅子，用户说明不完全竖直、下沿接地；只能作方向诊断，外参和时钟未完成标定。
+
+第二次联合记录002由代理在用户准备确认后以普通账号完成，实际采集源码`94be87e`：
+50帧雷达、28帧RGB-D、284条CAN，22帧曝光与雷达接收区间重叠；7.10秒完成，
+全程零反馈运动，QT及空闲确认通过。首次免sudo真实联合采集已验证；重插恢复仍未实测。
+本地记录为`experiment_notes/tracer-mini-bringup-20261207/urg-rgbd-static-002/`。
+
+## 雷达定位模块（尚未接入运动）
+
+`laser_registration.py`用相邻扫描的局部直线同时估计x/y/yaw，不假设车身绕固定点转动。
+采用稳健点到线配准，检查重叠、几何可观测性、残差、双向闭合与单次增量。
+只在雷达坐标输出；雷达偏离底盘中心造成的转动杠杆位移需通过外参转换，不能直接
+把雷达平移当成底盘中心平移。未完成全局重定位、闭环或运动去畸变。
+定位样本取0.30–4.095m，不把其他射线当作自由空间；原始近回波必须保留给避障模块。
+
+`laser_tracking.py`另校验逐帧序号、设备tick回绕、主机接收间隔和200ms接收新鲜度；
+任一次配准/时间失败都会锁定无效，后续样本不自动恢复，不以CAN或零位姿冒充定位成功。
+消费者仍须在使用时调用`sample(当前单调时间)`，不能把配准开始前的时间当成结束时间。
+接收新鲜度不等于时钟同步，当前模块没有串口、CAN发送、ROS或硬件执行入口。
+
+离线复算已保存的有限50帧记录（报告必须为新文件，不会打开设备）：
+
+```bash
+OPENBLAS_NUM_THREADS=1 /usr/bin/python3 -m real_world_test_example.replay_laser_pose \
+  --laser-jsonl experiment_notes/tracer-mini-bringup-20261207/urg-rgbd-static-002/laser.jsonl \
+  --output /tmp/apexnav-laser-replay-new.json
+```
+
+002的49对扫描全部通过，静止累计最大位移约1.40cm、最大角度约0.186°；
+这是短时静止漂移，不是绝对定位精度或运动验收。18项离线测试覆盖几何和时间失效边界。

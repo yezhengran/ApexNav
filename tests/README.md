@@ -198,3 +198,12 @@ sudo原用户识别、冲突或不安全文件保留、仅目标tty触发、应�
 ```bash
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_urg_access_setup -v
 ```
+
+`unit/test_laser_registration.py`和`unit/test_laser_tracking.py`共18项离线测试：
+x/y/yaw方向、传感器杠杆位移、噪声/离群点、单墙/平行走廊退化、无重叠、非法初值、
+无效射线/断面不跨接，以及过期/未来/重复/漏帧、tick回绕、队列异常、失败后锁定无效、
+报告不覆盖原始数据、失败回放保留前缀。只用合成几何/时钟，不访问真实设备。
+
+```bash
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_laser_registration tests.unit.test_laser_tracking -v
+```

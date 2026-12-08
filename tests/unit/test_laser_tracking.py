@@ -1,0 +1,109 @@
+"""Clock, data loss and latched invalidation; no sensor or motion I/O."""
+import contextlib
+import copy
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from real_world_test_example.laser_registration import Cloud, LocalizationRejected, transform
+from real_world_test_example.laser_tracking import LaserTracker
+from real_world_test_example import replay_laser_pose
+from tests.unit.test_record_static_sensors import fixture, encode
+
+
+class LaserTrackingTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = fixture()
+        self.scan = self.rows[1]
+        self.tracker = LaserTracker(self.rows[0])
+
+    def test_invalid_metadata_rejected(self):
+        for key, value in [('count', 681), ('frame', 'base_link'),
+                           ('angle_increment_rad', -.006), ('time_is_synchronized', True)]:
+            data = dict(self.rows[0], **{key: value})
+            with self.subTest(key=key), self.assertRaises(LocalizationRejected):
+                LaserTracker(data)
+
+    def test_missing_sample_cannot_be_used_as_zero_pose(self):
+        with self.assertRaises(LocalizationRejected):
+            self.tracker.sample(100)
+
+    def test_old_future_duplicate_gap_and_bad_tick_latch_failure(self):
+        for kind in ('old', 'future', 'duplicate', 'gap', 'tick', 'queue'):
+            tracker = LaserTracker(self.rows[0])
+            # No fitting occurs in these cases; dummy projection isolates clocks.
+            with patch('real_world_test_example.laser_tracking.scan_cloud', return_value=object()):
+                tracker.update(self.scan, 100.01)
+                second = copy.deepcopy(self.rows[2]); now = 100.11
+                if kind == 'old': now = 100.31
+                if kind == 'future': now = 100.09
+                if kind == 'duplicate': second = self.scan
+                if kind == 'gap': second['index'] = 2
+                if kind == 'tick': second['sensor_ms'] = self.scan['sensor_ms']
+                if kind == 'queue': second['receive_monotonic_s'] = 100.001; second['sensor_ms'] = (self.scan['sensor_ms']+250) % 2**24
+                with self.subTest(kind=kind), self.assertRaises(LocalizationRejected):
+                    tracker.update(second, now)
+                with self.assertRaises(LocalizationRejected):
+                    tracker.update(self.rows[2], 100.11)
+                with self.assertRaises(LocalizationRejected):
+                    tracker.sample(100.11)
+
+    def test_expired_pose_invalidates_even_after_data_resumes(self):
+        with patch('real_world_test_example.laser_tracking.scan_cloud', return_value=object()):
+            self.tracker.update(self.scan, 100.01)
+            with self.assertRaises(LocalizationRejected):
+                self.tracker.sample(100.201)
+            with self.assertRaises(LocalizationRejected):
+                self.tracker.update(self.rows[2], 100.11)
+
+    def test_tick_wrap_and_pose_composition_no_can_or_zero_fallback(self):
+        with (patch('real_world_test_example.laser_tracking.scan_cloud', return_value=object()),
+              patch('real_world_test_example.laser_tracking.register_pair', return_value=(transform(.01, -.02, .03), {}))):
+            first = self.tracker.update(self.scan, 100.01)
+            self.assertFalse(first['matched'])
+            for row in self.rows[2:5]: result = self.tracker.update(row, row['receive_monotonic_s']+.01)
+            self.assertAlmostEqual(result['yaw_rad'], .09)
+            expected = np.linalg.matrix_power(transform(.01, -.02, .03), 3)
+            np.testing.assert_allclose(result['xy_m'], expected[:2, 2])
+            result['xy_m'][0] = 999
+            self.assertLess(self.tracker.sample(100.31)['xy_m'][0], .1)
+
+    def test_bad_registration_latches_without_updating_pose(self):
+        with (patch('real_world_test_example.laser_tracking.scan_cloud', return_value=object()),
+              patch('real_world_test_example.laser_tracking.register_pair', side_effect=LocalizationRejected('Degenerate'))):
+            self.tracker.update(self.scan, 100.01)
+            with self.assertRaises(LocalizationRejected): self.tracker.update(self.rows[2], 100.11)
+            with self.assertRaises(LocalizationRejected): self.tracker.sample(100.11)
+            self.assertEqual(self.tracker.sequence, 0)
+
+    def test_replay_default_is_offline_and_output_cannot_overwrite_source(self):
+        with patch.object(replay_laser_pose, 'replay') as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(replay_laser_pose.main([]), 0)
+        run.assert_not_called()
+        self.assertFalse(json.loads(out.getvalue())['opens_device'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'laser.jsonl'; path.write_bytes(encode(self.rows))
+            with self.assertRaises(FileExistsError):
+                replay_laser_pose.main(['--laser-jsonl', str(path), '--output', str(path)])
+            self.assertEqual(path.read_bytes(), encode(self.rows))
+
+    def test_failed_replay_keeps_partial_and_stops_on_first_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'laser.jsonl'; path.write_bytes(encode(self.rows))
+            with (patch.object(replay_laser_pose.registration, 'scan_cloud', return_value=object()),
+                  patch.object(replay_laser_pose.registration, 'register_pair',
+                      side_effect=[(np.eye(3), {}), LocalizationRejected('bad scene')]) as fit):
+                report = replay_laser_pose.replay(path)
+            self.assertFalse(report['completed'])
+            self.assertEqual(report['accepted_pairs'], 1)
+            self.assertEqual(report['errors'][0]['index'], 2)
+            self.assertEqual(fit.call_count, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
