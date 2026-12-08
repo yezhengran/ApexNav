@@ -2,6 +2,7 @@
 import argparse
 import copy
 import json
+import math
 from pathlib import Path
 import signal
 import socket
@@ -23,6 +24,48 @@ ROOT = Path(__file__).resolve().parents[1]
 CAMERA_PYTHON = ROOT/'experiment_notes/tracer-mini-bringup-20261207/camera-venv/bin/python'
 
 
+def observed_ground(points):
+    """Fit the visible floor near the measured height; never fill unseen cells.
+
+    This removes small mounting-height/vertical-VO errors from obstacle height
+    classification. It does not change visual XY/yaw or flatten arbitrary
+    surfaces: a broad, nearly horizontal, low-residual plane is required.
+    """
+    points = np.asarray(points, float)
+    if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all() or len(points) < 1000:
+        raise StopProbe('Insufficient visible RGB-D floor support')
+    rng = np.random.default_rng(7)
+    cloud = points[rng.choice(len(points), min(3000, len(points)), replace=False)]
+    best = None
+    for _ in range(80):
+        p = cloud[rng.choice(len(cloud), 3, replace=False)]
+        normal = np.cross(p[1]-p[0], p[2]-p[0]); length = np.linalg.norm(normal)
+        if length < 1e-8:
+            continue
+        normal /= length
+        if normal[2] < 0: normal = -normal
+        offset = -float(normal@p[0])
+        if normal[2] < math.cos(math.radians(8)) or abs(offset) > .12:
+            continue
+        inliers = np.abs(cloud@normal+offset) < .015
+        if best is None or inliers.sum() > best.sum(): best = inliers
+    if best is None or best.sum() < 800 or best.mean() < .5:
+        raise StopProbe('No dominant RGB-D floor plane near the measured ground height')
+    support = cloud[best]; center = np.mean(support, axis=0)
+    _, singular, vectors = np.linalg.svd(support-center, full_matrices=False)
+    normal = vectors[-1]
+    if normal[2] < 0: normal = -normal
+    offset = -float(normal@center)
+    residual = np.abs(support@normal+offset)
+    if (normal[2] < math.cos(math.radians(8)) or abs(offset) > .12
+            or singular[1]/math.sqrt(len(support)) < .07
+            or np.quantile(residual, .5) > .01 or np.quantile(residual, .9) > .018):
+        raise StopProbe('RGB-D floor extent/orientation/residual rejected')
+    return normal, offset, dict(normal_world=normal.tolist(), offset_m=offset,
+        samples=len(cloud), inliers=int(best.sum()), median_residual_m=float(np.median(residual)),
+        p90_residual_m=float(np.quantile(residual, .9)))
+
+
 class RgbdFloor(ObservedFloor):
     """Floor points supply free cells; unseen cells remain blocked.
 
@@ -35,6 +78,7 @@ class RgbdFloor(ObservedFloor):
         if not 0 <= initial_front <= .6 or not 0 <= initial_sides <= .4:
             raise ValueError('Initial inspected clearance exceeds bounded 60/40 cm')
         self.seed = set()
+        self.ground = None
         if initial_front or initial_sides:
             xx, yy = np.meshgrid(np.arange(-.21375-initial_sides, .21375+initial_front, .0125),
                 np.arange(-.208-initial_sides, .208+initial_sides, .0125))
@@ -57,7 +101,12 @@ class RgbdFloor(ObservedFloor):
         z = depth[yy, xx]; k = frame['intrinsic']
         optical = np.column_stack(((xx-k[0, 2])*z/k[0, 0], (yy-k[1, 2])*z/k[1, 1], z))
         world = np.asarray(pose['camera_world'])
-        self.update_depth(optical@world[:3, :3].T+world[:3, 3], frame['depth_stamp'])
+        points = optical@world[:3, :3].T+world[:3, 3]
+        normal, offset, self.ground = observed_ground(points[yy > depth.shape[0]*.55])
+        # XY remains in the visual world; only the height used by the local
+        # collision grid is measured relative to the observed floor plane.
+        points[:, 2] = points@normal+offset
+        self.update_depth(points, frame['depth_stamp'])
 
     def check_fresh(self, now):
         if self.frame_stamp is None or not 0 <= now-self.frame_stamp <= .5:
@@ -128,6 +177,7 @@ class RgbdSensors:
                 pose = self.tracker.update(frame, time.time(), time.monotonic())
                 scene = copy.copy(self.scene)
                 scene.update_frame(frame, pose)
+                pose['observed_ground'] = scene.ground
                 if pose['matched']:
                     validate_pose(pose, time.monotonic())
                 (self.output/'frames'/f'{len(self.history):04d}.npz').write_bytes(raw)

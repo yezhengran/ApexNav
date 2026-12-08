@@ -18,7 +18,7 @@ from real_world_test_example import rgbd_approach as approach
 from real_world_test_example.action_execution import validate_pose, StopProbe
 from real_world_test_example.environment_pose import EnvironmentReceiver, relative_motion
 from real_world_test_example.rgbd_odometry import Features, RgbdOdometry, RgbdRejected, extrinsic, register_features
-from real_world_test_example.rgbd_sensors import RgbdFloor, RgbdSensors
+from real_world_test_example.rgbd_sensors import RgbdFloor, RgbdSensors, observed_ground
 from real_world_test_example.sensor_geometry import CameraMount
 from real_world_test_example.target_perception import evidence_images
 from PIL import Image
@@ -240,8 +240,10 @@ class RgbdNavigationTests(unittest.TestCase):
             def fetch(*args, **kwargs):
                 nonlocal index
                 index += 1; raw = io.BytesIO(); now = time.time()-.005
+                yy = np.indices((240, 320))[0]
+                depth = np.where(yy > 160, .76*250/np.maximum(1, yy-120), 2.).astype(np.float32)
                 np.savez(raw, schema_version=2, clock_domain='global_time', session_id='fixture',
-                    rgb=rgb, depth=np.full((240, 320), 2., np.float32), intrinsic=[250.,0,160,0,250.,120,0,0,1],
+                    rgb=rgb, depth=depth, intrinsic=[250.,0,160,0,250.,120,0,0,1],
                     distortion=np.zeros(5), rgb_stamp=now, depth_stamp=now, frame_number=index)
                 raw.seek(0); return raw
             with (patch('real_world_test_example.rgbd_sensors.subprocess.Popen', return_value=camera) as start,
@@ -272,6 +274,27 @@ class RgbdNavigationTests(unittest.TestCase):
             self.assertEqual(approach.align_while_stationary({}, sensors, hardware, threading.Event(), None), 'aligned')
         self.assertGreaterEqual(len(calls), 5)
         self.assertLess(max(np.diff(calls)), .1)
+
+    def test_observed_floor_corrects_vertical_bias_but_retains_low_obstacle(self):
+        rng = np.random.default_rng(71)
+        xy = rng.uniform([.7, -.6], [1.5, .6], (3000, 2))
+        floor = np.c_[xy, -.045+.01*xy[:, 0]+rng.normal(0, .001, len(xy))]
+        obstacle = np.c_[rng.uniform([.8, -.1], [1., .1], (400, 2)), np.full(400, .035)]
+        normal, offset, audit = observed_ground(np.r_[floor, obstacle])
+        self.assertLess(np.median(abs(floor@normal+offset)), .002)
+        self.assertGreater(np.min(obstacle@normal+offset), .06)
+        self.assertLess(audit['median_residual_m'], .002)
+        scene = RgbdFloor(initial_front=.6, initial_sides=.4)
+        points = np.r_[floor, obstacle]; points[:, 2] = points@normal+offset
+        scene.update_depth(points, 100.)
+        self.assertTrue(scene.cells(obstacle[:, :2]) & scene.obstacles)
+
+    def test_floor_fit_rejects_table_wall_sparse_and_narrow_strip(self):
+        rng = np.random.default_rng(72)
+        xy = rng.uniform([-1, -1], [1, 1], (3000, 2))
+        for cloud in (np.c_[xy, np.full(3000, .7)], np.c_[xy[:, 0], np.zeros(3000), xy[:, 1]],
+                      np.c_[xy[:, 0], xy[:, 1]*.01, np.zeros(3000)], np.zeros((50, 3))):
+            with self.assertRaises(StopProbe): observed_ground(cloud)
 
 
 if __name__ == '__main__': unittest.main()

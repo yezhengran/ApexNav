@@ -77,6 +77,10 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 [纯RGB-D记录](../docs/experiments/2026-12-08-tracer-rgbd-only.zh-CN.md)。旧转圈回放未通过，
 不算全房间定位验收。真实设备启动仍须逐次准备确认。
 
+首次纯RGB-D实测后，地面高度分类改用当前深度拟合的地面平面；66项相关unit通过。
+新增小倾角/竖直偏差修正与低矮障碍保留，拒绝桌面、墙面、狭窄支撑和缺深度。
+79帧真实记录回放的两种扫掠全部通过；未自动启动第二次实测，ROS接口未修改。
+
 2026-12-08盆栽任务动作接口：完整454项unit通过；3项
 `integration/test_action_executor.py` 与2项 `integration/test_physical_objectnav.py` 通过。
 新执行器测试使用合成CAN/环境位姿，覆盖真实ROS请求、延迟控制模式回执、障碍拒绝、
