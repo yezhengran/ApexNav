@@ -67,7 +67,7 @@ class AnnularTargetReviewer(FramingTargetReviewer):
             retained_scores=[row['score'] for row in kept])
 
     def inspection_readiness(self):
-        if self.step >= 400:
+        if self.inspection_cutoff_reached():
             return []
         return sorted(ident for ident, h in self.histories.items()
                       if h['calls'] == 1 and h['decision'] == self.UNCERTAIN and ident not in self.inspected)
@@ -75,9 +75,13 @@ class AnnularTargetReviewer(FramingTargetReviewer):
     def _inspection_after_first(self, decision):
         return decision == self.UNCERTAIN
 
+    def inspection_cutoff_reached(self):
+        # Physical observation IDs retain ordering, never a simulator deadline.
+        return not getattr(self.cfg, 'physical_review', False) and self.step >= 400
+
     def _advance_inspection(self, previous_pose, action):
         result = super()._advance_inspection(previous_pose, action)
-        if self.active is not None and self.step >= 400:
+        if self.active is not None and self.inspection_cutoff_reached():
             return self._finish('late_approach_budget')
         return result
 
@@ -167,7 +171,7 @@ class AnnularTargetReviewer(FramingTargetReviewer):
             source = self.directory / f'geometry-{self.selected["id"]:03d}-s{row["step"]:04d}-m{row["key"][1]:02d}.npz'
             shutil.copyfile(row['source_file'], source)
             with np.load(source, allow_pickle=False) as packet:
-                envelope = object_envelope(packet, self.sensor)
+                envelope = self.source_envelope(packet)
                 shape = tuple(packet['mask_shape'])
             self.event('annular_geometry_source', candidate=self.selected['id'], source_file=str(source),
                        observation=row['step'], mask_index=row['key'][1], envelope=envelope)
@@ -178,10 +182,16 @@ class AnnularTargetReviewer(FramingTargetReviewer):
             envelope = dict(low=np.quantile([e['low'] for e in envelopes], .2, axis=0).tolist(),
                             high=np.quantile([e['high'] for e in envelopes], .8, axis=0).tolist(),
                             border_clipped=any(e['border_clipped'] for e in envelopes))
-        geometry = framing_distance(extent, envelope, self.camera_height, self.pitch, self.sensor.hfov, shape)
+        geometry = self.inspection_distance(extent, envelope, shape)
         self.event('inspection_geometry', candidate=self.selected['id'], envelope=envelope,
                    extent=extent, source_count=len(self.frames[self.selected['id']]), **geometry)
         return {**geometry, 'envelope': envelope, 'image_shape': shape, 'geometry_extent': extent}
+
+    def source_envelope(self, packet):
+        return object_envelope(packet, self.sensor)
+
+    def inspection_distance(self, extent, envelope, shape):
+        return framing_distance(extent, envelope, self.camera_height, self.pitch, self.sensor.hfov, shape)
 
     def request(self):
         value = super().request()

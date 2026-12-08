@@ -3,6 +3,10 @@
 Tracer Mini 实机首次接线、CAN 一次安装配置及 10 cm 有界测试，见
 [Tracer Mini 实机接入](TRACER_MINI.zh-CN.md)。下方原示例仍是 Habitat 连续控制入口。
 
+2026-12-08 实机复用最终版条件初审、Top5 和主动再观测的新入口见
+[共享 ObjectNav 状态机](OBJECTNAV_SHARED.zh-CN.md)。算法与真实传感器/执行回执接口已接入，
+整机环境定位和 CAN 执行器仍须完成对接及现场验收。
+
 指定单名词或详细描述搜索目标的新实机入口，见
 [实机目标输入与感知](TARGET_SEARCH.zh-CN.md)。使用 `--target '靠窗的红色椅子'`；
 实机模式不使用仿真按步数切换最高分候选的兜底策略。

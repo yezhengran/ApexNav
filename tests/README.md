@@ -238,3 +238,31 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_runtime_d
 
 真实CPU HTTP推理另用已保存阳性图完成DINO/SAM验证，见
 [模型恢复记录](../docs/experiments/2026-12-08-local-model-cpu-recovery.zh-CN.md)；不算新实机采集。
+
+## 2026-12-08 共享实机 ObjectNav
+
+`unit/test_physical_objectnav.py` 检查完整复查继承链对真实RGB-D/定位的适配、
+400步后观测、Top5、两次类别调用、相似类别/门槛、环境定位时效和动作回执。
+`cpp/test_camera_heading.cpp` 检查实际光学Z轴的地图朝向及仿真旧行为。
+`integration/test_physical_objectnav.py` 检查新入口与真实C++初始观测/关联，
+以及模拟规划/执行回执下的初审—观测—动作—联合核验全过程。
+模型均mock，不打开真实设备或调用外网API。
+
+最终验证：**415项unit、6个C++程序、9项相关ROS集成测试通过**。
+其中新增实机适配器15项unit、2项ROS；保留旧六类prompt哈希与400步仿真边界测试。
+独立构建 `plan_env` 与 `exploration_manager` 到 `tracer-review-20261208`，
+仍依赖此前 tracer-point/stop/target overlays。复现集成测试（容器内）：
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source outputs/build/tracer-review-20261208/install/setup.bash
+ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-shared-tests \
+  /opt/apexnav_venv/bin/python -m unittest \
+  tests.integration.test_physical_objectnav \
+  tests.integration.test_planner_launch \
+  tests.integration.test_observation_barrier \
+  tests.integration.test_real_world_target_node
+```
+
+只在无活动评测/实机实验时执行。测试通过不代表环境定位/CAN动作后端已经对接，
+也不代表完成了现实导航验收；接口边界见 [共享入口说明](../real_world_test_example/OBJECTNAV_SHARED.zh-CN.md)。

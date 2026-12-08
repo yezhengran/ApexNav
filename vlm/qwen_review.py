@@ -386,12 +386,15 @@ class QwenTransportError(RuntimeError):
 class QwenReviewer:
     def __init__(self, ledger, model=MODEL, target_confidence=False,
                  plant_confirm_threshold=None, prompt_policy='legacy', choice_id_policy='global_v1',
-                 target_mode='objectnav'):
+                 target_mode='objectnav', context_views=False):
         if target_mode not in ('objectnav', 'description'):
             raise ValueError('Unknown target mode')
         if target_mode == 'description' and (not target_confidence or plant_confirm_threshold is not None):
             raise ValueError('Description review requires confidence and no category-only overrides')
         self.target_mode = target_mode
+        if type(context_views) is not bool or (context_views and target_mode != 'description'):
+            raise ValueError('Context cards require description review')
+        self.context_views = context_views
         if prompt_policy not in PROMPT_POLICIES:
             raise ValueError('Unknown Qwen prompt policy')
         if choice_id_policy not in CHOICE_ID_POLICIES:
@@ -477,7 +480,7 @@ class QwenReviewer:
         if self.target_mode == 'description':
             from .real_world_target import description_prompt, resolver_prompt
             prompt = (resolver_prompt(target) if resolve_target else
-                      description_prompt(target, len(images), wire_ids))
+                      description_prompt(target, len(images), wire_ids, context_views=self.context_views))
         else:
             prompt = build_prompt(target, target_confidence=self.target_confidence, multiview=multiview,
                                   count=len(images), candidate_ids=candidate_ids, policy=self.prompt_policy,

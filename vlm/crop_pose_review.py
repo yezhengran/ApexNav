@@ -43,7 +43,7 @@ class CropPoseTargetReviewer(ChoiceTargetReviewer):
         target = self.active
         if target is None:
             raise RuntimeError('Fallback requires an active inspection')
-        if target.get('crop_pose_mode') or self.step != target['started'] or self.step >= 400:
+        if target.get('crop_pose_mode') or self.step != target['started'] or self.inspection_cutoff_reached():
             return self._finish('no_safe_viewpoint')
         chosen = self._load(min(self.frames[target['id']], key=self._rank))
         source = self.directory / (f'fallback-{target["id"]:03d}-'

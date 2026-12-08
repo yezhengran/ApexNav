@@ -10,6 +10,7 @@
  */
 
 #include <plan_env/map_ros.h>
+#include <plan_env/camera_heading.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -260,7 +261,11 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
   if (euler[2] < 0)
     euler[2] += M_PI;
   double camera_pitch = euler[2];
-  if (camera_pitch < 1.5) {  // Keep original orientation filter.
+  const bool physical = node_->has_parameter("is_real_world") &&
+      node_->get_parameter("is_real_world").as_bool();
+  // The legacy roll-based gate describes Habitat's camera axes. Physical
+  // optical TF already projects measured points into world coordinates.
+  if (!physical && camera_pitch < 1.5) {
     std::fill(association.reasons.begin(), association.reasons.end(), "camera_orientation");
     publish_association();
     return;
@@ -393,7 +398,11 @@ void MapROS::applyObservation(const plan_env::msg::NavigationObservation& observ
   itm_score_ = observation.itm_score;
   depthPoseCallback(std::make_shared<sensor_msgs::msg::Image>(observation.depth),
       std::make_shared<nav_msgs::msg::Odometry>(observation.camera_pose));
-  if (observation.observation_id > 0)
+  const bool physical_shared = node_->has_parameter("navigation.shared_review") &&
+      node_->get_parameter("navigation.shared_review").as_bool();
+  // The physical runner detects while stationary, including its initial
+  // frame. Preserve simulation's historical map-only initial observation.
+  if (observation.observation_id > 0 || physical_shared)
     detectedObjectCloudCallback(
         std::make_shared<plan_env::msg::MultipleMasksWithConfidence>(observation.detections));
   updateESDFCallback();
@@ -424,9 +433,9 @@ void MapROS::depthPoseCallback(
       pose->pose.pose.orientation.y, pose->pose.pose.orientation.z);
 
   // Calculate camera yaw angle for value map updates
-  Eigen::Vector3d euler =
-      camera_q_.toRotationMatrix().eulerAngles(2, 1, 0);  // ZYX order: yaw, roll, pitch
-  double camera_yaw = euler[0];
+  const bool physical = node_->has_parameter("is_real_world") &&
+      node_->get_parameter("is_real_world").as_bool();
+  const double camera_yaw = cameraMapHeading(camera_q_.toRotationMatrix(), physical);
   Eigen::Vector2d camera_pos = Eigen::Vector2d(camera_pos_(0), camera_pos_(1));
 
   // Skip processing if camera is outside map bounds

@@ -21,7 +21,7 @@ def detector_text(value):
     return value.strip()
 
 
-def description_prompt(target, count=1, candidate_ids=None):
+def description_prompt(target, count=1, candidate_ids=None, *, context_views=False):
     target = target_text(target)
     task = json.dumps({'target_description': target}, ensure_ascii=False)
     rules = (
@@ -33,17 +33,24 @@ def description_prompt(target, count=1, candidate_ids=None):
         'is rejected. There is no simulator step limit and no requirement to claim a target exists. '
         'Do not infer distance, reachability or navigation success. Task: ' + task + '\n'
     )
+    if context_views:
+        rules += ('Each image is ONE saved observation card: the TOP panel is the candidate crop, '
+                  'the BOTTOM panel is the same capture with that candidate outlined in magenta. '
+                  'Use only that indicated candidate and its visible context. '
+                  'For category review, multiple cards are historical views of the same mapper object; '
+                  'their association can be wrong. For candidate comparison, each card is a different object. ')
     if candidate_ids is not None:
         return rules + (
             f'Each image shows a DIFFERENT candidate, with IDs {candidate_ids}. '
             'Choose exactly one relative best match. Selection is not confirmation. '
             'Return JSON with exactly outcome (selected), candidate_id (one listed integer), '
             'reason (short string).')
-    return rules + (
+    layout = (f'There are {count} observation cards of ONE candidate. ' if context_views else
         f'There are {count} images of ONE candidate. If two images are supplied by the real '
         'perception node, the first is its crop and the second is the scene with that same '
         'candidate outlined in magenta. Judge only the indicated object; use the scene for '
-        'relations, not a different matching object in the background. '
+        'relations, not a different matching object in the background. ')
+    return rules + layout + (
         'Return JSON with exactly decision (confirmed, rejected, or uncertain), '
         'quality (adequate or insufficient), visible_category (short string), '
         'reason (short string), and target_confidence '

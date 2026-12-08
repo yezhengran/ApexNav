@@ -31,6 +31,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("review.choice_no_frontier", false);
   }
   node_->get_parameter("review.enabled", review_enabled_);
+  physical_review_ = node_->has_parameter("is_real_world") && node_->get_parameter("is_real_world").as_bool();
   node_->get_parameter("navigation.step_sync", step_sync_);
   observation_sequence_.reset();
   node_->get_parameter("review.late_step", review_late_step_);
@@ -60,6 +61,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (review_stop_ && (!review_enabled_ || !review_lineage_))
     throw std::invalid_argument("STOP review requires linked selected-target review");
   if (review_late_step_ < 1) throw std::invalid_argument("review.late_step must be positive");
+  if (physical_review_ && !(review_choice_ && review_choice_no_frontier_ && step_sync_))
+    throw std::invalid_argument("Physical shared FSM requires complete linked-choice step-sync profile");
   review_step_ = 0;
   review_replan_ = false;
   review_pending_id_ = -1;
@@ -297,7 +300,7 @@ void ExplorationFSM::acceptReviewResult(int candidate, int decision) {
   }
   expl_manager_->ed_->next_pos_ = review_resume_pos_;
   expl_manager_->ed_->next_best_path_ = review_resume_path_;
-  const bool fallback = review_step_ >= review_late_step_ ||
+  const bool fallback = (!physical_review_ && review_step_ >= review_late_step_) ||
       review_pending_selection_ == EXPL_RESULT::SEARCH_SUSPICIOUS_OBJECT ||
       review_pending_selection_ == EXPL_RESULT::SEARCH_EXTREME;
   if (preserve_stop)
@@ -737,7 +740,7 @@ bool ExplorationFSM::maybeCompareCandidates(bool no_frontier)
   if (!review_choice_ || review_pending_id_ >= 0 || active_view_.id) return false;
   if (comparison_pending_) throw std::runtime_error("Comparison handshake still pending");
   auto map = expl_manager_->object_map2d_;
-  const bool late = review_step_ >= 400;
+  const bool late = !physical_review_ && review_step_ >= 400;
   vector<ChoiceCandidate> candidates;
   for (int id : comparison_candidates_) {
     const int status = map->reviewState(id);
@@ -745,7 +748,7 @@ bool ExplorationFSM::maybeCompareCandidates(bool no_frontier)
     candidates.push_back({id, status == ObjectMap2D::CONFIRMED, status == ObjectMap2D::REJECTED,
         status != ObjectMap2D::REJECTED && expl_manager_->candidatePath(fd_->start_pt_, id, goal, path)});
   }
-  auto ids = no_frontier ? expl_manager_->no_frontier_pool_ : comparisonPool(review_step_, candidates);
+  auto ids = no_frontier ? expl_manager_->no_frontier_pool_ : comparisonPool(physical_review_ ? 0 : review_step_, candidates);
   int& preferred=no_frontier ? expl_manager_->no_frontier_preferred_ : map->comparison_preferred_;
   if (no_frontier && ids.size()==1) {
     if (expl_manager_->ed_->selected_object_id_ != ids[0]) fd_->final_result_=FINAL_RESULT::EXPLORE;
@@ -807,7 +810,7 @@ bool ExplorationFSM::maybeReviewAutomatic()
         id + 1, evidence_revisions_.at(id), review_step_);
     return requestReview(id, selected_mode_, data, false, true);
   }
-  if (review_fused_ && !inspection_candidates_.empty() && !(review_annular_ && review_step_ >= 400)) {
+  if (review_fused_ && !inspection_candidates_.empty() && !(review_annular_ && !physical_review_ && review_step_ >= 400)) {
     const int alternative = expl_manager_->reachableConfirmedTarget(fd_->odom_pos_);
     if (alternative >= 0) {
       if (inspection_suppressed_at_ != review_step_) {
@@ -1183,8 +1186,8 @@ bool ExplorationFSM::updateFrontierAndObject()
 void ExplorationFSM::habitatStateCallback(const std_msgs::msg::Int32::SharedPtr msg)
 {
   if (review_enabled_ && msg->data == HABITAT_STATE::ACTION_EXEC) {
-    ++review_step_;  // Only real Habitat actions; review handshakes never count.
-    expl_manager_->object_map2d_->setLateReviewEligibility(review_step_ >= review_late_step_);
+    ++review_step_;  // Executed sensor/physics actions only, never review handshakes.
+    expl_manager_->object_map2d_->setLateReviewEligibility(!physical_review_ && review_step_ >= review_late_step_);
   }
   if (msg->data == HABITAT_STATE::ACTION_FINISH && state_ == ROS_STATE::WAIT_ACTION_FINISH)
     transitState(PLAN_ACTION, "Habitat Finish Action");

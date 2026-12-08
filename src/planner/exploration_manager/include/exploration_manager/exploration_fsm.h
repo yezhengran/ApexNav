@@ -139,6 +139,7 @@ private:
   int selected_mode_ = -1;
   rclcpp::Subscription<plan_env::msg::ReviewEvidence>::SharedPtr evidence_sub_;
   int review_late_step_ = 350, review_step_ = 0, review_pending_id_ = -1, review_episode_ = 0;
+  bool physical_review_ = false;
   int review_pending_selection_ = -1;
   Vector2d review_resume_pos_ = Vector2d::Zero();
   vector<Vector2d> review_resume_path_;

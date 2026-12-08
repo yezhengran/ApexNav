@@ -144,11 +144,13 @@ class FramingTargetReviewer(ConfidenceTargetReviewer):
     def finish_inspection(self, reachable=True):
         if reachable:
             target = self.active
-            needed = framing_distance(target['geometry_extent'], target['envelope'], self.camera_height,
-                                      self.pitch, self.sensor.hfov, target['image_shape'])
+            needed = self.inspection_distance(target['geometry_extent'], target['envelope'], target['image_shape'])
             distance = float(np.linalg.norm(target['center']-np.array(self.pose[:2])))
             self.event('inspection_framing_arrival', candidate=target['id'], distance=distance,
                        minimum_radius=needed['minimum_radius'], camera_height=self.camera_height, pitch=self.pitch)
             if not needed['feasible'] or distance+1e-5 < needed['minimum_radius']:
                 return self._finish('arrival_outside_framing_envelope')
         return super().finish_inspection(reachable)
+
+    def inspection_distance(self, extent, envelope, shape):
+        return framing_distance(extent, envelope, self.camera_height, self.pitch, self.sensor.hfov, shape)
