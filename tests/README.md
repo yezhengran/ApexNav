@@ -81,6 +81,9 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 新增小倾角/竖直偏差修正与低矮障碍保留，拒绝桌面、墙面、狭窄支撑和缺深度。
 79帧真实记录回放的两种扫掠全部通过；未自动启动第二次实测，ROS接口未修改。
 
+机器人移远后的显式1.2m计划上限：69项相关unit通过；默认仍为1m，补充扩展距离
+的45秒完成、独立预算/越界拒绝、冻结计划及50cm停车几何测试，无真实运动。
+
 2026-12-08盆栽任务动作接口：完整454项unit通过；3项
 `integration/test_action_executor.py` 与2项 `integration/test_physical_objectnav.py` 通过。
 新执行器测试使用合成CAN/环境位姿，覆盖真实ROS请求、延迟控制模式回执、障碍拒绝、

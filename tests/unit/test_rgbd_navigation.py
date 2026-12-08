@@ -164,6 +164,37 @@ class RgbdNavigationTests(unittest.TestCase):
         self.assertLess(result['remaining_m'], .013)
         self.assertLess(now-100., 45)
 
+    def test_extended_distance_is_explicit_bounded_and_completes_before_existing_deadline(self):
+        with self.assertRaises(StopProbe): ApproachGuard([1.17, 0], pose(), (0, 0), 100.)
+        for invalid in (0.9, 1.21, float('nan'), float('inf')):
+            with self.assertRaises(StopProbe):
+                ApproachGuard([1.17, 0], pose(), (0, 0), 100., max_distance=invalid)
+            with self.assertRaises(ValueError): approach.distance_ceiling(invalid)
+        guard = ApproachGuard([1.2, 0], pose(), (0, 0), 100., max_distance=1.2)
+        x = 0.
+        for i in range(2250):
+            now = 100+(i+1)*.02
+            command, result = guard.command(pose(x, now=now, sequence=i+3), (0, 0), now)
+            if command == (0, 0): break
+            self.assertLessEqual(command[0], 30)
+            self.assertLessEqual(abs(command[1]), 60)
+            x += command[0]/1000*.02
+        else: self.fail('Extended RGB-D approach missed the unchanged 45 s deadline')
+        self.assertEqual(result['source'], 'rgbd')
+        self.assertLess(result['remaining_m'], .013)
+        self.assertLess(now-100., 45)
+        with self.assertRaises(StopProbe):
+            guard.measure(pose(1.23, now=now), now)
+
+    def test_extended_distance_retains_independent_command_wheel_and_time_limits(self):
+        for kind in ('command', 'wheel', 'deadline'):
+            guard = ApproachGuard([1.17, 0], pose(), (0, 0), 100., max_distance=1.2)
+            wheels, now = (0, 0), 100.02
+            if kind == 'command': guard.integral[0] = 1.301
+            if kind == 'wheel': wheels = (1601, 0)
+            if kind == 'deadline': guard.started = 55.
+            with self.assertRaises(StopProbe): guard.command(pose(now=now), wheels, now)
+
     def test_runtime_rgbd_failure_sends_stop(self):
         class IO:
             cancelled = False
@@ -203,6 +234,19 @@ class RgbdNavigationTests(unittest.TestCase):
         f['depth'][:] = 0
         with self.assertRaises(StopProbe): approach.support_goal(extrinsic(mount()), f, [0, -.2, 2.], np.zeros(2))
 
+    def test_farther_support_requires_explicit_cap_and_still_preserves_standoff(self):
+        f = dict(depth=np.full((480, 640), 2.03, np.float32),
+            intrinsic=np.array([[450., 0, 320], [0, 450., 240], [0, 0, 1.]]), distortion=np.zeros(5))
+        with self.assertRaises(StopProbe):
+            approach.support_goal(extrinsic(mount()), f, [0, -.2, 2.2], np.zeros(2))
+        goal, plane, normal, _ = approach.support_goal(extrinsic(mount()), f, [0, -.2, 2.2],
+            np.zeros(2), max_forward_m=1.2)
+        self.assertAlmostEqual(float(np.linalg.norm(goal)), 1.16625, places=6)
+        self.assertAlmostEqual(float((plane-goal)@normal)-.21375, .5)
+        f['depth'][:] = 2.2
+        with self.assertRaises(StopProbe):
+            approach.support_goal(extrinsic(mount()), f, [0, -.2, 2.3], np.zeros(2), max_forward_m=1.2)
+
     def test_review_bound_to_exact_rgbd_candidate_and_frozen_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root/'description-review').mkdir()
@@ -217,7 +261,12 @@ class RgbdNavigationTests(unittest.TestCase):
             (root/'description-review/result.json').write_text(json.dumps(review))
             with patch.object(approach, 'recorded_frame', return_value=f):
                 approach.prepare_plan(root, root/'mount.json', root/'plan.json')
-                approach.load_plan(root/'plan.json')
+                self.assertEqual(approach.load_plan(root/'plan.json')['max_forward_m'], 1.)
+                approach.prepare_plan(root, root/'mount.json', root/'extended.json', max_forward_m=1.2)
+                self.assertEqual(approach.load_plan(root/'extended.json')['max_forward_m'], 1.2)
+                extended = json.loads((root/'extended.json').read_text()); extended['max_forward_m'] = 1.3
+                (root/'extended.json').write_text(json.dumps(extended))
+                with self.assertRaises(ValueError): approach.load_plan(root/'extended.json')
                 f['rgb'][10, 10] = 255
                 with self.assertRaisesRegex(ValueError, 'image differs'): approach.load_plan(root/'plan.json')
                 (root/'mount.json').write_text('{"changed":true}')

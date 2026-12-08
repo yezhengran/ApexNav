@@ -32,13 +32,20 @@ def evidence(path):
     return dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-def prepare_plan(directory, calibration, output):
+def distance_ceiling(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 1. <= value <= 1.2:
+        raise ValueError('RGB-D forward ceiling must be explicitly bounded to 1..1.2 m')
+    return float(value)
+
+
+def prepare_plan(directory, calibration, output, *, max_forward_m=1.):
     directory = Path(directory)
     perception = json.loads((directory/'result.json').read_text())
     if len(perception['objects']) != 1:
         raise ValueError('Direct approach requires one explicitly verified object')
     plan = dict(schema='rgbd-approach-v1', target=perception['target'], object_index=0,
         stand_off_m=.5, initial_front_m=.6, initial_sides_m=.4,
+        max_forward_m=distance_ceiling(max_forward_m),
         reference_rgbd=evidence(directory/'input.npz'), perception=evidence(directory/'result.json'),
         semantic_review=evidence(directory/'description-review/result.json'), calibration=evidence(calibration),
         images=[evidence(directory/f'evidence-0-{i}.png') for i in range(2)])
@@ -52,6 +59,7 @@ def load_plan(path):
     if (plan.get('schema') != 'rgbd-approach-v1' or plan.get('stand_off_m') != .5
             or plan.get('initial_front_m') != .6 or plan.get('initial_sides_m') != .4):
         raise ValueError('Expected RGB-D-only plan with scoped 50 cm stand-off and 60/40 cm initial clearance')
+    plan['max_forward_m'] = distance_ceiling(plan.get('max_forward_m', 1.))
     for key in ('reference_rgbd', 'perception', 'semantic_review', 'calibration'):
         item = plan[key]
         if evidence(item['path'])['sha256'] != item['sha256']:
@@ -78,8 +86,9 @@ def load_plan(path):
     return plan
 
 
-def support_goal(world_from_reference, frame, target_optical, origin_xy):
+def support_goal(world_from_reference, frame, target_optical, origin_xy, *, max_forward_m=1.):
     """Use measured support points near the semantic object, not old laser XY."""
+    ceiling = distance_ceiling(max_forward_m)
     target = (world_from_reference@[*target_optical, 1.])[:3]
     path = target[:2]-origin_xy
     distance = np.linalg.norm(path)
@@ -104,10 +113,10 @@ def support_goal(world_from_reference, frame, target_optical, origin_xy):
     plane = origin_xy+direction*support_distance
     travel = support_distance-.5-.21375
     # A marginally farther live alignment may stop up to 5 cm early, while
-    # preserving the 1 m experiment ceiling and approximately 50 cm stand-off.
-    if travel > 1.049:
-        raise StopProbe('RGB-D goal requires more than the 1 m bounded approach')
-    goal = origin_xy+direction*min(travel, .999)
+    # preserving the explicitly scoped experiment ceiling and ~50 cm stand-off.
+    if travel > ceiling+.049:
+        raise StopProbe(f'RGB-D goal requires more than the {ceiling:g} m bounded approach')
+    goal = origin_xy+direction*min(travel, ceiling-.001)
     return goal, plane, direction, dict(target_world_m=target.tolist(),
         support_point_count=int(np.count_nonzero(near)), support_distance_m=support_distance)
 
@@ -117,7 +126,7 @@ def anchor(plan, frame, pose, reference_features=None):
     relative, quality = register_features(reference, Features(frame))
     world_from_reference = np.asarray(pose['camera_world'])@np.linalg.inv(relative)
     goal, plane, normal, geometry = support_goal(world_from_reference, plan['reference_frame'],
-        plan['target_optical_m'], np.asarray(pose['xy_m']))
+        plan['target_optical_m'], np.asarray(pose['xy_m']), max_forward_m=plan.get('max_forward_m', 1.))
     return goal, plane, normal, dict(quality=quality, **geometry,
         world_from_reference=world_from_reference.tolist())
 
@@ -152,17 +161,21 @@ def main(argv=None):
     parser.add_argument('--output', type=Path)
     parser.add_argument('--prepare-from', type=Path)
     parser.add_argument('--calibration', type=Path)
+    parser.add_argument('--max-forward-m', type=float, default=1.,
+        help='Offline plan distance ceiling, 1..1.2 m; execution uses the frozen plan')
     args = parser.parse_args(argv)
+    if args.max_forward_m != 1. and not args.prepare_from:
+        parser.error('--max-forward-m is only valid with --prepare-from')
     if args.prepare_from:
         if args.execute or args.calibration is None:
             parser.error('Offline --prepare-from needs --calibration and cannot execute')
-        prepare_plan(args.prepare_from, args.calibration, args.plan)
+        prepare_plan(args.prepare_from, args.calibration, args.plan, max_forward_m=args.max_forward_m)
     plan = load_plan(args.plan)
     reference = Features(plan['reference_frame'])
     if not args.execute:
         print(json.dumps(dict(mode='offline-plan', target=plan['target'], starts_motion=False,
             uses_lidar=False, localization_source='rgbd', collision_source='rgbd',
-            max_forward_m=1., max_linear_m_s=.03, max_angular_rad_s=.06, motion_timeout_s=45,
+            max_forward_m=plan.get('max_forward_m', 1.), max_linear_m_s=.03, max_angular_rad_s=.06, motion_timeout_s=45,
             initial_front_m=.6, initial_sides_m=.4, stand_off_m=.5), ensure_ascii=False))
         return 0
     if args.output is None:
@@ -175,6 +188,7 @@ def main(argv=None):
         localization_source='rgbd', collision_source='rgbd', can_role='fault_checks_only',
         cloud_calls=0, shared_objectnav_fsm=False, controller='rgbd-verified-target-direct-approach',
         target=plan['target'], stand_off_is_estimate=True, plan_sha256=evidence(args.plan)['sha256'],
+        max_forward_m=plan['max_forward_m'],
         source_sha256={p.name: evidence(p)['sha256'] for p in Path(__file__).parent.glob('*.py')})
     sensors = io = lock = None
     cancel = threading.Event(); handlers = {}
@@ -205,7 +219,7 @@ def main(argv=None):
         # Camera alignment can take longer than one CAN feedback interval.
         io.receive(.02); io.feedback.check(time.monotonic(), stationary=True)
         pose = sensors.pose(); sensors.check(pose, (0, 0))
-        ApproachGuard(goal, pose, io.feedback.wheels(), time.monotonic())
+        ApproachGuard(goal, pose, io.feedback.wheels(), time.monotonic(), max_distance=plan['max_forward_m'])
         if cancel.is_set():
             raise StopProbe('Cancelled before CAN control enable')
         io.send(0x111, motion_payload(0, 0))
@@ -216,7 +230,8 @@ def main(argv=None):
                     raise StopProbe('CAN control acknowledgement missing')
                 io.send(0x111, motion_payload(0, 0)); io.receive(.02)
                 io.feedback.check(time.monotonic(), stationary=True)
-        guard = ApproachGuard(goal, sensors.pose(), io.feedback.wheels(), time.monotonic())
+        guard = ApproachGuard(goal, sensors.pose(), io.feedback.wheels(), time.monotonic(),
+            max_distance=plan['max_forward_m'])
         report.update(execute_guard(io, sensors, guard, cancelled=cancel.is_set))
         if report['reached']:
             pose = sensors.pose()

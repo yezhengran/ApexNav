@@ -26,15 +26,18 @@ from . import tracer_move_10cm as can
 
 
 class ApproachGuard:
-    def __init__(self, goal, pose, wheels, now):
+    def __init__(self, goal, pose, wheels, now, *, max_distance=1.):
         validate_pose(pose,now)
+        if not math.isfinite(max_distance) or not 1. <= max_distance <= 1.2:
+            raise StopProbe('Approach distance ceiling must be 1..1.2 m')
+        self.max_distance=max_distance
         self.goal=np.asarray(goal,float)
         if self.goal.shape!=(2,) or not np.isfinite(self.goal).all():raise StopProbe('Invalid approach goal')
         self.origin=dict(pose)
         path=self.goal-np.asarray(pose['xy_m'])
         self.length=float(np.linalg.norm(path))
-        if not .03<=self.length<=1.:
-            raise StopProbe('Goal must be 3 cm to 1 m from the observed start')
+        if not .03<=self.length<=self.max_distance:
+            raise StopProbe(f'Goal must be 3 cm to {self.max_distance:g} m from the observed start')
         self.direction=path/self.length
         heading=math.atan2(path[1],path[0])-pose['yaw_rad']
         if abs(math.atan2(math.sin(heading),math.cos(heading)))>math.radians(12):
@@ -54,7 +57,7 @@ class ApproachGuard:
         lateral=float(np.cross(self.direction,delta))
         remaining=float(np.linalg.norm(self.goal-np.asarray(pose['xy_m'])))
         yaw=pose['yaw_rad']-self.origin['yaw_rad']
-        if not -.02<=progress<=min(1.02,self.length+.03) or abs(lateral)>.10 or abs(yaw)>math.radians(18):
+        if not -.02<=progress<=min(self.max_distance+.02,self.length+.03) or abs(lateral)>.10 or abs(yaw)>math.radians(18):
             raise StopProbe('Approach left bounded forward corridor')
         return dict(source=pose['source'],progress_m=progress,lateral_m=lateral,remaining_m=remaining,
                     yaw_change_deg=math.degrees(yaw),xy_m=list(pose['xy_m']))
@@ -65,7 +68,8 @@ class ApproachGuard:
         self.tick=now;self.integral+=np.abs(self.previous)*dt/1000
         self.wheel_travel+=np.abs([can.delta32(v,old) for v,old in zip(wheels,self.previous_wheels)])
         self.previous_wheels=wheels
-        if self.integral[0]>1.10 or self.integral[1]>math.radians(35) or max(self.wheel_travel)>1400:
+        if (self.integral[0]>self.max_distance+.10 or self.integral[1]>math.radians(35)
+                or max(self.wheel_travel)>(self.max_distance+.40)*1000):
             raise StopProbe('Independent approach command/wheel budget exceeded')
         result=self.measure(pose,now)
         if self.length-result['progress_m']<=.012 and abs(result['lateral_m'])<=.03:
