@@ -19,11 +19,19 @@ DEVICE = Path('/dev/serial/by-id/usb-Hokuyo_Data_Flex_for_USB_URG-Series_USB_Dri
 COMMANDS = (b'SCIP2.0', b'VV', b'PP', b'II')
 
 
-def checked_line(line):
+def checked_line(line, *, metadata=False):
     if len(line) < 2 or any(c < 32 or c > 126 for c in line):
         raise ValueError('Malformed SCIP line')
-    if line[-1] != (sum(line[:-1]) & 0x3f)+0x30:
-        raise ValueError('SCIP checksum mismatch')
+    data = line[:-1]
+    if metadata:
+        # VV/PP/II append a separator before the checksum. Unlike status and
+        # measurement lines, that semicolon is excluded from the checksum.
+        if not data.endswith(b';'):
+            raise ValueError('Missing metadata separator')
+        data = data[:-1]
+    expected = (sum(data) & 0x3f)+0x30
+    if line[-1] != expected:
+        raise ValueError(f'SCIP checksum mismatch (expected {expected:02x}, received {line[-1]:02x})')
     return line[:-1]
 
 
@@ -35,7 +43,10 @@ def decode_response(command, payload):
         raise ValueError('SCIP response does not match query')
     if command == b'SCIP2.0' and lines == [command, b'0']:
         return {}  # SCIP1 -> SCIP2 transition reply has no checksum.
-    status = checked_line(lines[1])
+    try:
+        status = checked_line(lines[1])
+    except ValueError as exc:
+        raise ValueError(command.decode('ascii')+' status: '+str(exc)) from exc
     if command == b'SCIP2.0' and status == b'0E' and len(lines) == 2:
         # A device already using SCIP2 may reject the SCIP1 mode switch.
         # This is not identification success: VV/PP/II must still validate.
@@ -43,8 +54,13 @@ def decode_response(command, payload):
     if status != b'00':
         raise ValueError('SCIP '+command.decode('ascii')+' status '+status.decode('ascii'))
     result = {}
-    for line in lines[2:]:
-        value = checked_line(line).decode('ascii')
+    for index, line in enumerate(lines[2:], start=1):
+        try:
+            value = checked_line(line, metadata=True).decode('ascii')
+        except ValueError as exc:
+            # Identify the failed command/line without disclosing raw data,
+            # which can include the device serial number even on failure.
+            raise ValueError(f'{command.decode("ascii")} metadata line {index}: {exc}') from exc
         if ':' not in value or not value.endswith(';'):
             raise ValueError('Malformed metadata field')
         key, value = value[:-1].split(':', 1)
