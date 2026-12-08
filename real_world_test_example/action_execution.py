@@ -41,10 +41,12 @@ def motion_payload(linear_mm_s, angular_mrad_s):
 
 
 def validate_pose(pose, now):
-    if (pose.get('source') != 'lidar' or pose.get('state') != 'tracking'
+    source = pose.get('source')
+    stamp = pose.get('exposure_monotonic_s') if source == 'rgbd' else pose.get('receive_monotonic_s')
+    if (source not in ('lidar', 'rgbd') or pose.get('state') != 'tracking'
             or pose.get('coordinate_frame') != 'world' or not pose.get('matched')
             or not all(math.isfinite(v) for v in [*pose['xy_m'], pose['yaw_rad']])
-            or not 0 <= now-pose['receive_monotonic_s'] <= .2):
+            or stamp is None or not 0 <= now-stamp <= (.5 if source == 'rgbd' else .2)):
         raise StopProbe('Environmental pose invalid or expired; no CAN fallback')
 
 

@@ -61,6 +61,22 @@ docker exec -w /workspace/ApexNav -e PYTHONDONTWRITEBYTECODE=1 \
 
 ## 后续维护
 
+2026-12-08纯RGB-D迁移：64项相关unit及7项合成ROS传感器测试通过。
+`unit/test_rgbd_navigation.py` 覆盖真实PnP合成运动、杠杆臂、深度尺度/纹理/跳变拒绝、
+曝光过期、地图未知/障碍、目标图片绑定、相机线程启停及CAN接收调度；
+`integration/test_real_sensors.py` 检查ROS实际发布`rgbd`来源及完整相机位姿。
+主机离线命令（不打开设备）：
+
+```bash
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
+  tests.unit.test_rgbd_navigation tests.unit.test_target_approach \
+  tests.unit.test_environment_pose tests.unit.test_action_execution tests.unit.test_action_sensors
+```
+
+30帧新安装录像及旧10cm首尾视觉回放见
+[纯RGB-D记录](../docs/experiments/2026-12-08-tracer-rgbd-only.zh-CN.md)。旧转圈回放未通过，
+不算全房间定位验收。真实设备启动仍须逐次准备确认。
+
 2026-12-08盆栽任务动作接口：完整454项unit通过；3项
 `integration/test_action_executor.py` 与2项 `integration/test_physical_objectnav.py` 通过。
 新执行器测试使用合成CAN/环境位姿，覆盖真实ROS请求、延迟控制模式回执、障碍拒绝、

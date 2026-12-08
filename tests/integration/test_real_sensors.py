@@ -14,7 +14,7 @@ import numpy as np
 import rclpy
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image
-from std_msgs.msg import Empty
+from std_msgs.msg import Empty, String
 from rclpy.qos import qos_profile_sensor_data
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,11 +22,13 @@ CHILD = r'''
 import sys, time
 from real_world_test_example import environment_pose, sensor_node
 class Receiver:
-    def __init__(self, path): pass
+    def __init__(self, path): self.source='rgbd' if sys.argv[4]=='rgbd' else 'lidar'; self.status={}
     def start(self):
         self.origin=time.time()
         if sys.argv[4]=='startup': raise RuntimeError('synthetic unavailable interface')
     def close(self): pass
+    def camera_at(self, stamp):
+        return [.05*(stamp-self.origin)-.15, .012, .78], [-.5,.5,-.5,.5]
     def sample(self, stamp=None):
         if sys.argv[4]=='can' and time.time()-self.origin>2:
             raise RuntimeError('synthetic CAN feedback lost')
@@ -51,6 +53,7 @@ raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
 class TestRealSensors(unittest.TestCase):
     def check_stream(self, fault):
         observed, stops = {'rgb': [], 'depth': [], 'map': [], 'pose': [], 'odom': []}, []
+        statuses = []
         state = dict(count=0, started=None)
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args): pass
@@ -87,6 +90,8 @@ class TestRealSensors(unittest.TestCase):
                     ('odom', Odometry, '/localization/odom')]:
                     node.create_subscription(typ, topic, observed[name].append, qos_profile_sensor_data)
                 node.create_subscription(Empty, '/traj_server/stop', stops.append, 10)
+                node.create_subscription(String, '/real_world/localization_status',
+                    lambda msg: statuses.append(json.loads(msg.data)), 10)
                 child = subprocess.Popen([sys.executable, '-c', CHILD, str(mount),
                     f'http://127.0.0.1:{server.server_port}/snapshot.npz', str(root/'run'), fault],
                     cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
@@ -103,7 +108,7 @@ class TestRealSensors(unittest.TestCase):
                     while time.monotonic()<drain: rclpy.spin_once(node, timeout_sec=.02)
                     summary = json.loads((root/'run/summary.json').read_text())
                     log.seek(0); detail = log.read()[-4000:]
-                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase') else 1, detail)
+                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase', 'rgbd') else 1, detail)
                     self.assertFalse(summary['starts_motion'])
                     self.assertFalse(motion_topics)
                     if fault=='startup':
@@ -112,7 +117,7 @@ class TestRealSensors(unittest.TestCase):
                         return
                     self.assertGreater(summary['frames'], 5, detail)
                     self.assertTrue(stops, detail)
-                    if fault in ('none', 'phase'): self.assertIsNone(summary['error'])
+                    if fault in ('none', 'phase', 'rgbd'): self.assertIsNone(summary['error'])
                     elif fault=='session': self.assertIn('Camera session changed', summary['error'])
                     elif fault=='phase-stall':
                         self.assertIn('expired while waiting for pose', summary['error'])
@@ -129,7 +134,12 @@ class TestRealSensors(unittest.TestCase):
                     self.assertTrue((data[3:]==round(65535/4.99)).all())
                     self.assertEqual(pose.header.frame_id, 'world')
                     self.assertEqual(pose.child_frame_id, 'camera_color_optical_frame')
-                    self.assertAlmostEqual(pose.pose.pose.position.z, .76)
+                    self.assertAlmostEqual(pose.pose.pose.position.z, .78 if fault=='rgbd' else .76)
+                    if fault=='rgbd':
+                        self.assertAlmostEqual(pose.pose.pose.position.y, .012)
+                        tracked = [s for s in statuses if s['state']=='tracking']
+                        self.assertTrue(tracked)
+                        self.assertTrue(all(s['source']=='rgbd' and s['time_is_synchronized'] for s in tracked))
                     self.assertTrue(all(min(abs(t-r) for r in messages['rgb'])>10_000_000
                                         for t in common))  # Depth keeps its own acquisition timestamp.
                     records = json.loads((root/'run/frames.json').read_text())
@@ -147,6 +157,7 @@ class TestRealSensors(unittest.TestCase):
     def test_startup_failure_is_recorded_without_fake_frames(self): self.check_stream('startup')
     def test_exposure_ahead_of_laser_waits_without_replacing_pending_frame(self): self.check_stream('phase')
     def test_pending_frame_expiry_stops_stream(self): self.check_stream('phase-stall')
+    def test_rgbd_source_and_observed_camera_pose_reach_ros(self): self.check_stream('rgbd')
 
 
 if __name__=='__main__': unittest.main()

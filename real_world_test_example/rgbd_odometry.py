@@ -1,0 +1,171 @@
+"""Metric visual odometry from RGB-D only, without wheel/laser pose priors.
+
+ORB correspondences, independent forward/reverse PnP, measured-depth checks,
+and bounded keyframes. A failed frame latches failure; no guessed motion or
+automatic new origin. This is local odometry, not a loop-closing global SLAM.
+"""
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .sensor_geometry import read_snapshot
+from .target_perception import quaternion_matrix
+
+
+class RgbdRejected(ValueError):
+    pass
+
+
+def recorded_frame(path):
+    raw = Path(path).read_bytes()
+    with np.load(path, allow_pickle=False) as data:
+        now = max(float(data['rgb_stamp']), float(data['depth_stamp']))
+    return read_snapshot(raw, now)  # Offline only; live callers use wall time.
+
+
+def extrinsic(mount):
+    result = np.eye(4)
+    result[:3, :3] = quaternion_matrix(mount.quaternion)
+    result[:3, 3] = mount.translation
+    return result
+
+
+def angle(rotation):
+    return float(np.linalg.norm(cv2.Rodrigues(rotation)[0]))
+
+
+class Features:
+    def __init__(self, frame):
+        self.frame = frame
+        self.k = np.asarray(frame['intrinsic'], float).reshape(3, 3)
+        self.distortion = np.asarray(frame['distortion'], float)
+        gray = cv2.cvtColor(frame['rgb'], cv2.COLOR_RGB2GRAY)
+        orb = cv2.ORB_create(nfeatures=3000, fastThreshold=10)
+        keypoints, descriptors = orb.detectAndCompute(gray, None)
+        if descriptors is None:
+            raise RgbdRejected('RGB-D image has no usable texture')
+        uv = np.array([p.pt for p in keypoints], float)
+        depths = []
+        for u, v in uv:
+            x, y = int(round(u)), int(round(v))
+            patch = frame['depth'][max(0, y-1):y+2, max(0, x-1):x+2]
+            valid = patch[np.isfinite(patch) & (patch > .2) & (patch < 4.8)]
+            depths.append(np.median(valid) if len(valid) >= 5 and np.ptp(valid) < .08 else np.nan)
+        depths = np.asarray(depths)
+        keep = np.isfinite(depths)
+        self.uv, self.descriptors = uv[keep], descriptors[keep]
+        if len(self.uv) < 60:
+            raise RgbdRejected('Insufficient textured points with reliable depth')
+        rays = cv2.undistortPoints(self.uv[:, None], self.k, self.distortion).reshape(-1, 2)
+        self.points = np.column_stack((rays*depths[keep, None], depths[keep]))
+
+
+def solve_pose(points, pixels, k, distortion):
+    cv2.setRNGSeed(7)
+    ok, r, t, indices = cv2.solvePnPRansac(points, pixels, k, distortion,
+        iterationsCount=150, reprojectionError=2.5, confidence=.999, flags=cv2.SOLVEPNP_EPNP)
+    if not ok or indices is None or len(indices) < 40 or len(indices)/len(points) < .6:
+        raise RgbdRejected('Insufficient PnP inliers')
+    indices = indices[:, 0]
+    ok, r, t = cv2.solvePnP(points[indices], pixels[indices], k, distortion,
+        r, t, True, flags=cv2.SOLVEPNP_ITERATIVE)
+    if not ok or not np.isfinite(np.r_[r.ravel(), t.ravel()]).all():
+        raise RgbdRejected('PnP refinement failed')
+    pose = np.eye(4)
+    pose[:3, :3], pose[:3, 3] = cv2.Rodrigues(r)[0], t[:, 0]
+    return pose, indices
+
+
+def register_features(reference, current):
+    """Return reference optical <- current optical, never a CAN-initialized fit."""
+    if (not np.allclose(reference.k, current.k, atol=1e-6)
+            or not np.allclose(reference.distortion, current.distortion, atol=1e-8)):
+        raise RgbdRejected('RGB-D intrinsics changed')
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+    pairs = matcher.knnMatch(reference.descriptors, current.descriptors, k=2)
+    reverse = {m.queryIdx: m.trainIdx for m in matcher.match(current.descriptors, reference.descriptors)}
+    good = [a for pair in pairs if len(pair) == 2 for a, b in [pair]
+            if a.distance < .75*b.distance and a.distance < 65 and reverse.get(a.trainIdx) == a.queryIdx]
+    if len(good) < 40:
+        raise RgbdRejected('Insufficient mutual RGB-D matches')
+    ir, ic = np.array([(m.queryIdx, m.trainIdx) for m in good]).T
+    forward, indices = solve_pose(reference.points[ir], current.uv[ic], current.k, current.distortion)
+    backward, _ = solve_pose(current.points[ic], reference.uv[ir], reference.k, reference.distortion)
+    delta = np.linalg.inv(forward)
+    closure = forward@backward
+    error = np.linalg.norm(current.points[ic][indices]@delta[:3, :3].T+delta[:3, 3]
+                           - reference.points[ir][indices], axis=1)
+    depth_median, depth_p90 = np.quantile(error, [.5, .9])
+    spread = np.ptp(current.uv[ic][indices], axis=0)
+    closure_m, closure_angle = np.linalg.norm(closure[:3, 3]), angle(closure[:3, :3])
+    if (closure_m > .015 or closure_angle > math.radians(.6)
+            or depth_median > .05 or depth_p90 > .15 or spread[0] < 100 or spread[1] < 70
+            or np.linalg.norm(delta[:3, 3]) > .5 or angle(delta[:3, :3]) > math.radians(35)):
+        raise RgbdRejected('RGB-D spatial/depth/bidirectional consistency failed')
+    quality = dict(matches=len(good), inliers=len(indices), depth_median_m=float(depth_median),
+        depth_p90_m=float(depth_p90), closure_m=float(closure_m), closure_deg=math.degrees(closure_angle),
+        pixel_spread=spread.tolist())
+    return delta, quality
+
+
+class RgbdOdometry:
+    def __init__(self, mount):
+        self.ex = extrinsic(mount)
+        self.key = self.last = None
+        self.key_world = np.eye(4)
+        self.world_camera = self.ex.copy()
+        self.key_age = self.sequence = 0
+        self.yaw = 0.
+        self.failed = False
+
+    def update(self, frame, now_wall, now_mono):
+        if self.failed:
+            raise RgbdRejected('RGB-D localization failure is latched')
+        try:
+            return self._update(frame, now_wall, now_mono)
+        except Exception:
+            self.failed = True
+            raise
+
+    def _update(self, frame, now_wall, now_mono):
+        stamp = frame['depth_stamp']
+        if not 0 <= now_wall-stamp <= .35:
+            raise RgbdRejected('RGB-D exposure expired')
+        if self.last is not None:
+            if (frame['session_id'] != self.last['session_id']
+                    or frame['frame_number'] <= self.last['frame_number']
+                    or not 0 < stamp-self.last['depth_stamp'] <= .5):
+                raise RgbdRejected('RGB-D session/frame/timestamp discontinuity')
+        features = Features(frame)
+        quality = None
+        if self.key is None:
+            self.key, self.key_world = features, self.ex.copy()
+        else:
+            delta, quality = register_features(self.key, features)
+            world = self.key_world@delta
+            step = np.linalg.inv(self.world_camera)@world
+            dt = stamp-self.last['depth_stamp']
+            if np.linalg.norm(step[:3, 3]) > .15*dt+.02 or angle(step[:3, :3]) > .4*dt+math.radians(1):
+                raise RgbdRejected('RGB-D motion jump')
+            self.world_camera = world
+            self.key_age += 1
+            if np.linalg.norm(delta[:3, 3]) > .04 or angle(delta[:3, :3]) > math.radians(3) or self.key_age >= 10:
+                self.key, self.key_world, self.key_age = features, world.copy(), 0
+        body = self.world_camera@np.linalg.inv(self.ex)
+        tilt = math.acos(np.clip(body[2, 2], -1., 1.))
+        if abs(body[2, 3]) > .06 or tilt > math.radians(5):
+            raise RgbdRejected('Camera/body mounting or planar-motion consistency failed')
+        wrapped = math.atan2(body[1, 0], body[0, 0])
+        self.yaw += math.atan2(math.sin(wrapped-self.yaw), math.cos(wrapped-self.yaw))
+        self.sequence += 1
+        self.last = frame
+        return dict(source='rgbd', state='tracking', coordinate_frame='world', child_frame='base_link',
+            matched=quality is not None, sequence=self.sequence, session_id=frame['session_id'],
+            frame_number=frame['frame_number'], xy_m=body[:2, 3].tolist(), yaw_rad=self.yaw,
+            receive_monotonic_s=now_mono, receive_wall_s=now_wall,
+            exposure_monotonic_s=now_mono-(now_wall-stamp), exposure_wall_s=stamp, stamp_ns=int(stamp*1e9),
+            camera_world=self.world_camera.tolist(), quality=quality,
+            drive_axle_offset_m=[.13, 0.],  # Manual drawing estimate, not wheel odometry.
+            mount_estimated=True, navigation_ready=False, time_uncertainty_s=.04)

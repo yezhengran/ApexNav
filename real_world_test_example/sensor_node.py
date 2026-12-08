@@ -108,11 +108,11 @@ def run(args):
             self.state('waiting_for_sensors')
 
         def state(self, state, **extra):
-            data = dict(state=state, odometry='lidar' if environmental else 'can_diagnostic_only',
+            data = dict(state=state, odometry=(receiver.source or 'environment') if environmental else 'can_diagnostic_only',
                 diagnostic_calibration=mount.diagnostic_only, starts_motion=False, frames=self.frames, **extra)
             self.status.publish(String(data=json.dumps(data)))
             if environmental and state == 'error':
-                self.localization_status.publish(String(data=json.dumps(dict(state='error', source='lidar',
+                self.localization_status.publish(String(data=json.dumps(dict(state='error', source=receiver.source or 'environment',
                     stamp_ns=self.get_clock().now().nanoseconds, **extra))))
 
         def fail(self, reason):
@@ -148,8 +148,9 @@ def run(args):
                 transform.transform.rotation = msg.pose.pose.orientation
                 if environmental:
                     self.tf.sendTransform(transform)
-                    self.localization_status.publish(String(data=json.dumps(dict(state='tracking', source='lidar',
-                        stamp_ns=int(t*1e9), time_is_synchronized=False, time_uncertainty_s=.10,
+                    self.localization_status.publish(String(data=json.dumps(dict(state='tracking', source=receiver.source,
+                        stamp_ns=int(t*1e9), time_is_synchronized=receiver.source=='rgbd',
+                        time_uncertainty_s=receiver.status.get('time_uncertainty_s', .10),
                         mount_estimated=True))))
                 self.odom_samples += 1
             except LookupError:
@@ -190,6 +191,8 @@ def run(args):
                         return  # Wait for two real poses bracketing exposure; never extrapolate.
                     raise
                 translation, quaternion = mount.world_pose(dx, dy, dyaw)
+                if environmental and receiver.source == 'rgbd':
+                    translation, quaternion = receiver.camera_at(frame['depth_stamp'])
                 rgb, depth = rectify_rgbd(frame['rgb'], frame['depth'], frame['intrinsic'], frame['distortion'])
                 rgb_msg = self.bridge.cv2_to_imgmsg(rgb, 'rgb8')
                 rgb_msg.header.frame_id, rgb_msg.header.stamp = 'camera_color_optical_frame', stamp(frame['stamp'])

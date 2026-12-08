@@ -42,8 +42,11 @@ class BasePose:
 
 def relative_motion(origin, current):
     """Signed forward/lateral displacement in the starting body frame."""
-    if origin.get('source') != 'lidar' or current.get('source') != 'lidar':
+    source = origin.get('source')
+    if source not in ('lidar', 'rgbd') or current.get('source') != source:
         raise ValueError('Environmental pose required; CAN is not a substitute')
+    if source == 'rgbd' and origin.get('session_id') != current.get('session_id'):
+        raise ValueError('RGB-D localization session changed')
     dx, dy = np.asarray(current['xy_m'])-origin['xy_m']
     c, s = math.cos(origin['yaw_rad']), math.sin(origin['yaw_rad'])
     offset = current.get('drive_axle_offset_m', [0., 0.])
@@ -51,7 +54,7 @@ def relative_motion(origin, current):
         raise ValueError('Axle reference changed during motion')
     a = transform(*origin['xy_m'], origin['yaw_rad'])@np.array([*offset, 1.])
     b = transform(*current['xy_m'], current['yaw_rad'])@np.array([*offset, 1.])
-    return dict(source='lidar', forward_m=float(c*dx+s*dy), lateral_m=float(-s*dx+c*dy),
+    return dict(source=source, forward_m=float(c*dx+s*dy), lateral_m=float(-s*dx+c*dy),
         displacement_m=float(math.hypot(dx, dy)),
         drive_axle_displacement_m=float(np.linalg.norm(b[:2]-a[:2])),
         yaw_rad=current['yaw_rad']-origin['yaw_rad'],
@@ -69,14 +72,20 @@ class EnvironmentReceiver:
         self.session = None
         self.last_sequence = -1
         self.status = None
+        self.source = None
+        self.history = []
 
     def start(self): pass
     def close(self): pass
 
     def sample(self, stamp=None):
         data = json.loads(self.path.read_text())
-        if data.get('state') != 'tracking' or data.get('source') != 'lidar':
+        source = data.get('source')
+        if data.get('state') != 'tracking' or source not in ('lidar', 'rgbd'):
             raise ValueError('Environmental localization is not tracking')
+        if self.source is not None and source != self.source:
+            raise ValueError('Environmental localization source changed')
+        self.source = source
         if self.session is not None and data['session_id'] != self.session:
             raise ValueError('Environmental origin/session changed')
         self.session = data['session_id']
@@ -84,16 +93,21 @@ class EnvironmentReceiver:
         if not 2 <= len(rows) <= 30:
             raise LookupError('Waiting for environmental pose history')
         latest = rows[-1]
+        mono_key = 'exposure_monotonic_s' if source == 'rgbd' else 'receive_monotonic_s'
+        wall_key = 'exposure_wall_s' if source == 'rgbd' else 'receive_wall_s'
+        max_age = .5 if source == 'rgbd' else .20
         if (latest['sequence'] < self.last_sequence
-                or not 0 <= time.monotonic()-latest['receive_monotonic_s'] <= .20
-                or not 0 <= time.time()-latest['receive_wall_s'] <= .25):
+                or not 0 <= time.monotonic()-latest[mono_key] <= max_age
+                or not 0 <= time.time()-latest[wall_key] <= (.5 if source == 'rgbd' else .25)
+                or any(row.get('source') != source for row in rows)):
             raise ValueError('Environmental pose expired or regressed')
         self.last_sequence = latest['sequence']
         self.status = latest
-        requested = latest['receive_wall_s'] if stamp is None else stamp
+        self.history = rows
+        requested = latest[wall_key] if stamp is None else stamp
         for a, b in zip(rows, rows[1:]):
-            ta, tb = a['receive_wall_s'], b['receive_wall_s']
-            if not 0 < tb-ta <= .25:
+            ta, tb = a[wall_key], b[wall_key]
+            if not 0 < tb-ta <= (.5 if source == 'rgbd' else .25):
                 raise ValueError('Environmental timestamp gap')
             if ta <= requested <= tb:
                 fraction = (requested-ta)/(tb-ta)
@@ -104,3 +118,22 @@ class EnvironmentReceiver:
                 d = relative_motion(a, b)
                 return requested, x, y, yaw, d['forward_m']/(tb-ta), d['yaw_rad']/(tb-ta)
         raise LookupError('RGB-D stamp not bracketed by environmental samples')
+
+    def camera_at(self, stamp):
+        """RGB-D mapping retains observed camera roll/pitch, not just base yaw."""
+        self.sample(stamp)
+        if self.source != 'rgbd':
+            raise ValueError('Full camera pose is available only from RGB-D odometry')
+        import cv2
+        for a, b in zip(self.history, self.history[1:]):
+            ta, tb = a['exposure_wall_s'], b['exposure_wall_s']
+            if ta <= stamp <= tb:
+                f = (stamp-ta)/(tb-ta)
+                aa, bb = np.asarray(a['camera_world']), np.asarray(b['camera_world'])
+                delta = cv2.Rodrigues(aa[:3, :3].T@bb[:3, :3])[0]
+                rotation = aa[:3, :3]@cv2.Rodrigues(delta*f)[0]
+                vector = cv2.Rodrigues(rotation)[0].ravel()
+                theta = np.linalg.norm(vector)
+                quaternion = np.r_[vector*(math.sin(theta/2)/theta if theta > 1e-12 else .5), math.cos(theta/2)]
+                return aa[:3, 3]*(1-f)+bb[:3, 3]*f, quaternion
+        raise LookupError('RGB-D camera pose not bracketed')

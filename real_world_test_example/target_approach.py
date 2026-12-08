@@ -46,6 +46,7 @@ class ApproachGuard:
 
     def measure(self,pose,now):
         validate_pose(pose,now)
+        relative_motion(self.origin,pose)  # Reject source/session changes.
         if pose['sequence']<self.sequence:raise StopProbe('Pose sequence regressed')
         self.sequence=pose['sequence']
         delta=np.asarray(pose['xy_m'])-self.origin['xy_m']
@@ -55,7 +56,7 @@ class ApproachGuard:
         yaw=pose['yaw_rad']-self.origin['yaw_rad']
         if not -.02<=progress<=min(1.02,self.length+.03) or abs(lateral)>.10 or abs(yaw)>math.radians(18):
             raise StopProbe('Approach left bounded forward corridor')
-        return dict(source='lidar',progress_m=progress,lateral_m=lateral,remaining_m=remaining,
+        return dict(source=pose['source'],progress_m=progress,lateral_m=lateral,remaining_m=remaining,
                     yaw_change_deg=math.degrees(yaw),xy_m=list(pose['xy_m']))
 
     def command(self,pose,wheels,now):
@@ -71,7 +72,7 @@ class ApproachGuard:
             self.previous=(0,0);return self.previous,result
         if result['progress_m']>=self.best+.002:
             self.best=result['progress_m'];self.progress_time=now
-        if now-self.progress_time>2.:raise StopProbe('No lidar progress; no retry')
+        if now-self.progress_time>2.:raise StopProbe('No environmental progress; no retry')
         # Track the approach line, not the bearing to an almost coincident point:
         # chasing that bearing would demand a sharp turn in the last centimetres.
         error=math.atan2(self.direction[1],self.direction[0])-pose['yaw_rad']
@@ -153,7 +154,7 @@ def execute_guard(io,collision,guard,*,cancelled=lambda:False):
                 current=collision.pose();validate_pose(current,time.monotonic())
                 delta=relative_motion(first,current)
                 if delta['displacement_m']>.02 or abs(delta['angle_deg'])>1.:
-                    raise StopProbe('Lidar stop not verified')
+                    raise StopProbe('Environmental stop not verified')
             result['environmental_stop_verified']=True
         except Exception as exc:
             result['reached']=False;result['error']=str(exc)
