@@ -161,3 +161,9 @@ OPENBLAS_NUM_THREADS=1 /usr/bin/python3 -m real_world_test_example.replay_laser_
 
 002的49对扫描全部通过，静止累计最大位移约1.40cm、最大角度约0.186°；
 这是短时静止漂移，不是绝对定位精度或运动验收。18项离线测试覆盖几何和时间失效边界。
+
+`record_static_sensors.py --record --track-laser --output OUTPUT`在同一次有限静止采集
+中逐帧配准，保存`live-laser-poses.json`和处理/接收到结果的实际延迟；仍无CAN发送接口。
+处理结束时再次检查新鲜度，等待下一帧期间也检查超时；失败锁定无效并结束本次记录。
+全50帧和停止确认齐全才通过。该可选模式已通过离线故障注入，尚待新的实机准备确认；
+不能把002保存数据的离线回放冒充这一实时链路已经验证。

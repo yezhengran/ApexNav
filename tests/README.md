@@ -207,3 +207,7 @@ x/y/yaw方向、传感器杠杆位移、噪声/离群点、单墙/平行走廊�
 ```bash
 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_laser_registration tests.unit.test_laser_tracking -v
 ```
+
+实时静止定位检查另新增5项：分段JSONL完整接收/关闭、配准耗时计入新鲜度、等帧期间
+主动过期、部分或失败关闭拒绝、记录器遇到陈旧管道后清理相机。上述定位测试现22项，
+连同12项静止记录测试共34项通过；加入`tests.unit.test_record_static_sensors`运行全组。

@@ -3,7 +3,9 @@
 Timestamp freshness is based on bounded receipt latency, NOT cross-sensor time
 calibration. Any error latches this tracker invalid for the rest of the session.
 """
+import json
 import math
+import time
 
 import numpy as np
 
@@ -81,3 +83,70 @@ class LaserTracker:
         # JSON-compatible independent output; consumers cannot mutate tracker state.
         import copy
         return copy.deepcopy(self.last_result)
+
+
+class LiveLaserStream:
+    """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.buffer = bytearray()
+        self.total_bytes = 0
+        self.tracker = None
+        self.records = []
+        self.summary = None
+        self.error = None
+
+    def feed(self, block):
+        if self.error is not None:
+            raise LocalizationRejected('Stream is latched invalid: '+self.error)
+        try:
+            self.total_bytes += len(block)
+            if self.total_bytes > 1_000_000:
+                raise LocalizationRejected('Finite laser stream exceeded size limit')
+            self.buffer.extend(block)
+            while b'\n' in self.buffer:
+                raw, _, remaining = self.buffer.partition(b'\n')
+                self.buffer = bytearray(remaining)
+                row = json.loads(raw)
+                if self.summary is not None:
+                    raise LocalizationRejected('Data after laser summary')
+                if self.tracker is None:
+                    self.tracker = LaserTracker(row)
+                elif row.get('type') == 'scan':
+                    start = self.clock()
+                    self.tracker.update(row, start)
+                    end = self.clock()
+                    if end < start:
+                        raise LocalizationRejected('Monotonic clock regressed during registration')
+                    result = self.tracker.sample(end)  # Includes computation latency.
+                    result.update(processing_seconds=end-start,
+                                  receipt_to_result_seconds=end-row['receive_monotonic_s'])
+                    self.records.append(result)
+                elif row.get('type') == 'summary':
+                    if (self.tracker.sequence != 49 or row.get('completed') is not True
+                            or row.get('scans') != 50 or row.get('sensor_idle') is not True
+                            or row.get('stop_acknowledged') is not True or row.get('signal') != 0
+                            or row.get('starts_motion') is not False or row.get('error') is not None):
+                        raise LocalizationRejected('Incomplete live tracking or unverified laser stop')
+                    self.summary = row
+                else:
+                    raise LocalizationRejected('Unexpected live laser record')
+        except Exception as exc:
+            self.error = str(exc)
+            raise
+
+    def check_fresh(self):
+        if self.error is not None:
+            raise LocalizationRejected('Stream is latched invalid: '+self.error)
+        # After the fixed final scan, the producer performs QT/II instead of
+        # producing more poses. No control consumer may use this as a heartbeat.
+        if self.tracker is not None and 0 <= self.tracker.sequence < 49:
+            try:
+                self.tracker.sample(self.clock())
+            except Exception as exc:
+                self.error = str(exc)
+                raise
+
+    def finish(self):
+        if self.error is not None or self.buffer or self.summary is None or len(self.records) != 50:
+            raise LocalizationRejected('Live laser stream did not finish cleanly')

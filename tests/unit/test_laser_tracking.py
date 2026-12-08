@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from real_world_test_example.laser_registration import Cloud, LocalizationRejected, transform
-from real_world_test_example.laser_tracking import LaserTracker
+from real_world_test_example.laser_tracking import LaserTracker, LiveLaserStream
 from real_world_test_example import replay_laser_pose
 from tests.unit.test_record_static_sensors import fixture, encode
 
@@ -103,6 +103,42 @@ class LaserTrackingTests(unittest.TestCase):
             self.assertEqual(report['accepted_pairs'], 1)
             self.assertEqual(report['errors'][0]['index'], 2)
             self.assertEqual(fit.call_count, 2)
+
+    def test_live_stream_fragments_all_frames_and_stop_confirmation(self):
+        now = [100.01]
+        stream = LiveLaserStream(clock=lambda: now[0])
+        with patch('real_world_test_example.laser_tracking.register_pair', return_value=(np.eye(3), {})):
+            for row in self.rows:
+                if row['type'] == 'scan': now[0] = row['receive_monotonic_s']+.01
+                block = (json.dumps(row)+'\n').encode()
+                stream.feed(block[:17]); stream.feed(block[17:])
+                stream.check_fresh()
+            stream.finish()
+        self.assertEqual(len(stream.records), 50)
+        self.assertLess(max(r['receipt_to_result_seconds'] for r in stream.records), .011)
+
+    def test_live_stream_accounts_for_processing_latency(self):
+        times = iter([100.01, 100.201])
+        stream = LiveLaserStream(clock=lambda: next(times))
+        stream.feed(encode(self.rows[:1]))
+        with self.assertRaisesRegex(LocalizationRejected, 'expired'):
+            stream.feed(encode(self.rows[1:2]))
+        self.assertEqual(stream.records, [])
+        with self.assertRaises(LocalizationRejected): stream.feed(b'')
+
+    def test_live_stream_gap_invalidates_without_waiting_for_next_frame(self):
+        now = [100.01]; stream = LiveLaserStream(clock=lambda: now[0])
+        stream.feed(encode(self.rows[:2]))
+        now[0] = 100.201
+        with self.assertRaisesRegex(LocalizationRejected, 'expired'): stream.check_fresh()
+        with self.assertRaises(LocalizationRejected): stream.finish()
+
+    def test_live_stream_partial_or_bad_stop_cannot_pass(self):
+        stream = LiveLaserStream(clock=lambda: 100.01)
+        stream.feed(encode(self.rows[:2]))
+        with self.assertRaises(LocalizationRejected): stream.finish()
+        with self.assertRaisesRegex(LocalizationRejected, 'Incomplete'):
+            stream.feed(encode(self.rows[-1:]))
 
 
 if __name__ == '__main__':

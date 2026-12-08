@@ -71,29 +71,34 @@ def overlap_count(frames, scans):
                for f in frames)
 
 
-def record(output, camera_python, input_fd):
+def record(output, camera_python, input_fd, track_laser=False):
     if os.geteuid() == 0:
         raise ValueError('Run recorder as normal user; sudo applies only to urg_capture')
     if not stat.S_ISFIFO(os.fstat(input_fd).st_mode):
         raise ValueError('Expected live finite URG capture on stdin pipe')
     from .can_odometry import ReceiveOnlyOdometry
     from .sensor_geometry import read_snapshot
+    from .laser_tracking import LiveLaserStream
 
     output.mkdir(parents=True, exist_ok=False)
     (output/'frames').mkdir()
     started, wall = time.monotonic(), time.time()
     frames, odom, raw, errors = [], [], bytearray(), []
     viewer, receiver, camera_log = None, None, None
+    tracking = LiveLaserStream(clock=time.monotonic) if track_laser else None
     cancelled = []
     old_handlers = {s: signal.signal(s, lambda signum, _: cancelled.append(signum))
                     for s in (signal.SIGINT, signal.SIGTERM)}
     report = dict(completed=False, starts_motion=False, cloud_api_calls=0,
+                  live_laser_tracking=track_laser,
                   time_is_synchronized=False, navigation_ready=False,
                   pose_role='CAN diagnostic only; no localization or TF published',
                   source_sha256={str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in [Path(__file__), ROOT/'real_world_test_example/rgbd_viewer.py',
                               ROOT/'real_world_test_example/can_odometry.py',
-                              ROOT/'real_world_test_example/sensor_geometry.py']})
+                              ROOT/'real_world_test_example/sensor_geometry.py',
+                              ROOT/'real_world_test_example/laser_registration.py',
+                              ROOT/'real_world_test_example/laser_tracking.py']})
     try:
         # Refuse to reuse another camera session or an occupied endpoint.
         with socket.socket() as check:
@@ -118,10 +123,16 @@ def record(output, camera_python, input_fd):
                         if len(raw) > 1_000_000:
                             raise ValueError('Laser stream exceeded finite capture size')
                         laser_file.write(block)
+                        if tracking is not None:
+                            tracking.feed(block)
                     else:
                         eof, eof_at = True, time.monotonic()
                         scans, summary = validate_laser(raw, wall, time.time())
                         report['laser_summary'] = summary
+                        if tracking is not None:
+                            tracking.finish()
+                if tracking is not None and not eof:
+                    tracking.check_fresh()
                 try:
                     sample = receiver.sample()
                 except LookupError:
@@ -186,6 +197,10 @@ def record(output, camera_python, input_fd):
             signal.signal(signum, handler)
         report.update(camera_frames=len(frames), can_samples=len(odom), errors=errors,
                       elapsed_s=time.monotonic()-started, laser_sha256=hashlib.sha256(raw).hexdigest())
+        if tracking is not None:
+            (output/'live-laser-poses.json').write_text(json.dumps(tracking.records, indent=2)+'\n')
+            report['tracked_laser_frames'] = len(tracking.records)
+            report['laser_tracking_error'] = tracking.error
         (output/'frames.json').write_text(json.dumps(frames, indent=2)+'\n')
         (output/'can.json').write_text(json.dumps(dict(columns=['wall_s', 'x', 'y', 'yaw', 'v', 'w'],
                                                     samples=odom), indent=2)+'\n')
@@ -197,16 +212,19 @@ def record(output, camera_python, input_fd):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--record', action='store_true')
+    parser.add_argument('--track-laser', action='store_true',
+                        help='Calculate diagnostic laser poses live; still stationary capture only')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--camera-python', default=CAMERA_PYTHON)
     args = parser.parse_args(argv)
     if not args.record:
         print(json.dumps(dict(mode='offline-plan', opens_device=False, starts_motion=False,
-                              laser_scans=50, capture_deadline_s=LIMIT_S, cleanup_seconds_max=8)))
+                              live_laser_tracking=args.track_laser, laser_scans=50,
+                              capture_deadline_s=LIMIT_S, cleanup_seconds_max=8)))
         return 0
     if args.output is None:
         parser.error('--record requires a new --output directory')
-    return record(args.output, args.camera_python, sys.stdin.fileno())
+    return record(args.output, args.camera_python, sys.stdin.fileno(), args.track_laser)
 
 
 if __name__ == '__main__':

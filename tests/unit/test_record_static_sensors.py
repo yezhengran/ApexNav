@@ -112,7 +112,7 @@ class StaticSensorTests(unittest.TestCase):
             receive.return_value.close.assert_called_once()
             popen.assert_not_called()
 
-    def simulate_record(self, *, stream=True, camera_delay=0, camera_exits=False):
+    def simulate_record(self, *, stream=True, camera_delay=0, camera_exits=False, track_laser=False):
         clock = [0.]
         chunks = iter([encode(fixture()), b''])
 
@@ -145,7 +145,7 @@ class StaticSensorTests(unittest.TestCase):
             receive.return_value.sample.side_effect = lambda: (1000+clock[0], 0, 0, 0, 0, 0)
             popen.return_value.poll.return_value = 1 if camera_exits else None
             path = Path(tmp)/'capture'
-            code = recorder.record(path, 'fake-camera-python', 9)
+            code = recorder.record(path, 'fake-camera-python', 9, track_laser)
             report = json.loads((path/'summary.json').read_text())
             receive.return_value.close.assert_called_once()
             if not camera_exits:
@@ -172,6 +172,13 @@ class StaticSensorTests(unittest.TestCase):
         code, report = self.simulate_record(camera_exits=True)
         self.assertEqual(code, 1)
         self.assertIn('Camera process exited', report['errors'][0])
+
+    def test_live_tracking_rejects_buffered_stale_stream_and_cleans_up(self):
+        code, report = self.simulate_record(track_laser=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(report['live_laser_tracking'])
+        self.assertEqual(report['tracked_laser_frames'], 0)
+        self.assertIn('stale', report['laser_tracking_error'])
 
 
 if __name__ == '__main__':
