@@ -16,6 +16,26 @@ from tests.unit.test_record_static_sensors import fixture
 
 
 class ActionSensorTests(unittest.TestCase):
+    def test_explicit_side_and_rear_support_regions_preserve_front_and_far_returns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'mask.json';mount=dict(translation_m=[.15,.035,.25],yaw_rad=0.)
+            data=dict(user_confirmed_supports=True,support_region_mode='bounded_side_bands',
+                max_support_range_mm=300,rear_support_radius_mm=400,
+                laser_mount_sha256=hashlib.sha256(json.dumps(mount,sort_keys=True).encode()).hexdigest(),
+                source_scan_sha256='fixture',source='user confirmed rear and side supports',
+                beam_bands_mm=[[62,87,20,300],[608,654,20,300]])
+            path.write_text(json.dumps(data));mask=LaserSelfMask(path,mount)
+            ranges=np.full(682,1000);ranges[87]=142;ranges[0]=400;ranges[340]=100
+            self.assertEqual(np.flatnonzero(mask.excluded(ranges)).tolist(),[0,87])
+            ranges[0]=401;ranges[87]=301
+            self.assertFalse(mask.excluded(ranges).any())
+            self.assertGreater(mask.left_extent_m,.43)
+            self.assertGreater(mask.right_extent_m,.36)
+            for bad in (dict(rear_support_radius_mm=401),dict(beam_bands_mm=[[340,345,20,300]]),
+                        dict(support_region_mode='implicit'),dict(beam_bands_mm=[[62,87,20,500]])):
+                path.write_text(json.dumps(dict(data,**bad)))
+                with self.assertRaises(ValueError):LaserSelfMask(path,mount)
+
     def test_extended_side_support_mask_expands_only_its_body_side(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'mask.json';mount=dict(translation_m=[.15,.035,.25],yaw_rad=0.)

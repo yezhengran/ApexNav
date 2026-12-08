@@ -29,7 +29,8 @@ URG_SOURCE = Path(__file__).with_name('urg_capture.c')
 
 class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
-                 close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False):
+                 close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
+                 max_keyframe_scans=0):
         self.output = output
         self.revolution = revolution
         self.close_revolution = revolution if close_revolution is None else close_revolution
@@ -48,6 +49,7 @@ class ProbeSensors:
             (output/'laser-mount.json').write_text(json.dumps(mount, indent=2)+'\n')
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
+        self.max_keyframe_scans = max_keyframe_scans
         self.lock = threading.Lock()
         self.quit_camera = threading.Event()
         self.camera = self.laser = None
@@ -141,7 +143,8 @@ class ProbeSensors:
     def _record_laser(self):
         stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles,
             scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution,
-            allow_resolution_fallback=self.allow_resolution_fallback)
+            allow_resolution_fallback=self.allow_resolution_fallback,
+            max_keyframe_scans=self.max_keyframe_scans)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -250,6 +253,7 @@ class ProbeSensors:
         return dict(completed=not errors and len(frames) >= 5 and len(poses) == self.scan_count and summary is not None,
                     resolve_small_cycles=self.resolve_small_cycles,
                     allow_resolution_fallback=self.allow_resolution_fallback,
+                    max_keyframe_scans=self.max_keyframe_scans,
                     errors=errors, camera_frames=len(frames), laser_poses=len(poses), laser_summary=summary,
                     laser_sha256=hashlib.sha256(self.raw).hexdigest(), cloud_api_calls=0)
 

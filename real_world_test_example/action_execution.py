@@ -136,7 +136,7 @@ class ObservedFloor:
 
     def __init__(self, *, padding=.10, height=1.1, left_extent=.208, right_extent=.208):
         if (not .08 <= padding <= .30 or not .25 <= height <= 1.8
-                or not .208 <= left_extent <= .40 or not .208 <= right_extent <= .40):
+                or not .208 <= left_extent <= .50 or not .208 <= right_extent <= .50):
             raise ValueError('Invalid measured footprint envelope')
         self.padding, self.height = padding, height
         self.left_extent, self.right_extent = left_extent, right_extent

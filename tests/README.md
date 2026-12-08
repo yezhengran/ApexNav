@@ -299,3 +299,7 @@ URG_SDK_PREFIX="$PWD/experiment_notes/tracer-mini-bringup-20261207/urg-sdk/root/
 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /usr/bin/python3 -m unittest \
   tests.unit.test_probe_sensors tests.unit.test_target_approach tests.integration.test_probe_sensors -v
 ```
+
+后续支架/低速参考帧修复：`test_action_sensors` 覆盖显式后方400mm/侧方300mm
+过滤、边界外及前方回波保留、外廓扩大；`test_laser_tracking` 覆盖仅在成功匹配后
+每10帧更新参考，默认行为与失败锁止保留。600帧PTY测试同步验证此配置的整条发布链。

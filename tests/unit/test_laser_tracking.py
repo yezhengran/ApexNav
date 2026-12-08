@@ -17,6 +17,23 @@ from tests.unit.test_record_static_sensors import fixture, encode
 
 
 class LaserTrackingTests(unittest.TestCase):
+    def test_keyframe_age_refreshes_only_successful_pose_and_is_opt_in(self):
+        rows=fixture()
+        for maximum in (0,10):
+            tracker=LaserTracker(rows[0],keyframes=True,max_keyframe_scans=maximum)
+            with (patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
+                  patch('real_world_test_example.laser_tracking.register_pair',return_value=(np.eye(3),{}))):
+                for row in rows[1:12]:tracker.update(row,row['receive_monotonic_s'])
+            self.assertEqual(tracker.key_index,maximum)
+            old=tracker.key_cloud
+            with (patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
+                  patch('real_world_test_example.laser_tracking.register_pair',side_effect=LocalizationRejected('bad scene'))):
+                with self.assertRaises(LocalizationRejected):tracker.update(rows[12],rows[12]['receive_monotonic_s'])
+            self.assertIs(tracker.key_cloud,old)
+            with self.assertRaises(LocalizationRejected):tracker.sample(rows[12]['receive_monotonic_s'])
+        for opts in (dict(max_keyframe_scans=10),dict(keyframes=True,max_keyframe_scans=1)):
+            with self.assertRaises(ValueError):LaserTracker(rows[0],**opts)
+
     def setUp(self):
         self.rows = fixture()
         self.scan = self.rows[1]

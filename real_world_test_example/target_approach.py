@@ -181,11 +181,12 @@ def main(argv=None):
     io=owned=collision=lock=None;handlers={};cancel=threading.Event()
     try:
         owned=ProbeSensors(args.output,resolve_small_cycles=True,allow_resolution_fallback=True,
-            revolution=True,close_revolution=False,target=plan['target'])
+            revolution=True,close_revolution=False,target=plan['target'],max_keyframe_scans=10)
         binary,digest=owned.validate_laser_binary()
         report['laser_executable']=dict(path=str(binary),sha256=digest)
         if json.loads((args.output/'laser-mount.json').read_text())!=plan['laser_mount']:
             raise StopProbe('Frozen laser mounting differs from current mounting')
+        report['laser_self_mask_sha256']=hashlib.sha256(args.laser_self_mask.read_bytes()).hexdigest()
         lock=(Path(tempfile.gettempdir())/'apexnav-tracer-can0.lock').open('a')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         can.validate_interface(interface_info());require_idle_commands()

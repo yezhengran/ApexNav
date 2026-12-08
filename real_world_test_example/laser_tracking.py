@@ -16,13 +16,17 @@ class LaserTracker:
     MAX_AGE_S = .20
 
     def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
-                 allow_resolution_fallback=False):
+                 allow_resolution_fallback=False, max_keyframe_scans=0):
         if scan_count not in (50, 600):
             raise ValueError('Only bounded 50/600-frame sessions are supported')
         self.scan_count = scan_count
         self.close_revolution = close_revolution
         self.first_cloud = None
         self.keyframes = keyframes
+        if (type(max_keyframe_scans) is not int or max_keyframe_scans not in (0, 10)
+                or (max_keyframe_scans and not keyframes)):
+            raise ValueError('Keyframe age must be disabled or ten scans in keyframe mode')
+        self.max_keyframe_scans = max_keyframe_scans
         self.key_cloud = None
         self.key_pose = np.eye(3)
         self.key_yaw = 0.
@@ -84,7 +88,10 @@ class LaserTracker:
                     allow_resolution_fallback=self.allow_resolution_fallback)
                 self.pose = self.key_pose@delta
                 self.yaw = self.key_yaw+math.atan2(delta[1, 0], delta[0, 0])
-                if abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(5) or np.linalg.norm(delta[:2, 2]) > .04:
+                # Refresh only AFTER a successful fit. This bounds reference age
+                # at low speed without accepting a rejected pose or a CAN prior.
+                aged = self.max_keyframe_scans and row['index']-self.key_index >= self.max_keyframe_scans
+                if aged or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(5) or np.linalg.norm(delta[:2, 2]) > .04:
                     self.key_cloud, self.key_pose = current, self.pose.copy()
                     self.key_yaw, self.key_index = self.yaw, row['index']
             else:
@@ -136,10 +143,11 @@ class LaserTracker:
 class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
     def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
-                 allow_resolution_fallback=False):
+                 allow_resolution_fallback=False, max_keyframe_scans=0):
         if scan_count not in (50, 600): raise ValueError('Invalid finite scan count')
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
+        self.max_keyframe_scans = max_keyframe_scans
         self.clock = clock
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
@@ -167,7 +175,8 @@ class LiveLaserStream:
                 if self.tracker is None:
                     self.tracker = LaserTracker(row, resolve_small_cycles=self.resolve_small_cycles,
                         scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.keyframes,
-                        allow_resolution_fallback=self.allow_resolution_fallback)
+                        allow_resolution_fallback=self.allow_resolution_fallback,
+                        max_keyframe_scans=self.max_keyframe_scans)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)

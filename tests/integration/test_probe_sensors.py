@@ -46,7 +46,8 @@ class TestProbeSensorPipeline(unittest.TestCase):
                   patch.dict(os.environ, {'URG_TEST_DEVICE': emulator.path})):
                 session = sensors.ProbeSensors(Path(directory), resolve_small_cycles=True,
                                                 allow_resolution_fallback=True,
-                                                revolution=revolution, close_revolution=False)
+                                                revolution=revolution, close_revolution=False,
+                                                max_keyframe_scans=10 if revolution else 0)
                 try:
                     session.start_laser()
                 finally:
@@ -83,6 +84,8 @@ class TestProbeSensorPipeline(unittest.TestCase):
         self.assertEqual(result['errors'], [], result)
         self.assertEqual(len(poses), 600)
         self.assertEqual(result['laser_summary']['scans'], 600)
+        self.assertEqual(result['max_keyframe_scans'], 10)
+        self.assertEqual(poses[-1]['keyframe_index'], 590)
         self.assertLess(max(p['receipt_to_result_seconds'] for p in poses), .20)
 
 
