@@ -1,0 +1,104 @@
+"""Bounded worker transport/cleanup and stale health; no device I/O."""
+import io
+import json
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from real_world_test_example import probe_sensors as sensors
+from tests.unit.test_record_static_sensors import fixture, encode
+
+
+class ProbeSensorTests(unittest.TestCase):
+    def test_constructor_and_close_without_start_never_launch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sensors.subprocess, 'Popen') as launch:
+            session = sensors.ProbeSensors(Path(directory))
+            report = session.close()
+        launch.assert_not_called()
+        self.assertFalse(report['completed'])
+
+    def test_published_pose_cannot_be_mutated_and_expiry_is_checked_at_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = sensors.ProbeSensors(Path(directory))
+            session.latest_pose = dict(receive_monotonic_s=100., xy_m=[1., 2.], yaw_rad=0.)
+            with patch.object(sensors.time, 'monotonic', return_value=100.05):
+                result = session.laser_pose(); result['xy_m'][0] = 99
+                self.assertEqual(session.laser_pose()['xy_m'][0], 1.)
+            with patch.object(sensors.time, 'monotonic', return_value=100.21), self.assertRaisesRegex(RuntimeError, 'expired'):
+                session.laser_pose()
+            session.laser_error = 'registration failed'
+            with self.assertRaisesRegex(RuntimeError, 'registration failed'): session.laser_pose()
+
+    def test_missing_stale_exited_and_failed_camera_are_not_healthy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = sensors.ProbeSensors(Path(directory))
+            with self.assertRaises(LookupError): session.camera_health()
+            session.latest_frame = dict(rgb_stamp=100., depth_stamp=100.01)
+            session.camera = Mock(); session.camera.poll.return_value = None
+            with patch.object(sensors.time, 'time', return_value=100.2): session.camera_health()
+            with patch.object(sensors.time, 'time', return_value=100.51), self.assertRaises(RuntimeError): session.camera_health()
+            session.camera.poll.return_value = 1
+            with self.assertRaises(RuntimeError): session.camera_health()
+            session.camera_error = 'camera session changed'
+            with self.assertRaisesRegex(RuntimeError, 'session changed'): session.camera_health()
+
+    def test_laser_binary_change_refused_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sensors.subprocess, 'Popen') as launch:
+            binary = Path(directory)/'binary'; binary.write_bytes(b'unreviewed')
+            session = sensors.ProbeSensors(Path(directory))
+            with patch.object(sensors, 'URG_BINARY', binary), self.assertRaisesRegex(RuntimeError, 'Unreviewed'):
+                session.start_laser()
+        launch.assert_not_called()
+
+    def test_owned_group_shutdown_has_finite_escalation(self):
+        proc = Mock(pid=54321, returncode=-9)
+        proc.wait.side_effect = [subprocess.TimeoutExpired('owned', 1), subprocess.TimeoutExpired('owned', 2), -9]
+        proc.poll.return_value = -9
+        errors = []
+        with patch.object(sensors.os, 'killpg') as kill:
+            sensors.ProbeSensors._end_process(proc, 6, errors, 'laser')
+        self.assertEqual(kill.call_args_list[0].args, (54321, signal.SIGINT))
+        self.assertEqual(kill.call_args_list[1].args, (54321, signal.SIGKILL))
+        self.assertTrue(any('forced' in item for item in errors))
+
+    def test_registration_failure_keeps_draining_to_verified_laser_stop(self):
+        class RejectingStream:
+            def __init__(self): self.error = None; self.records = []; self.calls = 0
+            def feed(self, line):
+                self.calls += 1
+                if self.calls == 3:
+                    self.error = 'bad geometry'
+                    raise ValueError(self.error)
+            def finish(self): raise AssertionError('Failed stream cannot finish as valid')
+        stream = RejectingStream(); raw = encode(fixture())
+        with tempfile.TemporaryDirectory() as directory:
+            session = sensors.ProbeSensors(Path(directory))
+            session.laser_started_wall = 999.
+            session.laser = Mock(stdout=io.BytesIO(raw))
+            with (patch.object(sensors, 'LiveLaserStream', return_value=stream),
+                  patch.object(sensors.time, 'time', return_value=1006.)):
+                session._record_laser()
+            self.assertEqual(bytes(session.raw), raw)
+            self.assertEqual((Path(directory)/'laser.jsonl').read_bytes(), raw)
+            self.assertTrue(session.laser_summary['sensor_idle'])
+            self.assertIn('bad geometry', session.laser_error)
+            self.assertIsNone(session.latest_pose)
+            self.assertEqual(stream.calls, 3)
+
+    def test_failed_laser_stop_is_recorded_even_after_tracking_failure(self):
+        rows = fixture(); rows[-1]['sensor_idle'] = False
+        with tempfile.TemporaryDirectory() as directory:
+            session = sensors.ProbeSensors(Path(directory)); session.laser_started_wall = 999.
+            session.laser = Mock(stdout=io.BytesIO(encode(rows)))
+            stream = Mock(error='already rejected', records=[])
+            with (patch.object(sensors, 'LiveLaserStream', return_value=stream),
+                  patch.object(sensors.time, 'time', return_value=1006.)):
+                session._record_laser()
+            self.assertIsNone(session.laser_summary)
+            self.assertIn('verification failed', session.laser_error)
+
+
+if __name__ == '__main__': unittest.main()

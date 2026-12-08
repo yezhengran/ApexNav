@@ -50,7 +50,9 @@ class LaserTracker:
                 or type(mono) not in (int, float) or not math.isfinite(mono)
                 or not math.isfinite(now) or not 0 <= now-mono <= self.MAX_AGE_S
                 or len(row.get('ranges_mm', [])) != 682):
-            raise LocalizationRejected('Missing, stale or invalid live laser frame')
+            age = now-mono if type(mono) in (int, float) else None
+            raise LocalizationRejected('Missing, stale or invalid live laser frame: '
+                                       f'index={row.get("index")!r}, receipt_age_s={age!r}')
         if self.previous_row is not None:
             old = self.previous_row
             sensor_dt = ((tick-old['sensor_ms']) % 2**24)/1000

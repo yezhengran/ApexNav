@@ -1,0 +1,72 @@
+"""Actual C driver + pipe + worker + tracking, using PTY only (no CAN/camera)."""
+import hashlib
+import math
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from real_world_test_example import probe_sensors as sensors
+from tests.integration import test_urg_capture as driver_test
+
+
+def room_ranges():
+    ranges = []
+    for index in range(682):
+        angle = (-340+index)*2*math.pi/1024
+        c, s = math.cos(angle), math.sin(angle)
+        candidates = [(2.5 if c > 0 else -1.)/c] if abs(c) > 1e-8 else []
+        if abs(s) > 1e-8: candidates.append((1.8 if s > 0 else -1.5)/s)
+        ranges.append(round(min(candidates)*1000))
+    return ranges
+
+
+class TestProbeSensorPipeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        driver_test.TestUrgCapture.setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        driver_test.TestUrgCapture.tearDownClass()
+
+    def run_pipeline(self, ranges):
+        emulator = driver_test.Emulator(ranges_mm=ranges, interval_s=.1)
+        binary = driver_test.TestUrgCapture.binary
+        try:
+            with (tempfile.TemporaryDirectory() as directory,
+                  patch.object(sensors, 'URG_BINARY', binary),
+                  patch.object(sensors, 'URG_SHA256', hashlib.sha256(binary.read_bytes()).hexdigest()),
+                  patch.dict(os.environ, {'URG_TEST_DEVICE': emulator.path})):
+                session = sensors.ProbeSensors(Path(directory))
+                try:
+                    session.start_laser()
+                finally:
+                    result = session.close()
+                self.assertFalse(session.laser_worker.is_alive())
+                self.assertEqual(session.laser.returncode, 0)
+                self.assertTrue(result['laser_summary']['sensor_idle'])
+                self.assertEqual(emulator.commands.count(b'MD0044072501050'), 1)
+                self.assertIsNone(emulator.error)
+                return result, session.poses
+        finally:
+            emulator.close()
+
+    def test_finite_live_pipeline_tracks_room_and_verifies_shutdown(self):
+        result, poses = self.run_pipeline(room_ranges())
+        self.assertEqual(result['errors'], [], result)
+        self.assertEqual(len(poses), 50)
+        self.assertLess(max(p['receipt_to_result_seconds'] for p in poses), .20)
+        self.assertLess(max(math.hypot(*p['xy_m']) for p in poses), 1e-6)
+        # Camera was deliberately not launched; whole-session success is false.
+        self.assertFalse(result['completed'])
+
+    def test_unobservable_scene_drains_same_capture_without_restoring_pose(self):
+        result, poses = self.run_pipeline([1000]*682)
+        self.assertTrue(any('Degenerate' in error for error in result['errors']))
+        self.assertEqual(len(poses), 1)
+        self.assertFalse(result['completed'])
+
+
+if __name__ == '__main__': unittest.main()

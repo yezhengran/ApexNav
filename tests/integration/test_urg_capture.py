@@ -31,10 +31,12 @@ def encoded(value, width):
 
 
 class Emulator:
-    def __init__(self, fault=None):
+    def __init__(self, fault=None, ranges_mm=None, interval_s=.005):
         self.master, self.slave = pty.openpty()
         self.path = os.ttyname(self.slave)
         self.fault = fault
+        self.ranges_mm = [1000]*682 if ranges_mm is None else ranges_mm
+        self.interval_s = interval_s
         self.commands = []
         self.error = None
         self.done = threading.Event()
@@ -93,7 +95,7 @@ class Emulator:
                     tick = ((1<<24)-1000+scan*100) % (1<<24)
                     if self.fault == 'time' and scan == 1:
                         tick = (1<<24)-1000
-                    payload = encoded(1000, 3)*682
+                    payload = b''.join(encoded(value, 3) for value in self.ranges_mm)
                     packet = (f'MD00440725010{49-scan:02d}\n'.encode()+b'99b\n'
                               +checked(encoded(tick, 4)))
                     packet += b''.join(checked(payload[i:i+64]) for i in range(0, len(payload), 64))+b'\n'
@@ -101,7 +103,7 @@ class Emulator:
                         packet = packet[:-3]+b'!\n\n'
                     self.write(packet)
                     scan = scan+1 if scan < 49 else None
-                    next_scan = time.monotonic()+.005
+                    next_scan = time.monotonic()+self.interval_s
         except BaseException as exc:
             self.error = exc
 

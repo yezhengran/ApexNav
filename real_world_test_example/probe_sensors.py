@@ -1,0 +1,190 @@
+"""Owned finite camera/laser recording for a supervised probe; no CAN output.
+
+Workers never hold the publication lock during I/O or registration. The caller
+can therefore check stale health and stop motion even while a worker is blocked.
+"""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import threading
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from .laser_tracking import LiveLaserStream
+from .record_static_sensors import CAMERA_PYTHON, ROOT, validate_laser
+from .sensor_geometry import read_snapshot
+
+URG_BINARY = ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture'
+URG_SHA256 = '57b7be5564760e13f4acf7210fd597bb81f784745b69f2de7d034054b9846b94'
+
+
+class ProbeSensors:
+    def __init__(self, output):
+        self.output = output
+        self.lock = threading.Lock()
+        self.quit_camera = threading.Event()
+        self.camera = self.laser = None
+        self.camera_worker = self.laser_worker = None
+        self.camera_log = self.laser_log = None
+        self.frames, self.poses = [], []
+        self.camera_error = self.laser_error = None
+        self.latest_frame = self.latest_pose = None
+        self.laser_summary = None
+        self.raw = bytearray()
+        self.started = time.monotonic()
+
+    def start_camera(self):
+        with socket.socket() as check:
+            check.bind(('127.0.0.1', 8765))
+        (self.output/'frames').mkdir()
+        self.camera_log = (self.output/'camera.log').open('w')
+        self.camera = subprocess.Popen([CAMERA_PYTHON, '-m', 'real_world_test_example.rgbd_viewer',
+            '--seconds', '20', '--target', '桌子上的书包'], cwd=ROOT, stdin=subprocess.DEVNULL,
+            stdout=self.camera_log, stderr=subprocess.STDOUT, start_new_session=True)
+        self.camera_worker = threading.Thread(target=self._record_camera, daemon=True)
+        self.camera_worker.start()
+
+    def _record_camera(self):
+        session, previous_number, previous_stamp = None, -1, 0.
+        try:
+            while not self.quit_camera.is_set() and time.monotonic()-self.started < 20:
+                if self.camera.poll() is not None:
+                    raise RuntimeError('Camera process exited')
+                try:
+                    with urlopen('http://127.0.0.1:8765/snapshot.npz', timeout=.3) as response:
+                        payload = response.read(4_000_001)
+                except (URLError, TimeoutError):
+                    if self.frames or time.monotonic()-self.started > 3:
+                        raise
+                else:
+                    if len(payload) > 4_000_000: raise ValueError('Oversized RGB-D')
+                    frame = read_snapshot(payload, time.time())
+                    if ((session is not None and session != frame['session_id'])
+                            or frame['frame_number'] <= previous_number or frame['stamp'] <= previous_stamp):
+                        raise ValueError('Repeated frame or changed camera session')
+                    session, previous_number, previous_stamp = frame['session_id'], frame['frame_number'], frame['stamp']
+                    (self.output/'frames'/f'{len(self.frames):04d}.npz').write_bytes(payload)
+                    record = dict(frame_number=previous_number, rgb_stamp=previous_stamp,
+                                  depth_stamp=frame['depth_stamp'])
+                    with self.lock:
+                        self.frames.append(record)
+                        self.latest_frame = record
+                self.quit_camera.wait(.2)
+        except Exception as exc:
+            with self.lock: self.camera_error = type(exc).__name__+': '+str(exc)
+
+    def camera_health(self):
+        with self.lock:
+            frame, error = self.latest_frame, self.camera_error
+        if error: raise RuntimeError(error)
+        if frame is None: raise LookupError('Waiting for camera')
+        if self.camera is None or self.camera.poll() is not None: raise RuntimeError('Camera exited')
+        now = time.time()
+        if any(not 0 <= now-frame[key] <= .5 for key in ('rgb_stamp', 'depth_stamp')):
+            raise RuntimeError('Camera data expired')
+
+    def start_laser(self):
+        if self.laser is not None: raise RuntimeError('No repeated laser start')
+        if hashlib.sha256(URG_BINARY.read_bytes()).hexdigest() != URG_SHA256:
+            raise RuntimeError('Unreviewed finite laser executable')
+        self.laser_log = (self.output/'laser-stderr.log').open('w')
+        self.laser_started_wall = time.time()
+        self.laser = subprocess.Popen(['/usr/bin/timeout', '--signal=INT', '--kill-after=2s', '15s',
+            str(URG_BINARY), '--capture'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=self.laser_log, start_new_session=True)
+        self.laser_worker = threading.Thread(target=self._record_laser, daemon=True)
+        self.laser_worker.start()
+
+    def _record_laser(self):
+        stream = LiveLaserStream()
+        try:
+            with (self.output/'laser.jsonl').open('wb') as saved:
+                while True:
+                    line = self.laser.stdout.readline(65537)
+                    if not line: break
+                    if len(line) > 65536 or not line.endswith(b'\n'):
+                        raise ValueError('Oversized or truncated laser line')
+                    self.raw.extend(line)
+                    if len(self.raw) > 1_000_000: raise ValueError('Oversized laser stream')
+                    saved.write(line)
+                    if stream.error is None:
+                        try:
+                            stream.feed(line)
+                        except Exception as exc:
+                            with self.lock:
+                                self.laser_error = type(exc).__name__+': '+str(exc)
+                                self.latest_pose = None
+                        else:
+                            if stream.records:
+                                with self.lock:
+                                    self.latest_pose = copy.deepcopy(stream.records[-1])
+                    # After tracking failure keep draining the SAME finite
+                    # acquisition so QT/II can finish; never recover the pose.
+            if stream.error is None: stream.finish()
+            _, summary = validate_laser(self.raw, self.laser_started_wall, time.time())
+            with self.lock: self.laser_summary = summary
+        except Exception as exc:
+            with self.lock:
+                self.laser_error = type(exc).__name__+': '+str(exc)
+                self.latest_pose = None
+        finally:
+            with self.lock: self.poses = list(stream.records)
+
+    def laser_pose(self):
+        with self.lock:
+            pose, error = copy.deepcopy(self.latest_pose), self.laser_error
+        if error: raise RuntimeError(error)
+        if pose is None: raise LookupError('Waiting for laser pose')
+        if not 0 <= time.monotonic()-pose['receive_monotonic_s'] <= .20:
+            raise RuntimeError('Laser pose expired; no CAN fallback')
+        return pose
+
+    @staticmethod
+    def _end_process(process, wait_s, errors, name):
+        if process is None: return
+        try:
+            process.wait(timeout=wait_s)
+        except subprocess.TimeoutExpired:
+            # The process owns this new session; never signal unrelated jobs.
+            try: os.killpg(process.pid, signal.SIGINT)
+            except ProcessLookupError: pass
+            try: process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                errors.append(name+' required forced group termination')
+                try: os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                try: process.wait(timeout=2)
+                except subprocess.TimeoutExpired: errors.append(name+' failed to exit')
+        if process.poll() not in (0, None): errors.append(name+' nonzero exit '+str(process.returncode))
+
+    def close(self):
+        errors = []
+        self.quit_camera.set()
+        if self.camera_worker is not None: self.camera_worker.join(timeout=1)
+        if self.camera is not None and self.camera.poll() is None:
+            self.camera.terminate()
+        self._end_process(self.camera, 4, errors, 'camera')
+        # Normal completion retains all 50 scans including the stopped tail.
+        self._end_process(self.laser, 6, errors, 'laser')
+        if self.laser_worker is not None: self.laser_worker.join(timeout=1)
+        if any(worker is not None and worker.is_alive() for worker in (self.camera_worker, self.laser_worker)):
+            errors.append('Sensor worker did not exit')
+        if self.laser is not None and self.laser.stdout is not None: self.laser.stdout.close()
+        for log in (self.camera_log, self.laser_log):
+            if log is not None: log.close()
+        with self.lock:
+            if self.camera_error: errors.append(self.camera_error)
+            if self.laser_error: errors.append(self.laser_error)
+            frames, poses = list(self.frames), list(self.poses)
+            summary = self.laser_summary
+        (self.output/'frames.json').write_text(json.dumps(frames, indent=2)+'\n')
+        (self.output/'laser-poses.json').write_text(json.dumps(poses, indent=2)+'\n')
+        return dict(completed=not errors and len(frames) >= 5 and len(poses) == 50 and summary is not None,
+                    errors=errors, camera_frames=len(frames), laser_poses=len(poses), laser_summary=summary,
+                    laser_sha256=hashlib.sha256(self.raw).hexdigest(), cloud_api_calls=0)
