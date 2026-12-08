@@ -228,3 +228,13 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest te
 真实相机/CAN/雷达；原7项驱动集成保持，无驱动源码改动。
 设置前文`URG_SDK_PREFIX`后运行；实际时钟的200ms新鲜度门槛保持，受调度延迟影响时
 测试应失败并保留诊断，不能增大时限来宣布实时通过。
+
+`unit/test_runtime_device.py`4项检查本机DINO/SAM显式CPU设备参数、所有权记录、
+已运行设备不符拒绝、默认行为保留和其他模型不误用该选项，不加载模型或访问CUDA：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest tests.unit.test_runtime_device -q
+```
+
+真实CPU HTTP推理另用已保存阳性图完成DINO/SAM验证，见
+[模型恢复记录](../docs/experiments/2026-12-08-local-model-cpu-recovery.zh-CN.md)；不算新实机采集。

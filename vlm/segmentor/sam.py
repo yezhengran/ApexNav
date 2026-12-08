@@ -79,6 +79,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=12183)
+    parser.add_argument("--device", choices=("cpu", "cuda"))
     args = parser.parse_args()
 
     print("Loading model...")
@@ -94,7 +95,8 @@ if __name__ == "__main__":
     mobile_sam = MobileSAMServer(
         sam_checkpoint=os.environ.get(
             "MOBILE_SAM_CHECKPOINT", str(project_root / "data/mobile_sam.pt")
-        )
+        ),
+        device=torch.device(args.device) if args.device else None,
     )
     print("Model loaded!")
     print(f"Hosting on port {args.port}...")

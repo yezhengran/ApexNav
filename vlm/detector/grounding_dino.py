@@ -46,9 +46,11 @@ class GroundingDINO:
         caption: str = CLASSES,
         device: torch.device = torch.device("cuda"),
     ):
+        self.device = torch.device(device)
         self.model = load_model(
-            model_config_path=config_path, model_checkpoint_path=weights_path
-        ).to(device)
+            model_config_path=config_path, model_checkpoint_path=weights_path,
+            device=str(self.device),
+        ).to(self.device)
         self.caption = caption
 
     def predict(
@@ -88,6 +90,7 @@ class GroundingDINO:
                 caption=caption_to_use,
                 box_threshold=box_threshold,
                 text_threshold=text_threshold,
+                device=self.device,
             )
         detections = ObjectDetections(boxes, logits, phrases, image_source=image)
 
@@ -125,6 +128,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=12181)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
 
     print("Loading model...")
@@ -139,7 +143,7 @@ if __name__ == "__main__":
                 text_threshold=payload["text_threshold"],
             ).to_json()
 
-    gdino = GroundingDINOServer()
+    gdino = GroundingDINOServer(device=torch.device(args.device))
     print("Model loaded!")
     print(f"Hosting on port {args.port}...")
     host_model(gdino, name="gdino", port=args.port)

@@ -64,9 +64,18 @@ def owned_pid(name: str) -> int | None:
     return None
 
 
-def start(name: str, timeout: int) -> None:
+def start(name: str, timeout: int, device: str | None = None) -> None:
+    if device is not None and (name not in ("dino", "sam") or device not in ("cpu", "cuda")):
+        raise RuntimeError("Explicit compute device is supported only for DINO/SAM (cpu or cuda)")
     module, port, _ = SERVICES[name]
     if ready(name):
+        if device is not None:
+            try:
+                current = json.loads(record_path(name).read_text())
+            except (OSError, ValueError):
+                current = {}
+            if owned_pid(name) is None or current.get("device") != device:
+                raise RuntimeError(f"{name} already runs with a different/unknown device; stop it explicitly first")
         print(f"[READY] {name} port={port}", flush=True)
         return
     if owned_pid(name):
@@ -82,12 +91,14 @@ def start(name: str, timeout: int) -> None:
     )
     with (STATE / f"{name}.log").open("a") as log:
         process = subprocess.Popen(
-            [sys.executable, "-m", module, "--port", str(port)],
+            [sys.executable, "-m", module, "--port", str(port)]
+            + (["--device", device] if device is not None else []),
             cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
     record_path(name).write_text(json.dumps({
         "pid": process.pid, "start_time": identity(process.pid), "module": module,
+        "device": device,
     }))
     print(f"[STARTING] {name} pid={process.pid} log={STATE / (name + '.log')}", flush=True)
     deadline = time.monotonic() + timeout
@@ -121,14 +132,18 @@ def main() -> int:
     parser.add_argument("action", choices=["start", "status", "stop"])
     parser.add_argument("--service", choices=list(SERVICES))
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--device", choices=("cpu", "cuda"),
+                        help="Explicit DINO/SAM compute device; existing services are never silently replaced")
     args = parser.parse_args()
+    if args.device is not None and (args.action != "start" or args.service not in ("dino", "sam")):
+        parser.error("--device requires start --service dino or sam")
     names = [args.service] if args.service else list(SERVICES)
     if args.action == "stop":
         names.reverse()
     failed = False
     for name in names:
         if args.action == "start":
-            start(name, args.timeout)
+            start(name, args.timeout, args.device)
         elif args.action == "stop":
             stop(name)
         else:

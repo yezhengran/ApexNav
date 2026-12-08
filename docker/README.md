@@ -142,6 +142,22 @@ Server logs and PID records are stored in `outputs/runtime/`. Startups are
 sequential to limit peak RAM. `docker/apexnav vlm-stop-local` stops only processes
 owned by the launcher and checks kernel start times before signaling them.
 
+For DINO and SAM, an explicit CPU option is available when local GPU inference
+is unavailable. Stop an existing owned instance before changing its device,
+then start only the requested service inside the configured container:
+
+```bash
+docker exec -w /workspace/ApexNav apexnav-jazzy-egl /opt/apexnav_venv/bin/python docker/runtime.py start --service dino --device cpu
+docker exec -w /workspace/ApexNav apexnav-jazzy-egl /opt/apexnav_venv/bin/python docker/runtime.py start --service sam --device cpu
+```
+
+The option preserves model weights and preprocessing; PID records include the
+requested device. An already-running service with a different or unknown device
+is rejected instead of silently reused. Without this option, DINO keeps its CUDA
+default and SAM keeps automatic device selection. CPU support here does not
+apply to BLIP2 or YOLO. `/healthz` checks HTTP readiness; verify actual inference
+after a CUDA fault. CPU recovery does not repair the underlying GPU state.
+
 A generic chat/completions vision API is not a drop-in replacement for these
 endpoints: pixel masks, detection boxes, and BLIP2 similarity scores must retain
 their original meaning for the original navigation method to be reproduced.
