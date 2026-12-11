@@ -356,3 +356,9 @@ ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-map-recording-tests OPENBLAS_NUM_THRE
 ```
 
 上述均不连接设备或云端。实际视频另用FFmpeg完整解码验证，原始数据留在忽略目录。
+
+2026-12-11完整实机入口：`unit/test_navigation_session.py`覆盖显式长任务预算、默认无设备、
+同一bind mount与子进程失败；`integration/test_physical_objectnav.py`新增真实C++首动作
+是水平转向的检查；`test_urg_capture.py`新增9000帧与取消时QT/OFF/IDLE检查。
+仍使用合成输入，不因测试启动真实设备。整轮入口见
+[导航说明](../real_world_test_example/NAVIGATION_SESSION.zh-CN.md)。

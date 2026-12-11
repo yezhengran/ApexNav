@@ -122,7 +122,7 @@ def main(argv=None):
     p.add_argument('--run', action='store_true'); p.add_argument('--sensor-directory', type=Path)
     p.add_argument('--seconds', type=int, default=55)
     args = p.parse_args(argv)
-    if not 1 <= args.seconds <= 70: p.error('Duration must be 1..70 seconds')
+    if not 1 <= args.seconds <= 900: p.error('Duration must be 1..900 seconds')
     if not args.run:
         print(json.dumps(dict(opens_device=False, starts_motion=False, scan_profile='front150',
             occupancy_source='lidar', localization_source='lidar'))); return 0

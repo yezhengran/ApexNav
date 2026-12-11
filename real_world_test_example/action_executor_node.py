@@ -144,6 +144,8 @@ def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False):
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
+    p.add_argument('--navigation-session', action='store_true',
+                   help='Explicit bounded whole-task profile: at most 64 actions, 6 m, 720 degrees, 840 s')
     p.add_argument('--task-token', type=int)
     p.add_argument('--sensor-directory', type=Path)
     p.add_argument('--calibration', type=Path)
@@ -166,8 +168,9 @@ def arguments(argv=None):
         p.error('--execute needs token, sensor directory, new output and camera calibration for RGB-D collision')
     if args.initial_clearance_m and args.collision_source != 'lidar-plane':
         p.error('Starting clearance only applies to explicit laser-plane mode')
-    if not (1 <= args.max_actions <= 8 and 0 <= args.max_forward_m <= 1.
-            and 0 <= args.max_turn_deg <= 90 and 1 <= args.seconds <= 50 and .08 <= args.padding <= .30
+    limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
+    if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
+            and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
             and 0 <= args.initial_clearance_m <= .4):
         p.error('Finite action/session limits exceeded')
     return args
@@ -256,6 +259,8 @@ def main(argv=None):
                     raise StopProbe('CAN control mode acknowledgement missing')
                 io.send(0x111, motion_payload(0, 0)); io.receive(.02)
                 io.feedback.check(time.monotonic(), stationary=True)
+        (args.output/'ready.json').write_text(json.dumps(dict(task_token=args.task_token,
+            ready=True, stamp_ns=time.time_ns()))+'\n')
         previous_id, used_forward, used_turn = 0, 0., 0.
         while not cancelled():
             tick = time.monotonic()

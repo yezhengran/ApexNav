@@ -369,7 +369,7 @@ def run(args):
             planner_result=node.planner_result, task_token=token, reviewed_objects=view.histories,
             step_budget_fallback=False), default=lambda value: list(value) if isinstance(value, set) else str(value), indent=2)+'\n')
     except Exception as exc:
-        (args.output/'error.json').write_text(json.dumps(dict(error=type(exc).__name__, step=view.step))+'\n')
+        (args.output/'error.json').write_text(json.dumps(dict(error=type(exc).__name__, message=str(exc), step=view.step))+'\n')
         raise
     finally:
         node.stop.publish(Empty()); node.traj_stop.publish(Empty())

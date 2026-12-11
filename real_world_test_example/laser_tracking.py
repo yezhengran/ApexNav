@@ -19,8 +19,8 @@ class LaserTracker:
     def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
                  allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None,
                  registration_profile=None):
-        if scan_count not in (50, 600):
-            raise ValueError('Only bounded 50/600-frame sessions are supported')
+        if scan_count not in (50, 600, 9000):
+            raise ValueError('Only bounded 50/600/9000-frame sessions are supported')
         self.scan_count = scan_count
         self.close_revolution = close_revolution
         self.first_cloud = None
@@ -153,7 +153,7 @@ class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
     def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
                  allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None):
-        if scan_count not in (50, 600): raise ValueError('Invalid finite scan count')
+        if scan_count not in (50, 600, 9000): raise ValueError('Invalid finite scan count')
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
         self.max_keyframe_scans = max_keyframe_scans

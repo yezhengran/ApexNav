@@ -24,21 +24,23 @@ from .sensor_geometry import read_snapshot
 URG_BINARY = ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture'
 URG_SHA256 = '57b7be5564760e13f4acf7210fd597bb81f784745b69f2de7d034054b9846b94'
 URG_REVOLUTION_BINARY = URG_BINARY.with_name('urg_capture_revolution')
+URG_NAVIGATION_BINARY = URG_BINARY.with_name('urg_capture_navigation')
 URG_SOURCE = Path(__file__).with_name('urg_capture.c')
 
 
 class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
-                 max_keyframe_scans=0, scan_profile='full'):
+                 max_keyframe_scans=0, scan_profile='full', navigation=False):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.output = output
-        self.revolution = revolution
+        self.navigation = navigation
+        self.revolution = revolution or navigation
         self.close_revolution = revolution if close_revolution is None else close_revolution
         self.target = target
-        self.scan_count = 600 if revolution else 50
-        self.camera_seconds = 80 if revolution else 20
+        self.scan_count = 9000 if navigation else 600 if revolution else 50
+        self.camera_seconds = 915 if navigation else 80 if revolution else 20
         self.binary = laser_binary
         self.binary_sha256 = laser_sha256
         self.session_id = uuid.uuid4().hex
@@ -46,7 +48,7 @@ class ProbeSensors:
         self.base_converter = None
         self.scan_profile = scan_profile
         self.laser_mount = None
-        if revolution or scan_profile != 'full':
+        if self.revolution or scan_profile != 'full':
             from .environment_pose import BasePose
             mount = json.loads((Path(__file__).parent/'config/tracer_mini_laser_estimated.json').read_text())
             self.laser_mount = mount
@@ -122,7 +124,7 @@ class ProbeSensors:
         binary = self.binary
         expected = self.binary_sha256
         if binary is None and self.revolution:
-            binary = URG_REVOLUTION_BINARY
+            binary = URG_NAVIGATION_BINARY if self.navigation else URG_REVOLUTION_BINARY
             manifest = json.loads(binary.with_suffix('.json').read_text())
             if manifest['source_sha256'] != hashlib.sha256(URG_SOURCE.read_bytes()).hexdigest():
                 raise RuntimeError('URG source changed since reviewed build')
@@ -139,8 +141,8 @@ class ProbeSensors:
         self.laser_log = (self.output/'laser-stderr.log').open('w')
         self.laser_started_wall = time.time()
         self.laser = subprocess.Popen(['/usr/bin/timeout', '--signal=INT', '--kill-after=2s',
-            '70s' if self.revolution else '15s', str(binary),
-            '--capture-revolution' if self.revolution else '--capture'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            '910s' if self.navigation else '70s' if self.revolution else '15s', str(binary),
+            '--capture-navigation' if self.navigation else '--capture-revolution' if self.revolution else '--capture'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=self.laser_log, start_new_session=True)
         self.laser_worker = threading.Thread(target=self._record_laser, daemon=True)
         self.laser_worker.start()
@@ -188,6 +190,10 @@ class ProbeSensors:
                                     self.latest_pose = copy.deepcopy(converted or stream.records[-1])
                     # After tracking failure keep draining the SAME finite
                     # acquisition so QT/II can finish; never recover the pose.
+            if self.raw:
+                final_row = json.loads(self.raw.splitlines()[-1])
+                if final_row.get('type') == 'summary':
+                    (self.output/'laser-stop.json').write_text(json.dumps(final_row)+'\n')
             if stream.error is None: stream.finish()
             _, summary = validate_laser(self.raw, self.laser_started_wall, time.time(), scan_count=self.scan_count)
             with self.lock: self.laser_summary = summary
@@ -241,7 +247,7 @@ class ProbeSensors:
             self.camera.terminate()
         self._end_process(self.camera, 4, errors, 'camera')
         # Normal completion retains all 50 scans including the stopped tail.
-        self._end_process(self.laser, 65 if self.revolution else 6, errors, 'laser')
+        self._end_process(self.laser, 6 if self.navigation else 65 if self.revolution else 6, errors, 'laser')
         if self.laser_worker is not None: self.laser_worker.join(timeout=1)
         if any(worker is not None and worker.is_alive() for worker in (self.camera_worker, self.laser_worker)):
             errors.append('Sensor worker did not exit')

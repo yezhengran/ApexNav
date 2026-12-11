@@ -379,8 +379,13 @@ void ExplorationFSM::FSMCallback()
         break;
       }
       // Initial action sequence: perform orientation calibration turns
-      if (fd_->init_action_count_ < 1 + 12 + 1 + 12 && !(review_fused_ && active_view_.id)) {
-        if (fd_->init_action_count_ < 1)
+      // A fixed physical camera cannot execute Habitat's pitch actions. Keep
+      // the initial panorama with twenty measured 18-degree base turns instead.
+      const int initial_actions = physical_review_ ? 20 : 26;
+      if (fd_->init_action_count_ < initial_actions && !(review_fused_ && active_view_.id)) {
+        if (physical_review_)
+          fd_->newest_action_ = ACTION::TURN_LEFT;
+        else if (fd_->init_action_count_ < 1)
           fd_->newest_action_ = ACTION::TURN_DOWN;
         else if (fd_->init_action_count_ < 1 + 12)
           fd_->newest_action_ = ACTION::TURN_LEFT;
@@ -388,7 +393,7 @@ void ExplorationFSM::FSMCallback()
           fd_->newest_action_ = ACTION::TURN_UP;
         else
           fd_->newest_action_ = ACTION::TURN_LEFT;
-        RCLCPP_WARN(node_->get_logger(), "Init Mode Process -----> (%d/26)", fd_->init_action_count_);
+        RCLCPP_WARN(node_->get_logger(), "Init Mode Process -----> (%d/%d)", fd_->init_action_count_, initial_actions);
         fd_->init_action_count_++;
         transitState(ROS_STATE::PUB_ACTION, "FSM");
         updateFrontierAndObject();

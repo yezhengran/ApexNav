@@ -136,17 +136,17 @@ class TestUrgCapture(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def capture(self, fault=None, cancel=False, revolution=False):
+    def capture(self, fault=None, cancel=False, revolution=False, navigation=False):
         em = Emulator(fault)
         try:
             env = dict(os.environ, URG_TEST_DEVICE=em.path)
-            p = subprocess.Popen([str(self.binary), '--capture-revolution' if revolution else '--capture'], env=env,
+            p = subprocess.Popen([str(self.binary), '--capture-navigation' if navigation else '--capture-revolution' if revolution else '--capture'], env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             prefix = ''
             if cancel:
                 prefix = p.stdout.readline()+p.stdout.readline()
                 p.send_signal(signal.SIGINT)
-            output, stderr = p.communicate(timeout=12)
+            output, stderr = p.communicate(timeout=90 if navigation else 12)
             records = [json.loads(row) for row in (prefix+output).splitlines()]
             self.assertFalse(stderr)
             self.assertIsNone(em.error)
@@ -220,6 +220,20 @@ class TestUrgCapture(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual(records[-1]['signal'], signal.SIGINT)
         self.assertTrue(records[-1]['sensor_idle'])
+
+    def test_navigation_count_and_cancel_keep_verified_shutdown(self):
+        code, records, commands = self.capture(navigation=True)
+        self.assertEqual(code,0)
+        self.assertEqual(len(records),9002)
+        self.assertEqual(records[-1]['scans'],9000)
+        self.assertTrue(records[-1]['sensor_idle'])
+        self.assertEqual(commands.count(b'MD0044072501000'),1)
+        code, records, commands = self.capture(navigation=True,cancel=True)
+        self.assertNotEqual(code,0)
+        self.assertLess(records[-1]['scans'],9000)
+        self.assertTrue(records[-1]['sensor_idle'])
+        self.assertEqual(records[-1]['signal'],signal.SIGINT)
+        self.assertEqual(commands.count(b'MD0044072501000'),1)
 
     def test_default_and_invalid_cli_open_nothing(self):
         out = subprocess.check_output([str(self.production)], text=True, timeout=2)

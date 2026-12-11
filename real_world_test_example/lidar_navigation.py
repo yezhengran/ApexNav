@@ -15,7 +15,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--record', action='store_true')
     p.add_argument('--output', type=Path)
-    p.add_argument('--scans', type=int, choices=(50, 600), default=50)
+    p.add_argument('--scans', type=int, choices=(50, 600, 9000), default=50)
     p.add_argument('--with-camera', action='store_true')
     args = p.parse_args(argv)
     if not args.record:
@@ -25,9 +25,9 @@ def main(argv=None):
         return 0
     if args.output is None: p.error('--record requires a new --output directory')
     args.output.mkdir(parents=True, exist_ok=False)
-    sensors = ProbeSensors(args.output, revolution=args.scans == 600, close_revolution=False,
+    sensors = ProbeSensors(args.output, revolution=args.scans == 600, navigation=args.scans == 9000, close_revolution=False,
         resolve_small_cycles=True, allow_resolution_fallback=True,
-        max_keyframe_scans=10 if args.scans == 600 else 0, scan_profile='front150')
+        max_keyframe_scans=10 if args.scans >= 600 else 0, scan_profile='front150')
     cancelled = False
     failure = None
     def stop(*_):

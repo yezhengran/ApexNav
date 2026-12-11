@@ -151,7 +151,8 @@ def run(args):
     except Exception as exc:
         error = f'{type(exc).__name__}: {exc}'
     finally:
-        node.destroy_node(); rclpy.shutdown()
+        node.destroy_node()
+        if rclpy.ok(): rclpy.shutdown()
         report = archive.close(error)
     print(json.dumps(report))
     return 0 if report['completed'] else 1

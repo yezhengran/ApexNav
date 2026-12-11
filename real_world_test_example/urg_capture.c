@@ -102,14 +102,15 @@ int main(int argc, char **argv) {
              "\"soft_wall_limit_seconds\":15,\"external_timeout_required\":true}");
         return 0;
     }
-    if (argc != 2 || (strcmp(argv[1], "--capture") && strcmp(argv[1], "--capture-revolution"))) {
-        fputs("Usage: urg_capture [--capture|--capture-revolution]\n", stderr);
+    if (argc != 2 || (strcmp(argv[1], "--capture") && strcmp(argv[1], "--capture-revolution") && strcmp(argv[1], "--capture-navigation"))) {
+        fputs("Usage: urg_capture [--capture|--capture-revolution|--capture-navigation]\n", stderr);
         return 2;
     }
     /* SCIP's two-digit count cannot encode 600. Stream mode is bounded here
      * by count, wall time, alarm AND the caller's external timeout. */
     const int revolution = !strcmp(argv[1], "--capture-revolution");
-    const int scan_count = revolution ? 600 : SCANS;
+    const int navigation = !strcmp(argv[1], "--capture-navigation");
+    const int scan_count = navigation ? 9000 : revolution ? 600 : SCANS;
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction action = {0};
     action.sa_handler = on_signal;
@@ -118,7 +119,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGALRM, &action, NULL);
     sigaction(SIGPIPE, &action, NULL);
-    alarm(revolution ? 70 : 15);
+    alarm(navigation ? 910 : revolution ? 70 : 15);
     double started = now(CLOCK_MONOTONIC);
     const char *error = NULL;
     int lockfd = -1, opened = 0, have_settings = 0, exclusive = 0, captured = 0;
@@ -160,12 +161,12 @@ int main(int argc, char **argv) {
            "\"count\":682,\"scan_period_s\":0.1,\"range_min_m\":0.02,\"range_max_m\":5.6,"
            "\"starts_motion\":false,\"time_is_synchronized\":false}\n",
            urg_step2rad(&urg, first), urg_step2rad(&urg, 1));
-    if (urg_start_measurement(&urg, URG_DISTANCE, revolution ? 0 : SCANS, 0) < 0) {
+    if (urg_start_measurement(&urg, URG_DISTANCE, (revolution || navigation) ? 0 : SCANS, 0) < 0) {
         error = "Scan start failed"; goto finish;
     }
     long previous = -1;
     for (int i = 0; i < scan_count && !interrupted; ++i) {
-        if (now(CLOCK_MONOTONIC) - started > (revolution ? 67 : 12)) { error = "Capture time limit reached"; break; }
+        if (now(CLOCK_MONOTONIC) - started > (navigation ? 907 : revolution ? 67 : 12)) { error = "Capture time limit reached"; break; }
         long sensor_ms = -1;
         unsigned long long sdk_stamp = 0;
         double before = now(CLOCK_MONOTONIC);

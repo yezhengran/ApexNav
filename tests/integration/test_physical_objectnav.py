@@ -74,7 +74,10 @@ class PhysicalObjectNavROS(unittest.TestCase):
     def test_review_inspect_move_receipt_joint_review_roundtrip(self):
         self.exercise(real=False)
 
-    def exercise(self,real):
+    def test_real_fixed_camera_starts_with_base_turn_not_pitch(self):
+        self.exercise(real=True, initial_motion=True)
+
+    def exercise(self,real,initial_motion=False):
         with tempfile.TemporaryDirectory(prefix='apexnav-shared-') as directory:
             root=Path(directory); output=root/'run'
             with (root/'planner.log').open('w+') as planner_log, (root/'child.log').open('w+') as log:
@@ -142,7 +145,19 @@ class PhysicalObjectNavROS(unittest.TestCase):
                             receipt.publish(String(data=json.dumps({k:value[k] for k in ('task_token','request_id','action')}|dict(
                                 status='completed',stopped=True,pose_source='rgbd_lidar',stamp_ns=node.get_clock().now().nanoseconds))))
                         node.create_subscription(String,PREFIX+'action_request',moved,10)
-                    child=subprocess.Popen([sys.executable,'-c',CHILD,str(output)]+([] if real else ['--navigate']),
+                    child_code = CHILD
+                    if initial_motion:
+                        # No target is visible: the actual C++ initial scan must
+                        # issue a base turn. Refuse the synthetic receipt to end
+                        # here without sending any hardware command.
+                        child_code = CHILD.replace("np.array([[.375,.375,.625,.625]]),logits=[.8],phrases=['backpack']",
+                            "np.empty((0,4)),logits=[],phrases=[]")
+                        refused=node.create_publisher(String,PREFIX+'action_receipt',10)
+                        def first_request(msg):
+                            value=json.loads(msg.data);requests.append(value)
+                            refused.publish(String(data=json.dumps(value|dict(status='failed',stopped=True))))
+                        node.create_subscription(String,PREFIX+'action_request',first_request,10)
+                    child=subprocess.Popen([sys.executable,'-c',child_code,str(output)]+([] if real and not initial_motion else ['--navigate']),
                         cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
                     deadline=time.monotonic()+40
                     while child.poll() is None and time.monotonic()<deadline:
@@ -163,6 +178,12 @@ class PhysicalObjectNavROS(unittest.TestCase):
                         rclpy.spin_once(node,timeout_sec=.01)
                         time.sleep(.01)
                     log.flush();log.seek(0)
+                    if initial_motion:
+                        self.assertEqual(child.poll(),1,log.read()[-7000:])
+                        self.assertEqual([r['action'] for r in requests],[2])
+                        self.assertAlmostEqual(requests[0]['yaw_rad'],np.pi/10)
+                        self.assertTrue((output/'error.json').exists())
+                        return
                     self.assertEqual(child.poll(),0,log.read()[-7000:])
                     result=json.loads((output/'result.json').read_text())
                     self.assertFalse(result['step_budget_fallback'])

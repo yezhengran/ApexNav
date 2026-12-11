@@ -27,7 +27,7 @@ LIMIT_S = 20
 def validate_laser(raw, started_wall, ended_wall, *, scan_count=50):
     """Validate complete finite acquisition, not just a successful final line."""
     rows = [json.loads(line) for line in raw.splitlines()]
-    if scan_count not in (50, 600) or len(rows) != scan_count+2:
+    if scan_count not in (50, 600, 9000) or len(rows) != scan_count+2:
         raise ValueError('Expected metadata, bounded scans and summary')
     meta, scans, summary = rows[0], rows[1:-1], rows[-1]
     expected = dict(type='metadata', model='URG-04LX-UG01', frame='laser_unaligned',

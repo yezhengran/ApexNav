@@ -1,0 +1,55 @@
+"""Whole-task budgets and ownership: offline, no devices or external models."""
+import io
+from contextlib import redirect_stdout, redirect_stderr
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from real_world_test_example import navigation_session as session
+from real_world_test_example.action_executor_node import arguments
+from real_world_test_example.probe_sensors import ProbeSensors
+
+
+class NavigationSessionTests(unittest.TestCase):
+    def test_preview_never_starts_children(self):
+        with patch.object(session.subprocess,'Popen') as launch, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(session.main([]),0)
+        launch.assert_not_called()
+        self.assertFalse(json.loads(out.getvalue())['starts_motion'])
+
+    def test_expanded_budget_requires_explicit_profile_and_remains_finite(self):
+        flags=['--max-actions','64','--max-forward-m','6','--max-turn-deg','720','--seconds','840']
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): arguments(flags)
+        self.assertEqual(arguments(['--navigation-session',*flags]).max_actions,64)
+        for key,value in [('--max-actions','65'),('--max-forward-m','6.01'),
+                          ('--max-turn-deg','721'),('--seconds','841'),('--padding','0')]:
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                arguments(['--navigation-session',key,value])
+        self.assertEqual(arguments([]).max_actions,1)
+
+    def test_no_implicit_capture_or_motion_consent(self):
+        for args in [['--execute'],['--ros-child']]:
+            with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):session.arguments(args)
+        with tempfile.TemporaryDirectory() as tmp,patch.object(session.subprocess,'Popen') as launch:
+            probe=ProbeSensors(Path(tmp),navigation=True,close_revolution=False,scan_profile='front150')
+            self.assertEqual(probe.scan_count,9000)
+            self.assertFalse(probe.close_revolution)
+            self.assertTrue(probe.revolution)  # Persistent keyframes, no pose reset per minute.
+        launch.assert_not_called()
+
+    def test_cannot_mismatch_host_container_files(self):
+        self.assertEqual(str(session.container_path(session.ROOT/'outputs/example')),
+                         '/workspace/ApexNav/outputs/example')
+        with self.assertRaises(ValueError):session.container_path(Path('/tmp/unmounted'))
+
+    def test_failed_owned_process_prevents_dependent_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            children=session.Children(Path(tmp))
+            child=children.launch('synthetic',[session.sys.executable,'-c','raise SystemExit(2)'])
+            child.wait(timeout=2)
+            with self.assertRaises(RuntimeError):children.alive(['synthetic'])
+            children.stop('synthetic')
+            self.assertEqual(children.exits['synthetic']['exit_code'],2)
+            self.assertFalse(children.exits['synthetic']['forced'])

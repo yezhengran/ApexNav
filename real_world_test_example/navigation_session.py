@@ -1,0 +1,256 @@
+"""One supervised, finite real ObjectNav task. Default prints a plan only.
+
+Host owns RGB-D/URG; the ROS child owns planner, archive and the single CAN
+executor. No retries, cached goal, simulated pose or replacement semantic score.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=720.,
+              task_seconds=800, executor_seconds=840, sensor_seconds=900,
+              max_linear_m_s=.03, max_angular_rad_s=.1)
+
+
+def arguments(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--execute', action='store_true')
+    p.add_argument('--ros-child', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--cloud-review', action='store_true', help='Requires this task\'s image-upload authorization')
+    p.add_argument('--output', type=Path)
+    p.add_argument('--calibration', type=Path)
+    p.add_argument('--laser-self-mask', type=Path)
+    p.add_argument('--budget-ledger', type=Path)
+    p.add_argument('--overlay', type=Path)
+    p.add_argument('--ffmpeg', type=Path)
+    p.add_argument('--task-token', type=int)
+    p.add_argument('--target', default='盆栽')
+    p.add_argument('--detector-text', default='potted plant')
+    args = p.parse_args(argv)
+    if args.execute and (not args.cloud_review or any(getattr(args, k) is None for k in
+            ('output','calibration','laser_self_mask','budget_ledger','overlay'))):
+        p.error('Execution needs new output, calibration, self-mask, existing task ledger, overlay and cloud-review consent')
+    if args.ros_child and (not args.execute or not args.task_token or args.task_token <= 0):
+        p.error('ROS child needs explicit execution and shared positive token')
+    return args
+
+
+class Children:
+    def __init__(self, output):
+        self.output = output
+        self.items = {}
+        self.exits = {}
+
+    def launch(self, name, command, **kwargs):
+        log = (self.output/(name+'.log')).open('w')
+        proc = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True, **kwargs)
+        self.items[name] = (proc, log)
+        return proc
+
+    def alive(self, names):
+        for name in names:
+            if self.items[name][0].poll() is not None:
+                raise RuntimeError(name+' exited before navigation finished')
+
+    def stop(self, name, timeout=6):
+        if name not in self.items or name in self.exits: return
+        proc, log = self.items[name]
+        forced = False
+        if proc.poll() is None:
+            try: os.killpg(proc.pid, signal.SIGINT)
+            except ProcessLookupError: pass
+            try: proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                forced = True
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                proc.wait(timeout=2)
+        self.exits[name] = dict(exit_code=proc.returncode, forced=forced)
+        log.close()
+
+
+def module(name, *args):
+    return [sys.executable, '-m', 'real_world_test_example.'+name, *map(str,args)]
+
+
+def wait_file(path, children, required, seconds):
+    end = time.monotonic()+seconds
+    while not path.is_file():
+        children.alive(required)
+        if time.monotonic() > end: raise RuntimeError('Startup expired: '+path.name)
+        time.sleep(.05)
+
+
+def read_json(path):
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def ros_run(args):
+    import numpy as np
+    root = args.output
+    output = root/'ros'; output.mkdir(exist_ok=True)
+    children = Children(output)
+    started = time.monotonic(); error = None
+    sensors = root/'sensors'
+    with np.load(sensors/'frames/0000.npz', allow_pickle=False) as frame:
+        k = frame['intrinsic'].reshape(3,3)
+    try:
+        children.launch('archive', module('map_archive','--run','--output',root/'maps','--seconds',870))
+        children.launch('laser-bridge', module('lidar_mapping_node','--run','--sensor-directory',sensors,'--seconds',865))
+        children.launch('camera-bridge', module('sensor_node','--run','--camera-only',
+            '--environment-pose',sensors/'environment-pose.json','--calibration',args.calibration,
+            '--allow-diagnostic-calibration','--output',root/'camera-bridge','--seconds',865))
+        # Check idle command processes before starting our own planner.
+        children.launch('executor', module('action_executor_node','--execute','--navigation-session',
+            '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
+            '--collision-source','lidar-plane','--scan-profile','front150',
+            '--laser-self-mask',args.laser_self_mask,'--initial-clearance-m',.4,'--padding',.08,
+            '--max-actions',LIMITS['max_actions'],'--max-forward-m',LIMITS['max_forward_m'],
+            '--max-turn-deg',LIMITS['max_turn_deg'],'--seconds',LIMITS['executor_seconds']))
+        wait_file(root/'executor/ready.json', children, ['executor','laser-bridge','camera-bridge'], 10)
+        children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+            f'fx_:={k[0,0]}',f'fy_:={k[1,1]}',f'cx_:={k[0,2]}',f'cy_:={k[1,2]}'])
+        task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
+            '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
+            '--task-token',args.task_token,'--budget-ledger',args.budget_ledger,'--budget-cny',1,
+            '--task-timeout',LIMITS['task_seconds'],'--output',root/'objectnav'))
+        while task.poll() is None:
+            # The semantic node writes its result before broadcasting STOP;
+            # executor shutdown may finish before that node exits DDS.
+            if children.items['executor'][0].poll() is not None and (root/'objectnav/result.json').is_file():
+                task.wait(timeout=3)
+                break
+            children.alive(['executor','planner','laser-bridge','camera-bridge','archive'])
+            if time.monotonic()-started > 850: raise RuntimeError('Whole-task deadline')
+            time.sleep(.1)
+        if task.returncode: raise RuntimeError('ObjectNav ended with an error; see objectnav.log')
+    except (Exception, KeyboardInterrupt) as exc:
+        error = f'{type(exc).__name__}: {exc}'
+    finally:
+        # Stop the semantic producer, then CAN, before releasing any sensors.
+        for name in ('objectnav','executor','planner','camera-bridge','laser-bridge','archive'):
+            children.stop(name)
+        executor = read_json(root/'executor/summary.json') or {}
+        planner = read_json(root/'objectnav/result.json') or {}
+        report = dict(error=error, seconds=time.monotonic()-started, children=children.exits,
+            planner_reported_arrival=planner.get('planner_result')==4,
+            stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
+            physical_arrival_requires_observation=True, limits=LIMITS)
+        (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
+    print(json.dumps(report), flush=True)
+    return 0 if error is None else 1
+
+
+def container_path(path):
+    return Path('/workspace/ApexNav')/path.resolve().relative_to(ROOT)
+
+
+def host_run(args):
+    import fcntl
+    # Host lock complements the container's CAN lock and stays held through cleanup.
+    lock = Path('/tmp/apexnav-navigation-session.lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for key in ('output','calibration','laser_self_mask','budget_ledger','overlay'):
+        setattr(args,key,getattr(args,key).resolve())
+    for path in (args.output,args.calibration,args.laser_self_mask,args.budget_ledger,args.overlay):
+        container_path(path)  # Refuse paths that cannot be the same bind-mounted file.
+    args.output.mkdir(parents=True,exist_ok=False)
+    children = Children(args.output); started = time.monotonic(); error = None
+    token = args.task_token or time.time_ns()
+    files = [*list((ROOT/'real_world_test_example').glob('*.py')),
+        ROOT/'real_world_test_example/urg_capture.c',
+        ROOT/'src/planner/exploration_manager/src/exploration_fsm.cpp',
+        ROOT/'src/planner/exploration_manager/launch/objectnav_physical.launch.py',
+        args.calibration,args.laser_self_mask,args.overlay,
+        args.overlay.parent/'exploration_manager/lib/exploration_manager/exploration_node',
+        ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture_navigation.json']
+    source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
+        sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+        limits=LIMITS, task_token=token, target=args.target, scan_profile='front150',
+        cloud_review=True, budget_ledger=str(args.budget_ledger), shared_objectnav=True)
+    (args.output/'source.json').write_text(json.dumps(source,ensure_ascii=False,indent=2)+'\n')
+    old = {}
+    def interrupted(*_): raise KeyboardInterrupt()
+    try:
+        for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,interrupted)
+        sensors = children.launch('sensors', module('lidar_navigation','--record','--scans',9000,
+            '--with-camera','--output',args.output/'sensors'))
+        wait_file(args.output/'sensors/frames/0000.npz',children,['sensors'],8)
+        wait_file(args.output/'sensors/laser-scan.json',children,['sensors'],5)
+        child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            '--target',args.target,'--detector-text',args.detector_text]
+        for flag in ('output','calibration','laser-self-mask','budget-ledger','overlay'):
+            child_args.extend(['--'+flag,str(container_path(getattr(args,flag.replace('-','_'))))])
+        command = ('source /opt/ros/jazzy/setup.bash && source '+shlex.quote(str(container_path(args.overlay)))+
+            ' && cd /workspace/ApexNav && export ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-navigation-session'
+            ' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1'
+            ' APEXNAV_GDINO_URL=http://127.0.0.1:12181/gdino APEXNAV_SAM_URL=http://127.0.0.1:12183/mobile_sam'
+            ' APEXNAV_BLIP2_URL=http://127.0.0.1:12182/blip2itm'
+            ' && exec /opt/apexnav_venv/bin/python -m real_world_test_example.navigation_session '+shlex.join(child_args))
+        ros = children.launch('ros', ['docker','exec','apexnav-jazzy-egl','/usr/bin/timeout',
+            '--signal=INT','--kill-after=20s','880s','bash','-lc',command])
+        while ros.poll() is None:
+            children.alive(['sensors'])
+            if time.monotonic()-started > 910: raise RuntimeError('Host session deadline')
+            time.sleep(.1)
+        if ros.returncode: raise RuntimeError('ROS task failed; see ros/summary.json')
+    except (Exception, KeyboardInterrupt) as exc:
+        error = f'{type(exc).__name__}: {exc}'
+    finally:
+        # A docker CLI signal alone cannot stop its exec process. Ask the owned
+        # in-container process group via a PID file if it has not exited yet.
+        if 'ros' in children.items and children.items['ros'][0].poll() is None:
+            pid_file = container_path(args.output/'ros/owner.json')
+            script = ('import json,os,signal,sys; from pathlib import Path; p=Path(sys.argv[1]); '
+                'v=json.loads(p.read_text()) if p.is_file() else {}; '
+                'assert not v or v.get("task_token")==int(sys.argv[2]); '
+                'os.kill(v["pid"],signal.SIGINT) if v else None')
+            try:
+                subprocess.run(['docker','exec','apexnav-jazzy-egl','/opt/apexnav_venv/bin/python',
+                    '-c',script,str(pid_file),str(token)],timeout=5,check=False)
+                children.items['ros'][0].wait(timeout=20)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                error = (error or '')+'; container cleanup: '+str(exc)
+        children.stop('ros',timeout=2)
+        children.stop('sensors',timeout=12)
+        report = dict(error=error, seconds=time.monotonic()-started, children=children.exits,
+            ros=read_json(args.output/'ros/summary.json'),
+            laser_stop=read_json(args.output/'sensors/laser-stop.json'))
+        (args.output/'session.json').write_text(json.dumps(report,indent=2)+'\n')
+        for sig, handler in old.items(): signal.signal(sig,handler)
+        lock.close()
+    if args.ffmpeg and (args.output/'sensors/frames/0000.npz').exists():
+        with (args.output/'export.log').open('w') as log:
+            subprocess.run(module('recording_export','--source',args.output/'sensors',
+                '--output',args.output/'view','--ffmpeg',args.ffmpeg),stdout=log,stderr=log,timeout=300)
+    print(json.dumps(report),flush=True)
+    return 0 if error is None else 1
+
+
+def main(argv=None):
+    args = arguments(argv)
+    if not args.execute:
+        print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=LIMITS,
+            workflow='shared ObjectNav FSM, laser mapping/localization, RGB-D target perception',
+            retains=['RGB-D frames/video','occupancy snapshots','trajectory','decisions','CAN receipts']),ensure_ascii=False))
+        return 0
+    if args.ros_child:
+        # Host cleanup addresses this one coordinator; it owns all child groups.
+        (args.output/'ros').mkdir(exist_ok=True)
+        (args.output/'ros/owner.json').write_text(json.dumps(dict(pid=os.getpid(),task_token=args.task_token)))
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            signal.signal(sig,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+        return ros_run(args)
+    return host_run(args)
+
+
+if __name__ == '__main__': raise SystemExit(main())
