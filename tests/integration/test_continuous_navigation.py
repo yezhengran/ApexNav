@@ -30,6 +30,16 @@ STREAM_CHILD=DISCRETE_CHILD.replace("return pose(x=io.x,y=.05*deviation,angle=6*
     "return pose(x=io.x,sequence=int(time.monotonic()*10),mono=time.monotonic())")
 STREAM_CHILD=STREAM_CHILD.replace("'--calibration','synthetic','--output'", "'--continuous','--navigation-session','--max-forward-m','1','--max-turn-deg','360','--calibration','synthetic','--output'")
 
+STREAM_CHILD=STREAM_CHILD.replace("    def check(self,pose,cmd):", """    def checked_continuous_command(self,pose,cmd):
+        from real_world_test_example.action_execution import CollisionBlocked
+        if sys.argv[2] in ('recover','persistent'):
+            if not hasattr(self,'blocked_start'):self.blocked_start=time.monotonic()
+            if sys.argv[2]=='persistent' or time.monotonic()-self.blocked_start<.5:
+                raise CollisionBlocked('synthetic geometric blockage')
+        self.check(pose,cmd)
+        return cmd
+    def check(self,pose,cmd):""")
+
 
 class ContinuousNavigationROS(unittest.TestCase):
     def test_real_shared_fsm_accepts_moving_observation_without_rewinding_laser_pose(self):
@@ -46,6 +56,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                 odom_pub=node.create_publisher(Odometry,'/localization/odom',10)
                 trigger=node.create_publisher(PoseStamped,'/move_base_simple/goal',10)
                 pause=node.create_publisher(Bool,PREFIX+'perception_pause',10)
+                status_pub=node.create_publisher(ContinuousStatus,PREFIX+'continuous_status',1)
                 routes=[];actions=[];markers=[]
                 node.create_subscription(ContinuousRoute,PREFIX+'route',routes.append,10)
                 node.create_subscription(Int32,PREFIX+'plan_action',actions.append,10)
@@ -69,8 +80,10 @@ class ContinuousNavigationROS(unittest.TestCase):
                     while time.monotonic()<until:rclpy.spin_once(node,timeout_sec=.01)
                 spin(1.)
                 f=NavigationObservation(episode_token=42,itm_score=.4,confidence_threshold=.45)
+                f.detections.episode_token=42
                 f.depth=CvBridge().cv2_to_imgmsg(np.full((128,128),20000,np.uint16),'16UC1')
                 f.depth.header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world')
+                f.detections.header=copy.deepcopy(f.depth.header)
                 for p in (f.camera_pose,f.robot_pose):p.header=copy.deepcopy(f.depth.header);p.pose.pose.orientation.w=1.
                 f.camera_pose.pose.pose.position.z=.76
                 def apply():
@@ -82,11 +95,12 @@ class ContinuousNavigationROS(unittest.TestCase):
                 scan_routes=[r for r in routes if r.mode==2]
                 self.assertTrue(scan_routes)
                 first=scan_routes[-1]
+                self.assertEqual(first.episode_token,42)
                 for i in range(1,11):
                     state.update(x=.02*i,yaw=.04*i);spin(.1)
                 # Semantic inference returns its old exposure, while live pose
                 # has advanced 20 cm / 23 degrees. This must not rewind odometry.
-                f.observation_id=1;apply();spin(.3)
+                f.observation_id=f.detections.observation_id=1;apply();spin(.3)
                 bodies=[m for m in markers if m.ns=='robot_position']
                 self.assertAlmostEqual(bodies[-1].pose.position.x,.2)
                 self.assertAlmostEqual(bodies[-1].pose.orientation.z,math.sin(.2))
@@ -96,6 +110,24 @@ class ContinuousNavigationROS(unittest.TestCase):
                 pause.publish(Bool(data=False));spin(.7)
                 self.assertEqual(routes[-1].mode,2)
                 self.assertAlmostEqual(routes[-1].rotation,2*math.pi-.4,delta=.02)
+                until=time.monotonic()+3.
+                while not status_pub.get_subscription_count() and time.monotonic()<until:spin(.02)
+                self.assertGreater(status_pub.get_subscription_count(),0)
+                blocked=ContinuousStatus(header=copy.deepcopy(routes[-1].header),episode_token=42,
+                    route_id=routes[-1].route_id,blocked=True,reason='synthetic table leg')
+                for _ in range(5):
+                    blocked.header.stamp=node.get_clock().now().to_msg()
+                    status_pub.publish(blocked);spin(.1)
+                self.assertEqual(routes[-1].mode,2)
+                self.assertLess(routes[-1].rotation,0.,repr([(r.route_id,r.episode_token,r.reason,r.rotation) for r in routes[-8:]]))
+                # A little residual left motion after reversing must not make
+                # a resumed right panorama exceed the single-turn limit.
+                state['yaw'] += .01;spin(.15)
+                pause.publish(Bool(data=True));spin(.3)
+                pause.publish(Bool(data=False));spin(.7)
+                self.assertEqual(routes[-1].mode,2)
+                self.assertLess(routes[-1].rotation,0.)
+                self.assertLessEqual(abs(routes[-1].rotation),2*math.pi)
                 state['publish']=False;spin(.7)
                 self.assertEqual(routes[-1].mode,0)
                 self.assertEqual(routes[-1].reason,'waiting_for_fresh_laser')
@@ -120,7 +152,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                         rclpy.spin_once(node,timeout_sec=.02)
                     self.assertTrue((run/'ready.json').exists())
                     start=time.monotonic();last=0.
-                    while child.poll() is None and time.monotonic()-start<6:
+                    while child.poll() is None and time.monotonic()-start<(13 if fault=='persistent' else 6):
                         elapsed=time.monotonic()-start
                         if elapsed-last>.08:
                             last=elapsed;stamp=node.get_clock().now()
@@ -129,7 +161,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     episode_token=42,route_id=1+int(elapsed/.5),mode=1,
                                     points=[Point(x=0.,y=0.),Point(x=1.,y=0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
-                        if fault=='ok' and elapsed>2.5:stop.publish(Empty())
+                        if fault in ('ok','recover') and elapsed>3.:stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -137,19 +169,24 @@ class ContinuousNavigationROS(unittest.TestCase):
                     events=json.loads((run/'can-events.json').read_text())
                     self.assertEqual(events[-1]['v'],0.)
                     self.assertTrue(report['final_stop']['stationary_feedback_verified'])
-                    if fault=='ok':
+                    if fault in ('ok','recover'):
                         self.assertTrue(report['completed'],detail)
                         moving=[i for i,e in enumerate(events) if e['v']>0]
                         self.assertGreater(len(moving),50)
                         self.assertTrue(all(e['v']>0 for e in events[moving[0]:moving[-1]+1]))
                         self.assertGreater(report['continuous_metrics']['distance_m'],.03)
+                        if fault=='recover':self.assertTrue(any(s.blocked for s in statuses))
                     else:
                         self.assertIn('error',report,detail)
                         if fault=='obstacle':self.assertTrue(all(e['v']==0 for e in events))
+                        elif fault=='persistent':self.assertIn('10 s of replanning',report['error'])
                         else:self.assertIn('Stale',report['error'])
         finally:
             if child is not None and child.poll() is None:child.terminate();child.wait(timeout=4)
             node.destroy_node();rclpy.shutdown()
+
+    def test_stream_geometric_block_recovers_without_ending_task(self):self.stream('recover')
+    def test_stream_persistent_block_is_bounded(self):self.stream('persistent')
 
     def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
     def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')

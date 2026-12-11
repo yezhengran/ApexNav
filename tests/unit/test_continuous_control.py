@@ -15,14 +15,14 @@ def route(mode=1, identifier=1):
 
 
 class ContinuousControlTests(unittest.TestCase):
-    def run_motion(self, mode, steps, replan=False):
-        p=pose(); f=Follower(42,p,100.); r=route(mode); commands=[]
+    def run_motion(self, mode, steps, replan=False, rotation=2*math.pi):
+        p=pose(); f=Follower(42,p,100.); r=route(mode); r['rotation']=rotation; commands=[]
         for i in range(1, steps+1):
             now=100+i*.02; ns=int(now*1e9)
             p.update(sequence=i+1,receive_monotonic_s=now)
             if replan and i%25==0:r['id']+=1
             r['stamp_ns']=ns
-            v,w=f.command(r,p,now,ns,ns);commands.append((v,w))
+            v,w=f.command(r,p,now,ns,ns);f.accept_command((v,w),now);commands.append((v,w))
             p['xy_m'][0]+=v/1000*.02*math.cos(p['yaw_rad'])
             p['xy_m'][1]+=v/1000*.02*math.sin(p['yaw_rad'])
             p['yaw_rad']+=w/1000*.02
@@ -42,6 +42,21 @@ class ContinuousControlTests(unittest.TestCase):
         moving=[i for i,c in enumerate(commands) if c!=(0,0)]
         self.assertTrue(all(commands[i]!=(0,0) for i in range(moving[0],moving[-1])))
         self.assertEqual(commands[-1],(0,0))
+
+    def test_reverse_panorama_uses_measured_negative_rotation(self):
+        f,p,commands=self.run_motion(2,3600,rotation=-2*math.pi)
+        self.assertTrue(f.reached)
+        self.assertAlmostEqual(p['yaw_rad'],-2*math.pi,delta=.025)
+        self.assertTrue(all(w<=0 for v,w in commands))
+
+    def test_stationary_jitter_is_retained_raw_but_not_charged_as_motion(self):
+        f=Follower(42,pose(),100);r=route(0)
+        for i in range(1,101):
+            now=100+.02*i;ns=int(now*1e9);r['stamp_ns']=ns
+            p=pose(x=.004*(-1)**i,sequence=i+1,mono=now)
+            cmd=f.command(r,p,now,ns,ns);f.accept_command(cmd,now)
+        self.assertEqual(f.distance,0.)
+        self.assertGreater(f.raw_distance,.5)
 
     def test_hold_is_immediate_and_new_route_resumes_with_ramp(self):
         f,p,_=self.run_motion(1,30)
@@ -78,6 +93,7 @@ class ContinuousControlTests(unittest.TestCase):
 
     def test_time_and_distance_budgets_are_measured_independently_of_replans(self):
         f=Follower(42,pose(),100,distance_limit=.05)
+        f.last_command_time=100.
         r=route();r['stamp_ns']=100_020_000_000
         with self.assertRaises(StopProbe):
             f.command(r,pose(x=.06,sequence=2,mono=100.02),100.02,r['stamp_ns'],r['stamp_ns'])

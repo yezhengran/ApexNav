@@ -42,6 +42,8 @@ class Follower:
         self.previous_tick = self.progress_time = now
         self.progress_pose = deepcopy(pose)
         self.distance = self.turn = self.command_distance = self.command_turn = 0.
+        self.raw_distance = self.raw_turn = 0.
+        self.last_command_time = -math.inf
         self.distance_limit, self.turn_limit = distance_limit, turn_limit
         self.previous_command = (0., 0.)
         self.route_id, self.route_signature, self.scan_target = -1, None, None
@@ -63,8 +65,11 @@ class Follower:
             delta = relative_motion(self.previous_pose, pose)
             if delta['drive_axle_displacement_m'] > .12 or abs(delta['yaw_rad']) > math.radians(10):
                 raise StopProbe('Environmental pose jumped')
-            self.distance += delta['drive_axle_displacement_m']
-            self.turn += abs(delta['yaw_rad'])
+            self.raw_distance += delta['drive_axle_displacement_m']
+            self.raw_turn += abs(delta['yaw_rad'])
+            if now-self.last_command_time <= .5:
+                self.distance += delta['drive_axle_displacement_m']
+                self.turn += abs(delta['yaw_rad'])
             self.previous_pose = deepcopy(pose)
         self.command_distance += abs(self.previous_command[0])*dt
         self.command_turn += abs(self.previous_command[1])*dt
@@ -86,7 +91,7 @@ class Follower:
         if route['id'] != self.route_id:
             self.route_id, self.route_signature = route['id'], signature
             if route['mode'] == 2:
-                if not 0 < route['rotation'] <= 2*math.pi: raise StopProbe('Invalid scan angle')
+                if not 0 < abs(route['rotation']) <= 2*math.pi: raise StopProbe('Invalid scan angle')
                 self.scan_target = pose['yaw_rad']+route['rotation']
             self.reached = False
         mode = route['mode']
@@ -106,8 +111,9 @@ class Follower:
                 v = min(.03, max(.008, remaining*.2))*max(0., math.cos(error))
         elif mode == 2:
             error = self.scan_target-pose['yaw_rad']
-            if error < -.08: raise StopProbe('Scan overshoot')
-            self.reached = error <= .015
+            signed_error = error*(1 if route['rotation'] > 0 else -1)
+            if signed_error < -.08: raise StopProbe('Scan overshoot')
+            self.reached = signed_error <= .015
         else:
             error = wrap(route['heading']-pose['yaw_rad'])
             self.reached = abs(error) <= .04
@@ -125,8 +131,13 @@ class Follower:
             self.progress_pose, self.progress_time = deepcopy(pose), now
         elif now-self.progress_time > 3.:
             raise StopProbe('No environmental motion progress')
-        self.previous_command = (v, w)
-        return round(v*1000), round(w*1000)
+        command = (round(v*1000), round(w*1000))
+        return command
+
+    def accept_command(self, command, now):
+        self.previous_command = tuple(value/1000 for value in command)
+        if command != (0, 0): self.last_command_time = now
+        else: self.progress_pose, self.progress_time = deepcopy(self.previous_pose), now
 
 
 class InferenceSlot:

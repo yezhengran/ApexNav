@@ -5,3 +5,5 @@ bool stopped
 bool reached
 float64 distance_m
 float64 turn_rad
+bool blocked
+string reason

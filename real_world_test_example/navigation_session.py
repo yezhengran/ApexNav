@@ -113,6 +113,7 @@ def ros_run(args):
     output = root/'ros'; output.mkdir(exist_ok=True)
     children = Children(output)
     started = time.monotonic(); error = None
+    inflation = None
     sensors = root/'sensors'
     with np.load(sensors/'frames/0000.npz', allow_pickle=False) as frame:
         k = frame['intrinsic'].reshape(3,3)
@@ -132,8 +133,11 @@ def ros_run(args):
             '--max-actions',LIMITS['max_actions'],'--max-forward-m',LIMITS['max_forward_m'],
             '--max-turn-deg',LIMITS['max_turn_deg'],'--seconds',LIMITS['executor_seconds']))
         wait_file(root/'executor/ready.json', children, ['executor','laser-bridge','camera-bridge'], 10)
+        from .laser_self_mask import LaserSelfMask
+        mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
+        inflation=max(mask.left_extent_m,mask.right_extent_m)+.08 if args.control_mode=='continuous' else .35
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
-            f'continuous:={str(args.control_mode == "continuous").lower()}',f'fx_:={k[0,0]}',f'fy_:={k[1,1]}',f'cx_:={k[0,2]}',f'cy_:={k[1,2]}'])
+            f'planning_inflation:={inflation}',f'continuous:={str(args.control_mode == "continuous").lower()}',f'fx_:={k[0,0]}',f'fy_:={k[1,1]}',f'cx_:={k[0,2]}',f'cy_:={k[1,2]}'])
         task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
             *(['--continuous'] if args.control_mode == 'continuous' else []),
             '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
@@ -161,6 +165,7 @@ def ros_run(args):
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
+            planning_inflation_m=inflation,
             **tolerance_config(args.tolerance_profile))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report), flush=True)

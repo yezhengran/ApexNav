@@ -27,6 +27,7 @@
 #include <exploration_manager/active_view.h>
 #include <plan_env/msg/review_evidence.hpp>
 #include <plan_env/msg/continuous_route.hpp>
+#include <plan_env/msg/continuous_status.hpp>
 #include <plan_env/msg/scored_review_result.hpp>
 #include <plan_env/msg/candidate_comparison.hpp>
 #include <plan_env/srv/apply_observation.hpp>
@@ -143,7 +144,10 @@ private:
   int review_late_step_ = 350, review_step_ = 0, review_pending_id_ = -1, review_episode_ = 0;
   bool physical_review_ = false;
   bool continuous_ = false, continuous_scan_started_ = false;
-  bool continuous_paused_ = false;
+  bool continuous_paused_ = false, continuous_scan_done_ = false;
+  int continuous_scan_direction_ = 1;
+  uint64_t continuous_blocked_route_ = 0;
+  rclcpp::Subscription<plan_env::msg::ContinuousStatus>::SharedPtr continuous_status_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr continuous_pause_sub_;
   bool continuous_face_ = false, continuous_sample_pending_ = false;
   double continuous_heading_ = 0, continuous_scan_yaw_ = 0;

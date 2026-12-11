@@ -380,3 +380,10 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 /opt/apexnav_venv/bin/python -m unittest \
   tests.integration.test_continuous_navigation tests.integration.test_physical_objectnav -v
 ```
+
+连续模式余量/恢复更新：97项相关unit、17项ROS集成检查通过；C++与消息重建至
+`outputs/build/tracer-continuous-clearance-20261211/install/setup.bash`。
+`test_continuous_clearance`检查减速区、完整外廓停车、未知/过期数据拒绝；
+`test_continuous_control`新增反向全景与静止抖动记账；`test_continuous_navigation`
+新增短暂阻挡恢复、10秒持续阻挡结束、实际C++反向全景及暂停恢复检查。
+以上使用合成CAN/雷达，另以已保存实测数据离线回放，不启动新实机实验。

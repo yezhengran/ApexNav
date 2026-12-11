@@ -161,6 +161,28 @@ class ActionSensors:
             scene = self.scene
         return scene.check(pose, command, time.time())
 
+    def checked_continuous_command(self, pose, command):
+        # The normal 8 cm margin is a comfort band. The continuous recovery
+        # profile still requires all observed cells under the full installed
+        # footprint plus 4 cm mounting margin; unknown space remains blocked.
+        from .action_execution import CollisionBlocked
+        with self.lock:
+            if self.error: raise StopProbe(self.error)
+            scene = self.scene
+        if self.collision_source != 'lidar-plane' or self.scan_profile != 'front150':
+            raise StopProbe('Continuous clearance requires front150 laser plane')
+        try:
+            scene.check(pose, command, time.time())
+            return command
+        except CollisionBlocked:
+            # Check the command we will actually send, including its shorter
+            # swept arc. A fast proposed command need not force a full stop.
+            slow = (min(command[0], 15), max(-50, min(50, command[1])))
+            hard = copy.copy(scene)
+            hard.padding = .04
+            hard.check(pose, slow, time.time())
+            return slow
+
     def close(self):
         self.quit.set()
         if self.worker is not None: self.worker.join(timeout=1.)

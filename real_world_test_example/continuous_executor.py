@@ -3,7 +3,7 @@ import json
 import math
 import time
 
-from .action_execution import StopProbe
+from .action_execution import StopProbe, CollisionBlocked
 from .action_executor_node import CommandWatchdog
 from .continuous_control import Follower
 from .environment_pose import relative_motion
@@ -39,6 +39,8 @@ def run_stream(node, args, io, sensors, cancelled):
     watchdog = CommandWatchdog(io)
     watchdog.start()
     zero_since = time.monotonic(); zero_pose = sensors.pose(); published = 0.
+    blocked_since = clear_since = None
+    last_block = None
     try:
         with (args.output/'continuous.jsonl').open('w') as log:
             while not cancelled():
@@ -48,15 +50,29 @@ def run_stream(node, args, io, sensors, cancelled):
                 io.feedback.check(time.monotonic(), commanded=True)
                 pose = sensors.pose()
                 command = follower.command(state['route'], pose, time.monotonic(), time.time_ns(), state['heartbeat'])
+                if state['route'] is not None and state['route']['mode'] == 0:
+                    blocked_since = clear_since = last_block = None
                 if command != (0, 0):
                     if node.count_publishers('/real_world/objectnav/route') != 1:
                         raise StopProbe('Expected exactly one continuous planner')
                     if node.count_publishers('/real_world/objectnav/heartbeat') != 1:
                         raise StopProbe('Expected exactly one semantic transport')
-                    sensors.check(pose, command)
-                    zero_since = None
-                elif zero_since is None:
+                    try:
+                        command = sensors.checked_continuous_command(pose, command)
+                        clear_since = tick if clear_since is None else clear_since
+                        if tick-clear_since > .5: blocked_since = None
+                        last_block = None
+                    except CollisionBlocked as exc:
+                        command = (0, 0)
+                        blocked_since = tick if blocked_since is None else blocked_since
+                        clear_since = None
+                        last_block = str(exc)
+                    if command != (0, 0): zero_since = None
+                follower.accept_command(command, tick)
+                if command == (0, 0) and zero_since is None:
                     zero_since, zero_pose = tick, dict(pose)
+                if blocked_since is not None and tick-blocked_since > 10.:
+                    raise StopProbe('No collision-free route after 10 s of replanning: '+str(last_block))
                 io.feedback.turning = command[0] == 0 and command[1] != 0
                 if cancelled(): break
                 watchdog.send(*command)
@@ -72,18 +88,26 @@ def run_stream(node, args, io, sensors, cancelled):
                     published = tick
                     status = ContinuousStatus(episode_token=args.task_token,
                         route_id=max(0, follower.route_id), stopped=stopped, reached=follower.reached,
-                        distance_m=follower.distance, turn_rad=follower.turn)
+                        distance_m=follower.distance, turn_rad=follower.turn,
+                        blocked=last_block is not None, reason=last_block or '')
                     status.header.stamp = node.get_clock().now().to_msg(); status.header.frame_id = 'world'
                     pub.publish(status)
                     log.write(json.dumps(dict(stamp_ns=time.time_ns(), route_id=follower.route_id,
                         xy_m=pose['xy_m'], yaw_rad=pose['yaw_rad'], source='lidar',
                         command_mm_mrad_s=command, stopped=stopped,
-                        distance_m=follower.distance, turn_rad=follower.turn))+'\n')
+                        distance_m=follower.distance, turn_rad=follower.turn,
+                        raw_pose_path_length_m=follower.raw_distance,
+                        blocked=last_block is not None, reason=last_block or ''))+'\n')
                     log.flush()
                 time.sleep(max(0., .02-(time.monotonic()-tick)))
     finally:
         watchdog.trip('Continuous stream ended')
         watchdog.close()
+        (args.output/'continuous-metrics.json').write_text(json.dumps(dict(
+            distance_m=follower.distance, turn_deg=math.degrees(follower.turn),
+            raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
+            command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
+            blocked_reason=last_block), indent=2)+'\n')
         node.destroy_subscription(route_sub); node.destroy_subscription(heartbeat_sub)
     return dict(distance_m=follower.distance, turn_deg=math.degrees(follower.turn),
         command_distance_m=follower.command_distance, command_turn_deg=math.degrees(follower.command_turn))

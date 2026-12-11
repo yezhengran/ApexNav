@@ -1,0 +1,38 @@
+"""Comfort versus hard envelope, using the actual installed side extents."""
+import threading
+import unittest
+from unittest.mock import patch
+from real_world_test_example.action_execution import LaserPlane, CollisionBlocked, StopProbe
+from real_world_test_example.action_sensors import ActionSensors
+
+
+class ContinuousClearanceTests(unittest.TestCase):
+    def fixture(self):
+        sensors=object.__new__(ActionSensors)
+        sensors.lock=threading.Lock();sensors.error=None
+        sensors.collision_source='lidar-plane';sensors.scan_profile='front150'
+        sensors.scene=LaserPlane(padding=.08,left_extent=.435,right_extent=.365)
+        sensors.scene.scan_stamp=100.
+        sensors.scene.free={(x,y) for x in range(-30,31) for y in range(-30,31)}
+        return sensors,dict(xy_m=[0.,0.],yaw_rad=0.)
+
+    def test_comfort_band_slows_but_does_not_erase_obstacle(self):
+        s,p=self.fixture();s.scene.obstacles={(0,10)}
+        with patch('real_world_test_example.action_sensors.time.time',return_value=100.1):
+            self.assertEqual(s.checked_continuous_command(p,(20,0)),(15,0))
+        self.assertEqual(s.scene.obstacles,{(0,10)})
+        self.assertEqual(s.scene.padding,.08)
+
+    def test_actual_body_and_mounting_margin_still_block_motion(self):
+        for cell in ((0,8),(0,9),(4,0)):
+            s,p=self.fixture();s.scene.obstacles={cell}
+            with self.subTest(cell=cell),patch('real_world_test_example.action_sensors.time.time',return_value=100.1):
+                with self.assertRaises(CollisionBlocked):s.checked_continuous_command(p,(20,0))
+
+    def test_unknown_and_stale_are_not_free_space(self):
+        s,p=self.fixture();s.scene.free=set()
+        with patch('real_world_test_example.action_sensors.time.time',return_value=100.1):
+            with self.assertRaises(CollisionBlocked):s.checked_continuous_command(p,(20,0))
+        with patch('real_world_test_example.action_sensors.time.time',return_value=100.3):
+            with self.assertRaises(StopProbe) as got:s.checked_continuous_command(p,(20,0))
+            self.assertNotIsInstance(got.exception,CollisionBlocked)

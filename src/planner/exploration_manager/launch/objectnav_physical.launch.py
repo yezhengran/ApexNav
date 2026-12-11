@@ -28,6 +28,7 @@ def generate_launch_description():
     depth_topic_arg = DeclareLaunchArgument('depth_topic_', default_value='/real_world/normalized_depth')
     occupancy_source_arg = DeclareLaunchArgument('occupancy_source', default_value='laser_front150',
         choices=['laser_front150', 'depth'])
+    inflation_arg = DeclareLaunchArgument('planning_inflation', default_value='0.35')
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     cx_arg = DeclareLaunchArgument('cx_')
     cy_arg = DeclareLaunchArgument('cy_')
@@ -132,6 +133,7 @@ def generate_launch_description():
                 'astar.resolution_astar': 0.1,
             },
             os.path.join(exploration_manager_share, 'config', 'tracer_mini.yaml'),
+            {'sdf_map.obstacles_inflation': ParameterValue(LaunchConfiguration('planning_inflation'),value_type=float)},
         ],
         remappings=[
             ('/habitat/apply_observation', '/real_world/objectnav/apply_observation'),
@@ -168,6 +170,7 @@ def generate_launch_description():
     return LaunchDescription([
         # Arguments
         continuous_arg,
+        inflation_arg,
         map_size_x_arg,
         map_size_y_arg,
         odometry_topic_arg,

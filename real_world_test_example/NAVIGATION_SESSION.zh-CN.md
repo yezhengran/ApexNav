@@ -39,8 +39,20 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
 卡住的逻辑仅在连续分支停用，改由3秒无环境运动进展停止，防止低速下误报卡住。
 
 执行器仍是唯一CAN所有者，保存`executor/continuous.jsonl`中的实际位姿、速度和距离。
-路线/语义心跳超过750ms，位姿失效、碰撞、重复控制源或100ms控制循环失联均停止。
+路线/语义心跳超过750ms，位姿失效、重复控制源或100ms控制循环失联均结束任务。
 正常移动仍限制0.03m/s、原地0.1rad/s、边走边转0.06rad/s。
+
+连续模式把车身及已测外伸设备外的8cm余量作为减速区，进入时限制到0.015m/s、
+0.05rad/s；4cm余量为停车边界，未知区域仍不能穿过。所有障碍保留，不删除桌腿回波。
+触及停车边界先发零速并通知共享规划器重新规划，不立即退出整轮；持续受阻10秒仍
+没有可执行运动则结束。全景左转受阻只尝试一次右转；两侧都受阻就用已有部分地图
+规划，不把部分扫描标记为完成360°。总转角/时长预算不增加。
+规划膨胀半径使用安装掩膜中的最大左右外伸距离加8cm，当前约51.5cm，提前避开
+笔记本支架可能扫到的障碍；执行器仍用矩形完整外廓逐条检查，而非以规划成功代替检查。
+
+累计行程/绝对转角仅计实际非零命令期间及停车后0.5秒，排除长时间静止定位抖动；
+仍完全来自雷达。`continuous-metrics.json`另存未过滤的原始位姿累计量和命令积分，
+便于区分抖动与任务运动，不将这些测量值写成理想值。
 
 ## 固定有限预算
 
@@ -58,14 +70,14 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
 以主机普通账号运行；容器`apexnav-jazzy-egl`使用现有host网络。
 `--output`、安装参数、账本、overlay都必须位于同一仓库bind mount，输出目录不能已存在。
 预先构建`urg_capture_navigation`及其源码/二进制SHA清单，不在启动时临时改代码。
-当前C++独立overlay为`outputs/build/tracer-continuous-20261211/install/setup.bash`，
-继承`tracer-session-20261211`及`tracer-recording-20261211`的真实栅格导出与front150实现。
+当前C++独立overlay为`outputs/build/tracer-continuous-clearance-20261211/install/setup.bash`，
+继承`tracer-continuous-20261211`、`tracer-session-20261211`及`tracer-recording-20261211`。
 
 ```bash
 /usr/bin/python3 -m real_world_test_example.navigation_session --execute --cloud-review \
   --output <新的任务目录> --calibration <相机外参.json> \
   --laser-self-mask <支架掩膜.json> --budget-ledger <原任务账本.json> \
-  --overlay outputs/build/tracer-continuous-20261211/install/setup.bash \
+  --overlay outputs/build/tracer-continuous-clearance-20261211/install/setup.bash \
   --ffmpeg /home/yezhengran/miniconda3/envs/unigoal/bin/ffmpeg
 ```
 

@@ -50,6 +50,10 @@ MOTION_TOLERANCES = {
 }
 
 
+class CollisionBlocked(StopProbe):
+    """Recoverable geometric refusal; stale sensors and protocol faults are not."""
+
+
 class PoseTimingError(StopProbe):
     def __init__(self, pose, age_s, limit_s):
         self.age_s, self.limit_s = age_s, limit_s
@@ -267,10 +271,10 @@ class ObservedFloor:
             py -= math.sin(theta)*offset[0]+math.cos(theta)*offset[1]
             swept.update(self.footprint(px, py, theta))
         if swept & self.obstacles:
-            raise StopProbe('Obstacle intersects inflated swept footprint')
+            raise CollisionBlocked('Obstacle intersects inflated swept footprint')
         unknown = swept-self.free
         if unknown:
-            raise StopProbe(f'Unobserved area in swept footprint ({len(unknown)} cells)')
+            raise CollisionBlocked(f'Unobserved area in swept footprint ({len(unknown)} cells)')
         return dict(swept_cells=len(swept), unknown_cells=0, obstacle_cells=0)
 
 

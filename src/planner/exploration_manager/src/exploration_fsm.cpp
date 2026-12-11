@@ -39,6 +39,9 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   continuous_route_ = plan_env::msg::ContinuousRoute();
   continuous_scan_started_ = continuous_sample_pending_ = false;
   continuous_scan_yaw_ = 0;
+  continuous_scan_done_ = continuous_paused_ = false;
+  continuous_scan_direction_ = 1;
+  continuous_blocked_route_ = 0;
   continuous_odom_ns_ = 0;
   observation_sequence_.reset();
   node_->get_parameter("review.late_step", review_late_step_);
@@ -286,6 +289,29 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
       "/real_world/objectnav/perception_pause", 1,
       [this](const std_msgs::msg::Bool::SharedPtr msg) { continuous_paused_ = msg->data; });
 
+  if (continuous_) continuous_status_sub_ = node_->create_subscription<plan_env::msg::ContinuousStatus>(
+      "/real_world/objectnav/continuous_status", 1,
+      [this](const plan_env::msg::ContinuousStatus::SharedPtr msg) {
+        const auto age=node_->get_clock()->now().nanoseconds()-rclcpp::Time(msg->header.stamp).nanoseconds();
+        if (!msg->blocked || msg->episode_token != continuous_route_.episode_token ||
+            msg->route_id != continuous_route_.route_id || msg->route_id == continuous_blocked_route_ ||
+            age < 0 || age > 300000000) return;
+        continuous_blocked_route_=msg->route_id;
+        review_replan_=true; fd_->replan_flag_=true;
+        if (continuous_route_.mode == 2) {
+          if (continuous_scan_direction_ > 0) {
+            // Only one reverse panorama attempt, still checked by the same
+            // full-body collision guard and shared absolute rotation budget.
+            continuous_scan_direction_=-1; continuous_scan_yaw_=0;
+            continuousMotion(2,"panorama_reverse_clearance");
+          } else {
+            continuous_scan_done_=true; continuous_scan_started_=false;
+            continuousHold("panorama_partial_replan");
+            RCLCPP_WARN(node_->get_logger(), "Panorama blocked both ways; plan from partial observed map");
+          }
+        }
+      });
+
   /* ROS2 Publisher */
   ros_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/state", 10);
   expl_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/expl_state", 10);
@@ -370,7 +396,7 @@ void ExplorationFSM::continuousMotion(int mode, const string& reason)
   continuous_route_.mode = mode;
   continuous_route_.reason = reason;
   continuous_route_.heading = continuous_heading_;
-  continuous_route_.rotation = std::max(0., 2*M_PI-continuous_scan_yaw_);
+  continuous_route_.rotation = continuous_scan_direction_*std::min(2*M_PI, std::max(0., 2*M_PI-continuous_scan_yaw_));
   continuous_route_.points.clear();
   if (mode == 1) for (const auto& p : expl_manager_->ed_->next_best_path_) {
     geometry_msgs::msg::Point point; point.x=p.x(); point.y=p.y();
@@ -416,9 +442,9 @@ void ExplorationFSM::continuousTick()
       continuous_plan_time_=now;
       fd_->start_pt_=fd_->odom_pos_; fd_->start_yaw_(0)=fd_->odom_yaw_;
       continuous_face_=false;
-      if (continuous_scan_yaw_ >= 2*M_PI-.02) { continuous_scan_yaw_=2*M_PI; continuous_scan_started_=false; }
+      if (continuous_scan_yaw_ >= 2*M_PI-.02) { continuous_scan_yaw_=2*M_PI; continuous_scan_started_=false; continuous_scan_done_=true; }
       bool checkpoint=maybeReviewAutomatic();
-      if (!checkpoint && continuous_scan_yaw_ < 2*M_PI-.02 && !active_view_.id) {
+      if (!checkpoint && !continuous_scan_done_ && !active_view_.id) {
         continuous_scan_started_=true;
         updateFrontierAndObject();
         if (continuous_route_.mode != 2) continuousMotion(2,"initial_panorama");
@@ -1369,7 +1395,7 @@ void ExplorationFSM::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr m
     if (continuous_scan_started_) {
       double delta = 2*std::atan2(q.z,q.w)-fd_->odom_yaw_;
       wrapAngle(delta);
-      continuous_scan_yaw_ += delta;
+      continuous_scan_yaw_ += continuous_scan_direction_*delta;
     }
     continuous_odom_ns_ = stamp;
   }
