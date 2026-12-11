@@ -17,7 +17,7 @@ from tests.unit.test_environment_pose import pose
 
 
 class LidarMappingBridgeROS(unittest.TestCase):
-    def test_laser_pose_scan_and_freshness_without_camera(self):
+    def exercise(self, delay=False):
         rclpy.init();node=rclpy.create_node('test_lidar_bridge');scans=[];odoms=[];statuses=[];stops=[]
         node.create_subscription(LaserScan,'/real_world/front_scan',scans.append,10)
         node.create_subscription(Odometry,'/localization/odom',odoms.append,10)
@@ -31,8 +31,25 @@ class LidarMappingBridgeROS(unittest.TestCase):
                 def atomic(name,data):
                     p=root/(name+'.tmp');p.write_text(json.dumps(data));p.replace(root/(name+'.json'))
                 with (root/'log').open('w+') as log:
-                    child=subprocess.Popen([sys.executable,'-m','real_world_test_example.lidar_mapping_node',
-                        '--run','--sensor-directory',str(root),'--seconds','6'],stdout=log,stderr=log)
+                    command=[sys.executable,'-m','real_world_test_example.lidar_mapping_node']
+                    if delay:
+                        script='''
+import sys,time
+from real_world_test_example import lidar_mapping_node as node
+original=node.scan_geometry
+calls=0
+def delayed(data,mount,now_mono,now_wall):
+    global calls
+    calls+=1
+    if calls==30:
+        time.sleep(.22)
+        now_mono,now_wall=time.monotonic(),time.time()
+    return original(data,mount,now_mono,now_wall)
+node.scan_geometry=delayed
+raise SystemExit(node.main(sys.argv[1:]))
+'''
+                        command=[sys.executable,'-c',script]
+                    child=subprocess.Popen([*command,'--run','--sensor-directory',str(root),'--seconds','6'],stdout=log,stderr=log)
                     begin=time.monotonic();sequence=0;last=0.
                     while child.poll() is None and time.monotonic()-begin<9:
                         now=time.monotonic()
@@ -54,9 +71,17 @@ class LidarMappingBridgeROS(unittest.TestCase):
                     self.assertTrue(all(s['source']=='lidar' for s in statuses))
                     self.assertEqual(statuses[-1]['state'],'stopped');self.assertTrue(stops)
                     self.assertIn('expired',detail)
+                    if delay:
+                        report=json.loads(detail.strip().splitlines()[-1])
+                        self.assertTrue(report['snapshot_refreshes'],detail)
+                        self.assertGreater(report['snapshot_refreshes'][0]['age_s'],.2)
+                        self.assertGreater(len(scans),20,detail)
         finally:
             if child is not None and child.poll() is None:child.terminate();child.wait(timeout=5)
             node.destroy_node();rclpy.shutdown()
+
+    def test_laser_pose_scan_and_freshness_without_camera(self):self.exercise()
+    def test_delayed_map_read_refreshes_but_real_stream_loss_still_stops(self):self.exercise(delay=True)
 
 
 if __name__=='__main__':unittest.main()

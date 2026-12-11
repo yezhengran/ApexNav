@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 import numpy as np
 
-from .action_execution import validate_pose
+from .action_execution import validate_pose, PoseTimingError
 from .laser_sector import mapping_ranges
 from .laser_tracking import LaserTracker
 from .environment_pose import BasePose
@@ -23,11 +23,12 @@ def scan_geometry(data, mount, now_mono, now_wall):
     if data.get('scan_profile') != 'front150' or pose.get('scan_profile') != 'front150':
         raise ValueError('Expected front150 localization and scan')
     if pose.get('source') != 'lidar': raise ValueError('Laser mapping requires laser localization')
-    validate_pose(pose, now_mono)
     if (scan['index'] != pose['sequence'] or scan['receive_wall_s'] != pose['receive_wall_s']
-            or scan['receive_monotonic_s'] != pose['receive_monotonic_s']
-            or not 0 <= now_wall-scan['receive_wall_s'] <= .25):
-        raise ValueError('Stale or mismatched scan/pose')
+            or scan['receive_monotonic_s'] != pose['receive_monotonic_s']):
+        raise ValueError('Mismatched scan/pose')
+    validate_pose(pose, now_mono)
+    if not 0 <= now_wall-scan['receive_wall_s'] <= .25:
+        raise ValueError('Stale scan wall clock')
     ranges, valid = mapping_ranges(scan['ranges_mm'], meta, mount)
     if valid.sum() < 40: raise ValueError('Insufficient front-sector returns')
     yaw = pose['yaw_rad']; c, s = math.cos(yaw), math.sin(yaw)
@@ -37,6 +38,27 @@ def scan_geometry(data, mount, now_mono, now_wall):
     return dict(ranges=ranges, angle_min=meta['angle_min_rad']+mount['yaw_rad'],
         angle_increment=meta['angle_increment_rad'], origin=origin, yaw=yaw,
         stamp=scan['receive_wall_s'], pose=pose)
+
+
+def latest_geometry(directory, mount, receiver, refreshes):
+    """Re-read a snapshot aged by scheduling; never publish a stale pose.
+
+    Two immediate attempts, no sleep/grace period. Fresh pose history must
+    still pass independently. Session, geometry and clock errors never retry.
+    """
+    for attempt in range(2):
+        receiver.sample()
+        data = json.loads((directory/'laser-scan.json').read_text())
+        if data['session_id'] != receiver.session: raise ValueError('Laser session changed')
+        if receiver.source != 'lidar' or receiver.status.get('scan_profile') != 'front150':
+            raise ValueError('Expected front150 laser pose history')
+        try:
+            return scan_geometry(data, mount, time.monotonic(), time.time())
+        except PoseTimingError as exc:
+            refreshes.append(dict(**exc.diagnostics, attempt=attempt,
+                                  latest_sequence=receiver.status.get('sequence')))
+            if attempt or not math.isfinite(exc.age_s) or exc.age_s <= exc.limit_s:
+                raise
 
 
 def run(args):
@@ -57,19 +79,14 @@ def run(args):
     status_pub = node.create_publisher(String, '/real_world/localization_status', 10)
     stop_pub = node.create_publisher(Empty, '/real_world/objectnav/stop', 10)
     tf = TransformBroadcaster(node)
-    start = time.monotonic(); last = -1; count = 0; failure = None
+    start = time.monotonic(); last = -1; count = 0; failure = None; refreshes = []
     try:
         while rclpy.ok() and time.monotonic()-start < args.seconds:
             try:
-                receiver.sample()
-                data = json.loads((directory/'laser-scan.json').read_text())
+                g = latest_geometry(directory, mount, receiver, refreshes)
             except (LookupError, FileNotFoundError):
                 if time.monotonic()-start > 3: raise RuntimeError('Laser startup expired')
                 time.sleep(.01); continue
-            if data['session_id'] != receiver.session: raise ValueError('Laser session changed')
-            if receiver.source != 'lidar' or receiver.status.get('scan_profile') != 'front150':
-                raise ValueError('Expected front150 laser pose history')
-            g = scan_geometry(data, mount, time.monotonic(), time.time())
             seq = g['pose']['sequence']
             if seq < last: raise ValueError('Laser sequence regressed')
             if seq == last:
@@ -116,7 +133,7 @@ def run(args):
             stop_pub.publish(Empty())
         receiver.close(); node.destroy_node()
         if rclpy.ok(): rclpy.shutdown()
-    print(json.dumps(dict(scans=count, error=failure, starts_motion=False)))
+    print(json.dumps(dict(scans=count, error=failure, starts_motion=False, snapshot_refreshes=refreshes)))
     return 1 if failure else 0
 
 

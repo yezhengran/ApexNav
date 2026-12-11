@@ -50,6 +50,15 @@ MOTION_TOLERANCES = {
 }
 
 
+class PoseTimingError(StopProbe):
+    def __init__(self, pose, age_s, limit_s):
+        self.age_s, self.limit_s = age_s, limit_s
+        self.diagnostics = dict(source=pose.get('source'), sequence=pose.get('sequence'),
+                                age_s=age_s, limit_s=limit_s)
+        super().__init__('Environmental pose invalid or expired; no CAN fallback: '
+                         f'{self.diagnostics}')
+
+
 def validate_request(request, token, previous_id, now_ns):
     if (not isinstance(request, dict)
             or any(type(request.get(k)) is not int for k in ('task_token', 'request_id', 'action', 'issued_ns'))
@@ -85,8 +94,11 @@ def validate_pose(pose, now):
     if (source not in ('lidar', 'rgbd') or pose.get('state') != 'tracking'
             or pose.get('coordinate_frame') != 'world' or not pose.get('matched')
             or not all(math.isfinite(v) for v in [*pose['xy_m'], pose['yaw_rad']])
-            or stamp is None or not 0 <= now-stamp <= (.5 if source == 'rgbd' else .2)):
+            or stamp is None):
         raise StopProbe('Environmental pose invalid or expired; no CAN fallback')
+    age, limit = now-stamp, .5 if source == 'rgbd' else .2
+    if not 0 <= age <= limit:
+        raise PoseTimingError(pose, age, limit)
 
 
 class ActionGuard:

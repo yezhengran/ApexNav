@@ -171,6 +171,32 @@ class FrontSectorTests(unittest.TestCase):
             data=self.packet();mutate(data)
             with self.assertRaises((ValueError,RuntimeError)):lidar_mapping_node.scan_geometry(data,MOUNT,100.12,1000.12)
 
+    def test_map_reloads_aged_snapshot_without_publishing_it(self):
+        old=self.packet(); fresh=copy.deepcopy(old)
+        fresh['scan'].update(index=2,receive_wall_s=1000.3,receive_monotonic_s=100.3)
+        fresh['pose'].update(sequence=2,receive_wall_s=1000.3,receive_monotonic_s=100.3)
+        receiver=Mock(session='laser',source='lidar',status=fresh['pose']);refreshes=[]
+        with patch.object(Path,'read_text',side_effect=[json.dumps(old),json.dumps(fresh)]) as read, \
+             patch('time.monotonic',return_value=100.31),patch('time.time',return_value=1000.31):
+            g=lidar_mapping_node.latest_geometry(Path('/unused'),MOUNT,receiver,refreshes)
+        self.assertEqual(g['pose']['sequence'],2);self.assertEqual(read.call_count,2)
+        self.assertEqual(receiver.sample.call_count,2)
+        self.assertEqual(refreshes[0]['sequence'],1)
+        self.assertGreater(refreshes[0]['age_s'],.2)
+
+    def test_map_refresh_is_bounded_and_never_retries_identity_or_future_errors(self):
+        old=self.packet();receiver=Mock(session='laser',source='lidar',status=old['pose'])
+        cases=[(old,100.31,2)]
+        wrong=copy.deepcopy(old);wrong['pose']['sequence']=7;cases.append((wrong,100.31,1))
+        wrong=copy.deepcopy(old);wrong['session_id']='other';cases.append((wrong,100.31,1))
+        cases.append((old,100.,1))
+        for data,now,calls in cases:
+            with self.subTest(now=now,calls=calls),patch.object(Path,'read_text',return_value=json.dumps(data)) as read, \
+                 patch('time.monotonic',return_value=now),patch('time.time',return_value=1000.31):
+                with self.assertRaises((ValueError,RuntimeError)):
+                    lidar_mapping_node.latest_geometry(Path('/unused'),MOUNT,receiver,[])
+                self.assertEqual(read.call_count,calls)
+
     def test_collision_worker_only_front_returns_and_no_camera_dependency(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp);data=self.packet()
