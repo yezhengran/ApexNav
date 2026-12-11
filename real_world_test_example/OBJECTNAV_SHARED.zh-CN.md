@@ -6,7 +6,9 @@
 2026-12-08 新入口 `objectnav_node.py` + `objectnav_physical.launch.py` 复用最终仿真
 Q8-C2-semantic-v2 的 C++ `ExplorationFSM` 和 Python `CropPoseTargetReviewer` 继承链。
 替换的是传感器、坐标和动作执行接口；运行不依赖 Habitat 包、场景或目标真值。
-旧 `target_node.py` + 连续 FSM 留作已记录实验兼容，不是此共享逻辑入口。
+旧 `target_node.py` + `ExplorationFSM_traj` 留作已记录实验兼容，不是此共享逻辑入口。
+2026-12-11新增`navigation.continuous`分支，仍复用本文件的完整决策链；整轮入口默认开启。
+规划与视觉异步、观测位姿和当前雷达位姿分离，详见[连续控制说明](NAVIGATION_SESSION.zh-CN.md)。
 
 ## 已迁入的决策
 
@@ -18,7 +20,8 @@ Q8-C2-semantic-v2 的 C++ `ExplorationFSM` 和 Python `CropPoseTargetReviewer` �
    保留正常 2–3 观测点、基于最佳 crop 实际拍摄位姿的一次备用短弧和单点退化。
 4. 到点、朝向、当前映射回执满足后，用严格 Top5 中的 1–5 张做第二次联合核验。
    排序仍按检测分数、完整性、像素数、新旧、原 mask 序号；新拍图未入 Top5 不强加。
-   每对象最多两次完整类别核验；48 动作、24 无平移的观测预算保留。
+   每对象最多两次完整类别核验；48次观测、24次无平移观测预算保留，
+   离散模式仍一动作一观测，连续模式按已提交观测编号计数。
 5. 多个已确认目标和无前沿候选池继续用原分组比较；比较只改变选择，不将 uncertain
    改为 confirmed，也不篡改 Qwen 分数。地图仍检查可达性和障碍。
 6. 实机取消 400 步观测截止。按用户此前要求，实机也不启用按步数放宽候选或晚期最高分兜底；

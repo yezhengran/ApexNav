@@ -22,7 +22,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Empty, Float64MultiArray, Int32, String
 from tf2_ros import TransformBroadcaster
-from plan_env.msg import DetectionAssociation, ReviewEvidence, ScoredReviewResult
+from plan_env.msg import DetectionAssociation, ReviewEvidence, ScoredReviewResult, ContinuousRoute, ContinuousStatus
 from plan_env.srv import ApplyObservation
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -77,7 +77,10 @@ class PhysicalObjectNavROS(unittest.TestCase):
     def test_real_fixed_camera_starts_with_base_turn_not_pitch(self):
         self.exercise(real=True, initial_motion=True)
 
-    def exercise(self,real,initial_motion=False):
+    def test_continuous_async_inference_keeps_ros_live_and_retains_review_inspection(self):
+        self.exercise(real=False,continuous=True)
+
+    def exercise(self,real,initial_motion=False,continuous=False):
         with tempfile.TemporaryDirectory(prefix='apexnav-shared-') as directory:
             root=Path(directory); output=root/'run'
             with (root/'planner.log').open('w+') as planner_log, (root/'child.log').open('w+') as log:
@@ -92,13 +95,14 @@ class PhysicalObjectNavROS(unittest.TestCase):
                     depth_pub=node.create_publisher(Image,'/test/shared/depth',qos_profile_sensor_data)
                     info_pub=node.create_publisher(CameraInfo,'/test/shared/info',qos_profile_sensor_data)
                     status_pub=node.create_publisher(String,'/real_world/localization_status',10)
-                    observations=[]; reviews=[]; requests=[]; stops=[]; readiness=[]
+                    observations=[]; reviews=[]; requests=[]; stops=[]; readiness=[]; heartbeats=[]
                     node.create_subscription(Empty,PREFIX+'stop',stops.append,10)
                     node.create_subscription(ReviewEvidence,PREFIX+'review_evidence',readiness.append,10)
                     state=dict(stage=0, token=None, latest_inspection=[], x=0., last_action=None)
                     if not real:
                         for name in ('is_real_world','navigation.shared_review','navigation.step_sync','review.choice','review.annular','review.choice_no_frontier'):
                             node.declare_parameter(name,True)
+                        if continuous: node.declare_parameter('navigation.continuous',True)
                         for name in ('fx','fy','cx','cy'): node.declare_parameter('map_ros/'+name,64.)
                         assoc=node.create_publisher(DetectionAssociation,'/detector/associations',10)
                         action=node.create_publisher(Int32,PREFIX+'plan_action',10)
@@ -108,12 +112,24 @@ class PhysicalObjectNavROS(unittest.TestCase):
                         receipt=node.create_publisher(String,PREFIX+'action_receipt',10)
                         ros_state=node.create_publisher(Int32,'/ros/state',10)
                         node.create_timer(.1,lambda: ros_state.publish(Int32(data=1)))
+                        if continuous:
+                            routes=node.create_publisher(ContinuousRoute,PREFIX+'route',1)
+                            statuses=node.create_publisher(ContinuousStatus,PREFIX+'continuous_status',1)
+                            node.create_subscription(String,PREFIX+'heartbeat',heartbeats.append,100)
+                            def held():
+                                if state['token'] is None:return
+                                route=ContinuousRoute(episode_token=state['token'],route_id=1,mode=0)
+                                route.header.frame_id='world';route.header.stamp=node.get_clock().now().to_msg()
+                                routes.publish(route)
+                                statuses.publish(ContinuousStatus(header=route.header,episode_token=state['token'],route_id=1,stopped=True))
+                            node.create_timer(.05,held)
                         def apply(request,response):
                             f=request.observation; observations.append(f); state['token']=f.episode_token
                             response.episode_token=f.episode_token;response.observation_id=f.observation_id
                             response.accepted=True;response.reason='applied'
                             assoc.publish(DetectionAssociation(episode_token=f.episode_token,observation_id=f.observation_id,
                                 candidate_ids=[1],reasons=['assigned'],bounds=[1.5,-.5,2.5,.5]))
+                            if continuous and f.observation_id==1: action.publish(Int32(data=6))
                             return response
                         node.create_service(ApplyObservation,PREFIX+'apply_observation',apply)
                         def send_review(phase):
@@ -131,6 +147,10 @@ class PhysicalObjectNavROS(unittest.TestCase):
                             if msg.data!=2:return
                             stage=state['stage'];state['stage']+=1
                             if stage==0: send_review(4.)
+                            elif continuous and stage==1:
+                                state['x']=.25  # Synthetic motion while async RGB-D inference runs.
+                            elif continuous:
+                                action.publish(Int32(data=0))
                             elif stage==1:
                                 state['last_action']=10 if len(state['latest_inspection'])==8 else 1
                                 action.publish(Int32(data=state['last_action']))
@@ -146,6 +166,8 @@ class PhysicalObjectNavROS(unittest.TestCase):
                                 status='completed',stopped=True,pose_source='rgbd_lidar',stamp_ns=node.get_clock().now().nanoseconds))))
                         node.create_subscription(String,PREFIX+'action_request',moved,10)
                     child_code = CHILD
+                    if continuous:
+                        child_code = CHILD.replace("        assert kw['caption']", "        import time;time.sleep(1.2)\n        assert kw['caption']")
                     if initial_motion:
                         # No target is visible: the actual C++ initial scan must
                         # issue a base turn. Refuse the synthetic receipt to end
@@ -157,7 +179,7 @@ class PhysicalObjectNavROS(unittest.TestCase):
                             value=json.loads(msg.data);requests.append(value)
                             refused.publish(String(data=json.dumps(value|dict(status='failed',stopped=True))))
                         node.create_subscription(String,PREFIX+'action_request',first_request,10)
-                    child=subprocess.Popen([sys.executable,'-c',child_code,str(output)]+([] if real and not initial_motion else ['--navigate']),
+                    child=subprocess.Popen([sys.executable,'-c',child_code,str(output)]+([] if real and not initial_motion else ['--navigate'])+(['--continuous'] if continuous else []),
                         cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
                     deadline=time.monotonic()+40
                     while child.poll() is None and time.monotonic()<deadline:
@@ -188,6 +210,13 @@ class PhysicalObjectNavROS(unittest.TestCase):
                     result=json.loads((output/'result.json').read_text())
                     self.assertFalse(result['step_budget_fallback'])
                     self.assertTrue(readiness)
+                    if continuous:
+                        self.assertGreater(len(heartbeats),10)
+                        self.assertGreaterEqual(len(observations),2)
+                        self.assertGreater(observations[-1].robot_pose.pose.pose.position.x,.2)
+                        self.assertFalse(requests)
+                        self.assertTrue(reviews)
+                        return
                     if real:
                         self.assertEqual(result['state'],'stationary_observation_applied')
                         self.assertIn(1,readiness[-1].candidate_ids)

@@ -1,0 +1,89 @@
+"""Streaming branch of the single, locked CAN executor (never a second owner)."""
+import json
+import math
+import time
+
+from .action_execution import StopProbe
+from .action_executor_node import CommandWatchdog
+from .continuous_control import Follower
+from .environment_pose import relative_motion
+
+
+def route_data(msg):
+    return dict(token=msg.episode_token, id=msg.route_id, mode=msg.mode,
+        stamp_ns=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec,
+        frame=msg.header.frame_id, points=[(p.x, p.y) for p in msg.points],
+        heading=msg.heading, rotation=msg.rotation)
+
+
+def run_stream(node, args, io, sensors, cancelled):
+    from plan_env.msg import ContinuousRoute, ContinuousStatus
+    from std_msgs.msg import String
+    state = dict(route=None, heartbeat=0, error=None)
+    def route(msg):
+        if not msg.episode_token: return  # Planner is waiting for its initial observation.
+        if msg.episode_token != args.task_token:
+            state['error'] = 'Foreign task route publisher'; return
+        state['route'] = route_data(msg)
+    def heartbeat(msg):
+        try:
+            value = json.loads(msg.data)
+            if value['token'] != args.task_token: raise ValueError('Foreign heartbeat')
+            state['heartbeat'] = int(value['stamp_ns'])
+        except Exception as exc: state['error'] = str(exc)
+    route_sub = node.create_subscription(ContinuousRoute, '/real_world/objectnav/route', route, 1)
+    heartbeat_sub = node.create_subscription(String, '/real_world/objectnav/heartbeat', heartbeat, 1)
+    pub = node.create_publisher(ContinuousStatus, '/real_world/objectnav/continuous_status', 1)
+    follower = Follower(args.task_token, sensors.pose(), time.monotonic(),
+        distance_limit=args.max_forward_m, turn_limit=math.radians(args.max_turn_deg))
+    watchdog = CommandWatchdog(io)
+    watchdog.start()
+    zero_since = time.monotonic(); zero_pose = sensors.pose(); published = 0.
+    try:
+        with (args.output/'continuous.jsonl').open('w') as log:
+            while not cancelled():
+                tick = time.monotonic()
+                if state['error']: raise StopProbe(state['error'])
+                io.receive(0)
+                io.feedback.check(time.monotonic(), commanded=True)
+                pose = sensors.pose()
+                command = follower.command(state['route'], pose, time.monotonic(), time.time_ns(), state['heartbeat'])
+                if command != (0, 0):
+                    if node.count_publishers('/real_world/objectnav/route') != 1:
+                        raise StopProbe('Expected exactly one continuous planner')
+                    if node.count_publishers('/real_world/objectnav/heartbeat') != 1:
+                        raise StopProbe('Expected exactly one semantic transport')
+                    sensors.check(pose, command)
+                    zero_since = None
+                elif zero_since is None:
+                    zero_since, zero_pose = tick, dict(pose)
+                io.feedback.turning = command[0] == 0 and command[1] != 0
+                if cancelled(): break
+                watchdog.send(*command)
+                stopped = False
+                if zero_since is not None and tick-zero_since >= .5:
+                    delta = relative_motion(zero_pose, pose)
+                    if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
+                        zero_since, zero_pose = tick, dict(pose)
+                    else:
+                        io.feedback.check(time.monotonic(), stationary=True, commanded=True)
+                        stopped = True
+                if tick-published >= .1:
+                    published = tick
+                    status = ContinuousStatus(episode_token=args.task_token,
+                        route_id=max(0, follower.route_id), stopped=stopped, reached=follower.reached,
+                        distance_m=follower.distance, turn_rad=follower.turn)
+                    status.header.stamp = node.get_clock().now().to_msg(); status.header.frame_id = 'world'
+                    pub.publish(status)
+                    log.write(json.dumps(dict(stamp_ns=time.time_ns(), route_id=follower.route_id,
+                        xy_m=pose['xy_m'], yaw_rad=pose['yaw_rad'], source='lidar',
+                        command_mm_mrad_s=command, stopped=stopped,
+                        distance_m=follower.distance, turn_rad=follower.turn))+'\n')
+                    log.flush()
+                time.sleep(max(0., .02-(time.monotonic()-tick)))
+    finally:
+        watchdog.trip('Continuous stream ended')
+        watchdog.close()
+        node.destroy_subscription(route_sub); node.destroy_subscription(heartbeat_sub)
+    return dict(distance_m=follower.distance, turn_deg=math.degrees(follower.turn),
+        command_distance_m=follower.command_distance, command_turn_deg=math.degrees(follower.command_turn))

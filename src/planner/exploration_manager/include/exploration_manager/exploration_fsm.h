@@ -20,11 +20,13 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/int32_multi_array.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <exploration_manager/active_view.h>
 #include <plan_env/msg/review_evidence.hpp>
+#include <plan_env/msg/continuous_route.hpp>
 #include <plan_env/msg/scored_review_result.hpp>
 #include <plan_env/msg/candidate_comparison.hpp>
 #include <plan_env/srv/apply_observation.hpp>
@@ -84,7 +86,7 @@ struct FSMData;
 
 enum ROS_STATE { INIT, WAIT_TRIGGER, PLAN_ACTION, WAIT_ACTION_FINISH, PUB_ACTION, FINISH };
 enum ACTION { STOP, MOVE_FORWARD, TURN_LEFT, TURN_RIGHT, TURN_DOWN, TURN_UP,
-              INSPECT, INSPECTION_FAILED, REVIEW_TARGET, COMPARE_CANDIDATES, INSPECTION_NO_ROUTE };
+              INSPECT, INSPECTION_FAILED, REVIEW_TARGET, COMPARE_CANDIDATES, INSPECTION_NO_ROUTE, OBSERVE };
 enum HABITAT_STATE { READY, ACTION_EXEC, ACTION_FINISH, EPISODE_FINISH };
 
 class ExplorationFSM {
@@ -140,6 +142,19 @@ private:
   rclcpp::Subscription<plan_env::msg::ReviewEvidence>::SharedPtr evidence_sub_;
   int review_late_step_ = 350, review_step_ = 0, review_pending_id_ = -1, review_episode_ = 0;
   bool physical_review_ = false;
+  bool continuous_ = false, continuous_scan_started_ = false;
+  bool continuous_paused_ = false;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr continuous_pause_sub_;
+  bool continuous_face_ = false, continuous_sample_pending_ = false;
+  double continuous_heading_ = 0, continuous_scan_yaw_ = 0;
+  int64_t continuous_odom_ns_ = 0;
+  std::chrono::steady_clock::time_point continuous_plan_time_{};
+  plan_env::msg::ContinuousRoute continuous_route_;
+  rclcpp::Publisher<plan_env::msg::ContinuousRoute>::SharedPtr continuous_pub_;
+  void continuousTick();
+  void continuousHold(const string& reason);
+  void continuousMotion(int mode, const string& reason);
+  void continuousPublish();
   int review_pending_selection_ = -1;
   Vector2d review_resume_pos_ = Vector2d::Zero();
   vector<Vector2d> review_resume_path_;

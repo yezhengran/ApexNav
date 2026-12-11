@@ -18,6 +18,10 @@ class NavigationSessionTests(unittest.TestCase):
             self.assertEqual(session.main([]),0)
         launch.assert_not_called()
         self.assertFalse(json.loads(out.getvalue())['starts_motion'])
+        self.assertEqual(json.loads(out.getvalue())['control_mode'],'continuous')
+        self.assertEqual(session.arguments(['--control-mode','discrete']).control_mode,'discrete')
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): arguments(['--continuous'])
+        self.assertTrue(arguments(['--continuous','--navigation-session']).continuous)
         self.assertEqual(json.loads(out.getvalue())['motion_profile'],'navigation')
         self.assertEqual(json.loads(out.getvalue())['registration_profile'],'front150_navigation')
 

@@ -365,3 +365,18 @@ ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-map-recording-tests OPENBLAS_NUM_THRE
 
 首次整轮转向后相机帧时间检查退出：新增导航相机短暂坏帧丢弃/恢复与持续缺帧停止，
 `test_probe_sensors`和`test_real_sensors`相关28项unit、10项合成ROS通过；不代表新的现场验收。
+
+2026-12-11连续共享ObjectNav：整轮默认`--control-mode continuous`，旧离散模式保留。
+92项相关unit、15项ROS集成及6个C++检查通过；实际重建到
+`outputs/build/tracer-continuous-20261211/install/setup.bash`。
+新增`test_continuous_control`与`test_continuous_navigation`，另扩展共享语义集成测试，
+覆盖持续转圈/前进、重规划无零速、曝光位姿与当前雷达位姿分离、慢推理心跳、
+复查/主动观测链及失联/障碍/ROS停止。均使用合成数据，不打开真实CAN或传感器。
+
+```bash
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
+  tests.unit.test_continuous_control tests.unit.test_navigation_session -v
+# 容器内source新overlay，确认无实机/评测进程后，在独立ROS_DOMAIN_ID运行：
+/opt/apexnav_venv/bin/python -m unittest \
+  tests.integration.test_continuous_navigation tests.integration.test_physical_objectnav -v
+```

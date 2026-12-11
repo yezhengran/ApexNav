@@ -18,6 +18,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   active_view_ = ActiveView();
   if (first_init) {
     node_->declare_parameter("navigation.step_sync", false);
+    node_->declare_parameter("navigation.continuous", false);
     node_->declare_parameter("review.enabled", false);
     node_->declare_parameter("review.late_step", 350);
     node_->declare_parameter("review.lineage", false);
@@ -33,6 +34,12 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   node_->get_parameter("review.enabled", review_enabled_);
   physical_review_ = node_->has_parameter("is_real_world") && node_->get_parameter("is_real_world").as_bool();
   node_->get_parameter("navigation.step_sync", step_sync_);
+  node_->get_parameter("navigation.continuous", continuous_);
+  if (continuous_ && !physical_review_) throw std::invalid_argument("Continuous mode is physical-only");
+  continuous_route_ = plan_env::msg::ContinuousRoute();
+  continuous_scan_started_ = continuous_sample_pending_ = false;
+  continuous_scan_yaw_ = 0;
+  continuous_odom_ns_ = 0;
   observation_sequence_.reset();
   node_->get_parameter("review.late_step", review_late_step_);
   node_->get_parameter("review.lineage", review_lineage_);
@@ -86,6 +93,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   /* Initialize main modules */
   expl_manager_.reset(new ExplorationManager);
   expl_manager_->initialize(node_);
+  if (continuous_ && !expl_manager_->sdf_map_->usesLaserOccupancy())
+    throw std::invalid_argument("Continuous physical mode requires front150 laser occupancy");
   expl_manager_->object_map2d_->stop_review_gating_ = review_stop_;
   expl_manager_->object_map2d_->fused_review_gating_ = review_fused_;
   expl_manager_->object_map2d_->confidence_review_ = review_confidence_;
@@ -109,7 +118,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
         const bool initial = frame.observation_id == 0;
         if (!step_sync_ || !observation_sequence_.accepts(frame.episode_token, frame.observation_id) ||
             (initial ? state_ != ROS_STATE::INIT :
-             (state_ != ROS_STATE::WAIT_ACTION_FINISH && state_ != ROS_STATE::FINISH))) {
+             (state_ != ROS_STATE::WAIT_ACTION_FINISH && state_ != ROS_STATE::FINISH &&
+              !(continuous_ && state_ == ROS_STATE::PLAN_ACTION)))) {
           response->reason = "disabled, stale/out-of-order observation, or invalid planner state";
           return;
         }
@@ -136,7 +146,10 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
           return;
         }
         // A rejected observation must not advance INIT via have_odom_.
-        odometryCallback(std::make_shared<nav_msgs::msg::Odometry>(frame.robot_pose));
+        // Delayed inference is spatially projected at exposure time, but must
+        // never rewind the live laser pose used for planning or path following.
+        if (!continuous_) odometryCallback(std::make_shared<nav_msgs::msg::Odometry>(frame.robot_pose));
+        if (continuous_) review_step_ = frame.observation_id;
         observation_sequence_.commit(frame.episode_token, frame.observation_id);
         expl_manager_->object_map2d_->logCandidateScores(frame.observation_id);
         response->accepted = true;
@@ -188,7 +201,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   trigger_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
       "/move_base_simple/goal", 10,
       std::bind(&ExplorationFSM::triggerCallback, this, std::placeholders::_1));
-  if (!step_sync_) odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
+  if (!step_sync_ || continuous_) odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
       "/odom_world", 10,
       std::bind(&ExplorationFSM::odometryCallback, this, std::placeholders::_1));
   habitat_state_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
@@ -266,6 +279,13 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
         comparison_ack_pub_->publish(*msg);
       });
 
+  if (continuous_) continuous_pub_ = node_->create_publisher<plan_env::msg::ContinuousRoute>(
+      "/real_world/objectnav/route", 1);
+
+  if (continuous_) continuous_pause_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+      "/real_world/objectnav/perception_pause", 1,
+      [this](const std_msgs::msg::Bool::SharedPtr msg) { continuous_paused_ = msg->data; });
+
   /* ROS2 Publisher */
   ros_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/state", 10);
   expl_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/expl_state", 10);
@@ -332,8 +352,98 @@ void ExplorationFSM::acceptReviewResult(int candidate, int decision) {
   review_ack_pub_->publish(ack);
 }
 
+// Continuous mode shares the final semantic planner; only its transport and
+// execution cadence change. All live odometry comes from the laser bridge.
+void ExplorationFSM::continuousHold(const string& reason)
+{
+  if (continuous_route_.mode != 0 || continuous_route_.reason != reason) {
+    ++continuous_route_.route_id;
+    continuous_route_.mode = 0;
+    continuous_route_.points.clear();
+    continuous_route_.reason = reason;
+  }
+}
+
+void ExplorationFSM::continuousMotion(int mode, const string& reason)
+{
+  ++continuous_route_.route_id;
+  continuous_route_.mode = mode;
+  continuous_route_.reason = reason;
+  continuous_route_.heading = continuous_heading_;
+  continuous_route_.rotation = std::max(0., 2*M_PI-continuous_scan_yaw_);
+  continuous_route_.points.clear();
+  if (mode == 1) for (const auto& p : expl_manager_->ed_->next_best_path_) {
+    geometry_msgs::msg::Point point; point.x=p.x(); point.y=p.y();
+    continuous_route_.points.push_back(point);
+  }
+}
+
+void ExplorationFSM::continuousPublish()
+{
+  const auto now = node_->get_clock()->now();
+  if ((now-rclcpp::Time(continuous_route_.header.stamp)).seconds() < .1) return;
+  continuous_route_.header.frame_id = "world";
+  continuous_route_.header.stamp = now;
+  continuous_route_.episode_token = expl_manager_->object_map2d_->evidence_episode_token_;
+  continuous_pub_->publish(continuous_route_);
+}
+
+void ExplorationFSM::continuousTick()
+{
+  std_msgs::msg::Int32 state; state.data=state_; ros_state_pub_->publish(state);
+  const auto age = node_->get_clock()->now().nanoseconds()-continuous_odom_ns_;
+  if (!continuous_odom_ns_ || age < 0 || age > 250000000 ||
+      !expl_manager_->sdf_map_->observationReady()) {
+    continuousHold("waiting_for_fresh_laser"); continuousPublish(); return;
+  }
+  if (continuous_paused_) { continuousHold("perception_checkpoint"); continuousPublish(); return; }
+  if (state_ == ROS_STATE::INIT) {
+    continuousHold("initial_observation");
+    if (fd_->have_odom_ && fd_->have_confidence_) transitState(WAIT_TRIGGER,"continuous_init");
+  } else if (state_ == ROS_STATE::WAIT_TRIGGER) {
+    continuousHold("waiting_for_trigger");
+  } else if (state_ == ROS_STATE::FINISH) {
+    continuousHold("planner_finished");
+    if (!fd_->have_finished_) {
+      fd_->have_finished_=true;
+      std_msgs::msg::Int32 action; action.data=ACTION::STOP; action_pub_->publish(action);
+    }
+  } else if (state_ == ROS_STATE::WAIT_ACTION_FINISH) {
+    continuousHold("semantic_checkpoint");
+  } else if (state_ == ROS_STATE::PLAN_ACTION) {
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now-continuous_plan_time_).count() >= .5) {
+      continuous_plan_time_=now;
+      fd_->start_pt_=fd_->odom_pos_; fd_->start_yaw_(0)=fd_->odom_yaw_;
+      continuous_face_=false;
+      if (continuous_scan_yaw_ >= 2*M_PI-.02) { continuous_scan_yaw_=2*M_PI; continuous_scan_started_=false; }
+      bool checkpoint=maybeReviewAutomatic();
+      if (!checkpoint && continuous_scan_yaw_ < 2*M_PI-.02 && !active_view_.id) {
+        continuous_scan_started_=true;
+        updateFrontierAndObject();
+        if (continuous_route_.mode != 2) continuousMotion(2,"initial_panorama");
+      } else if (!checkpoint) {
+        fd_->final_result_=callActionPlanner();
+        std_msgs::msg::Int32 result; result.data=fd_->final_result_; expl_state_pub_->publish(result);
+        if (fd_->final_result_ != FINAL_RESULT::EXPLORE && fd_->final_result_ != FINAL_RESULT::SEARCH_OBJECT) {
+          continuousHold("planner_finished"); transitState(FINISH,"continuous_result");
+        } else if (fd_->newest_action_ >= ACTION::INSPECT) checkpoint=true;
+        else continuousMotion(continuous_face_ ? 3 : 1, active_view_.id ? "active_view" : "navigation");
+      }
+      if (checkpoint) {
+        continuousHold("semantic_checkpoint");
+        std_msgs::msg::Int32 action; action.data=fd_->newest_action_; action_pub_->publish(action);
+        transitState(WAIT_ACTION_FINISH,"continuous_semantic");
+      }
+      visualize();
+    }
+  }
+  continuousPublish();
+}
+
 void ExplorationFSM::FSMCallback()
 {
+  if (continuous_) { continuousTick(); return; }
   exec_timer_->cancel();
   std_msgs::msg::Int32 ros_state_msg;
   ros_state_msg.data = state_;
@@ -490,7 +600,7 @@ int ExplorationFSM::callActionPlanner()
   /*******  Escape-from-stuck logic START *******/
   // Detect if robot is stuck and initiate escape sequence
   int last_action = fd_->newest_action_;
-  if (!fd_->escape_stucking_flag_ && (current_pos - last_pos).norm() < stucking_distance &&
+  if (!continuous_ && !fd_->escape_stucking_flag_ && (current_pos - last_pos).norm() < stucking_distance &&
       last_action == ACTION::MOVE_FORWARD) {
     if (fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT &&
         (current_pos - expl_manager_->ed_->next_pos_).norm() < soft_reach_distance) {
@@ -643,7 +753,7 @@ int ExplorationFSM::callActionPlanner()
     }
 
     // Count consecutive times with same target position while stuck
-    if ((end_pos - last_end_pos).norm() < 1e-3 &&
+    if (!continuous_ && (end_pos - last_end_pos).norm() < 1e-3 &&
         (current_pos - last_pos).norm() < stucking_distance) {
       fd_->stucking_next_pos_count_++;
       if (fd_->stucking_next_pos_count_ > 8) {
@@ -665,7 +775,7 @@ int ExplorationFSM::callActionPlanner()
   }
 
   // Track consecutive stuck actions globally
-  if ((current_pos - last_pos).norm() < stucking_distance) {
+  if (!continuous_ && (current_pos - last_pos).norm() < stucking_distance) {
     fd_->stucking_action_count_++;
     if (fd_->stucking_action_count_ > 15) {
       RCLCPP_ERROR(node_->get_logger(), "Stucking action count = %d",
@@ -878,6 +988,12 @@ int ExplorationFSM::planInspection()
     wrapAngle(difference);
     if (direction.norm() > 0.05 && std::abs(difference) > 18.0 * M_PI / 180.0 &&
         active_view_.orientation_steps < 6) {
+      if (continuous_) {
+        continuous_face_ = true;
+        continuous_heading_ = std::atan2(direction.y(), direction.x());
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+        return FINAL_RESULT::EXPLORE;
+      }
       ++active_view_.orientation_steps;
       fd_->newest_action_ = difference > 0 ? ACTION::TURN_LEFT : ACTION::TURN_RIGHT;
       return FINAL_RESULT::EXPLORE;
@@ -936,6 +1052,12 @@ int ExplorationFSM::planInspection()
     double difference = yaw - fd_->start_yaw_(0);
     wrapAngle(difference);
     if (std::abs(difference) <= 18.0 * M_PI / 180.0) {
+      if (continuous_ && active_view_.annular && !continuous_sample_pending_) {
+        continuous_sample_pending_ = true;
+        fd_->newest_action_ = ACTION::OBSERVE;
+        return FINAL_RESULT::EXPLORE;
+      }
+      continuous_sample_pending_ = false;
       if (active_view_.annular) {
         RCLCPP_INFO(node_->get_logger(), "[Annular sample] id=%d sample=%zu/%zu step=%d position=(%.4f,%.4f) yaw=%.4f",
             active_view_.id,active_view_.sample_index+1,active_view_.samples.size(),review_step_,
@@ -943,13 +1065,15 @@ int ExplorationFSM::planInspection()
         if (active_view_.advanceSample()) return planInspection();
       }
       fd_->newest_action_ = ACTION::INSPECT;
-    } else
+    } else {
+      if (continuous_) { continuous_face_ = true; continuous_heading_ = yaw; }
       fd_->newest_action_ = difference > 0 ? ACTION::TURN_LEFT : ACTION::TURN_RIGHT;
+    }
   } else {
     fd_->newest_action_ = planNextBestAction(position, fd_->start_yaw_(0), path);
     // Quantized execution follows the current heading, which can differ
     // from the continuous path direction by half a turn increment.
-    if (fd_->newest_action_ == ACTION::MOVE_FORWARD) {
+    if (!continuous_ && fd_->newest_action_ == ACTION::MOVE_FORWARD) {
       Vector2d end = position + 0.25 * Vector2d(
           std::cos(fd_->start_yaw_(0)), std::sin(fd_->start_yaw_(0)));
       auto motion_safe = [&](const Vector2d& p) {
@@ -965,6 +1089,7 @@ int ExplorationFSM::planInspection()
 int ExplorationFSM::planNextBestAction(
     Vector2d current_pos, double current_yaw, const vector<Vector2d>& path, bool need_safety)
 {
+  if (continuous_) return ACTION::MOVE_FORWARD;  // Follow the full safe A* polyline.
   const double local_distance = FSMConstants::LOCAL_DISTANCE;
 
   // Update target position based on path and local distance
@@ -1198,7 +1323,7 @@ bool ExplorationFSM::updateFrontierAndObject()
 // Receive Habitat state messages
 void ExplorationFSM::habitatStateCallback(const std_msgs::msg::Int32::SharedPtr msg)
 {
-  if (review_enabled_ && msg->data == HABITAT_STATE::ACTION_EXEC) {
+  if (!continuous_ && review_enabled_ && msg->data == HABITAT_STATE::ACTION_EXEC) {
     ++review_step_;  // Executed sensor/physics actions only, never review handshakes.
     expl_manager_->object_map2d_->setLateReviewEligibility(!physical_review_ && review_step_ >= review_late_step_);
   }
@@ -1232,6 +1357,22 @@ void ExplorationFSM::triggerCallback(const geometry_msgs::msg::PoseStamped::Shar
 // Receive robot odometry and update traveled path + marker
 void ExplorationFSM::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
+  if (continuous_) {
+    const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
+    const auto age = node_->get_clock()->now().nanoseconds() - stamp;
+    const auto& p = msg->pose.pose.position;
+    const auto& q = msg->pose.pose.orientation;
+    if (msg->header.frame_id != "world" || msg->child_frame_id != "base_link" ||
+        stamp <= continuous_odom_ns_ || age < 0 || age > 250000000 ||
+        !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(q.z) ||
+        !std::isfinite(q.w) || q.x != 0 || q.y != 0 || std::abs(q.z*q.z+q.w*q.w-1) > 1e-4) return;
+    if (continuous_scan_started_) {
+      double delta = 2*std::atan2(q.z,q.w)-fd_->odom_yaw_;
+      wrapAngle(delta);
+      continuous_scan_yaw_ += delta;
+    }
+    continuous_odom_ns_ = stamp;
+  }
   fd_->odom_pos_(0) = msg->pose.pose.position.x;
   fd_->odom_pos_(1) = msg->pose.pose.position.y;
   fd_->odom_pos_(2) = msg->pose.pose.position.z;

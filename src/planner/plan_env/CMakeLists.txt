@@ -36,8 +36,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ScoredReviewResult.msg"
   "msg/CandidateComparison.msg"
   "msg/NavigationObservation.msg"
+  "msg/ContinuousRoute.msg"
+  "msg/ContinuousStatus.msg"
   "srv/ApplyObservation.srv"
-  DEPENDENCIES std_msgs sensor_msgs nav_msgs
+  DEPENDENCIES std_msgs sensor_msgs nav_msgs geometry_msgs
 )
 
 # Include 디렉토리 설정

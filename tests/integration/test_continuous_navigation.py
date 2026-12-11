@@ -1,0 +1,156 @@
+"""Actual shared C++ FSM and streaming executor, synthetic sensors/CAN only."""
+import copy
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import numpy as np
+import rclpy
+from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped, Point
+from nav_msgs.msg import Odometry, OccupancyGrid
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Header, Bool, Int32, String, Empty
+from visualization_msgs.msg import Marker
+from plan_env.msg import NavigationObservation, ContinuousRoute, ContinuousStatus
+from plan_env.srv import ApplyObservation
+from tests.integration.test_action_executor import CHILD as DISCRETE_CHILD
+from tests.integration.test_physical_objectnav import terminate
+
+PREFIX='/real_world/objectnav/'
+ROOT=Path(__file__).resolve().parents[2]
+STREAM_CHILD=DISCRETE_CHILD.replace("return pose(x=io.x,y=.05*deviation,angle=6*deviation,mono=time.monotonic())",
+    "return pose(x=io.x,sequence=int(time.monotonic()*10),mono=time.monotonic())")
+STREAM_CHILD=STREAM_CHILD.replace("'--calibration','synthetic','--output'", "'--continuous','--navigation-session','--max-forward-m','1','--max-turn-deg','360','--calibration','synthetic','--output'")
+
+
+class ContinuousNavigationROS(unittest.TestCase):
+    def test_real_shared_fsm_accepts_moving_observation_without_rewinding_laser_pose(self):
+        with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
+            child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
+                stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            rclpy.init();node=rclpy.create_node('continuous_fsm_test')
+            try:
+                client=node.create_client(ApplyObservation,PREFIX+'apply_observation')
+                self.assertTrue(client.wait_for_service(timeout_sec=30))
+                scan_pub=node.create_publisher(LaserScan,'/real_world/front_scan',10)
+                laser_pub=node.create_publisher(Odometry,'/real_world/laser_pose',10)
+                odom_pub=node.create_publisher(Odometry,'/localization/odom',10)
+                trigger=node.create_publisher(PoseStamped,'/move_base_simple/goal',10)
+                pause=node.create_publisher(Bool,PREFIX+'perception_pause',10)
+                routes=[];actions=[];markers=[]
+                node.create_subscription(ContinuousRoute,PREFIX+'route',routes.append,10)
+                node.create_subscription(Int32,PREFIX+'plan_action',actions.append,10)
+                node.create_subscription(Marker,'/robot',markers.append,10)
+                state=dict(x=0.,yaw=0.,publish=True)
+                def publish():
+                    if not state['publish']:return
+                    stamp=node.get_clock().now().to_msg()
+                    odom=Odometry();odom.header=Header(stamp=stamp,frame_id='world');odom.child_frame_id='base_link'
+                    odom.pose.pose.position.x=state['x'];q=odom.pose.pose.orientation
+                    q.z=math.sin(state['yaw']/2);q.w=math.cos(state['yaw']/2)
+                    odom_pub.publish(odom)
+                    laser=copy.deepcopy(odom);laser.child_frame_id='laser_front';laser.pose.pose.position.z=.25
+                    scan=LaserScan(header=Header(stamp=stamp,frame_id='laser_front'),
+                        angle_min=-340*2*math.pi/1024,angle_increment=2*math.pi/1024,
+                        range_min=.02,range_max=5.6,scan_time=.1,ranges=[2.]*682)
+                    laser_pub.publish(laser);scan_pub.publish(scan)
+                node.create_timer(.05,publish)
+                def spin(seconds):
+                    until=time.monotonic()+seconds
+                    while time.monotonic()<until:rclpy.spin_once(node,timeout_sec=.01)
+                spin(1.)
+                f=NavigationObservation(episode_token=42,itm_score=.4,confidence_threshold=.45)
+                f.depth=CvBridge().cv2_to_imgmsg(np.full((128,128),20000,np.uint16),'16UC1')
+                f.depth.header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world')
+                for p in (f.camera_pose,f.robot_pose):p.header=copy.deepcopy(f.depth.header);p.pose.pose.orientation.w=1.
+                f.camera_pose.pose.pose.position.z=.76
+                def apply():
+                    future=client.call_async(ApplyObservation.Request(observation=f))
+                    until=time.monotonic()+5
+                    while not future.done() and time.monotonic()<until:rclpy.spin_once(node,timeout_sec=.01)
+                    self.assertTrue(future.done());self.assertTrue(future.result().accepted,future.result().reason)
+                apply();spin(.3);trigger.publish(PoseStamped());spin(.8)
+                scan_routes=[r for r in routes if r.mode==2]
+                self.assertTrue(scan_routes)
+                first=scan_routes[-1]
+                for i in range(1,11):
+                    state.update(x=.02*i,yaw=.04*i);spin(.1)
+                # Semantic inference returns its old exposure, while live pose
+                # has advanced 20 cm / 23 degrees. This must not rewind odometry.
+                f.observation_id=1;apply();spin(.3)
+                bodies=[m for m in markers if m.ns=='robot_position']
+                self.assertAlmostEqual(bodies[-1].pose.position.x,.2)
+                self.assertAlmostEqual(bodies[-1].pose.orientation.z,math.sin(.2))
+                self.assertEqual({r.route_id for r in routes if r.mode==2},{first.route_id})
+                self.assertFalse([a for a in actions if a.data in (1,2,3,4,5)])
+                pause.publish(Bool(data=True));spin(.3);self.assertEqual(routes[-1].mode,0)
+                pause.publish(Bool(data=False));spin(.7)
+                self.assertEqual(routes[-1].mode,2)
+                self.assertAlmostEqual(routes[-1].rotation,2*math.pi-.4,delta=.02)
+                state['publish']=False;spin(.7)
+                self.assertEqual(routes[-1].mode,0)
+                self.assertEqual(routes[-1].reason,'waiting_for_fresh_laser')
+            finally:
+                node.destroy_node();rclpy.shutdown();terminate(child)
+                log.flush()
+
+    def stream(self, fault):
+        rclpy.init();node=rclpy.create_node('continuous_executor_test')
+        pub=node.create_publisher(ContinuousRoute,PREFIX+'route',1)
+        beat=node.create_publisher(String,PREFIX+'heartbeat',1)
+        stop=node.create_publisher(Empty,PREFIX+'stop',10)
+        statuses=[];node.create_subscription(ContinuousStatus,PREFIX+'continuous_status',statuses.append,10)
+        child=None
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);run=root/'run'
+                with (root/'log').open('w+') as log:
+                    child=subprocess.Popen([sys.executable,'-c',STREAM_CHILD,str(run),fault],cwd=ROOT,stdout=log,stderr=log)
+                    until=time.monotonic()+8
+                    while not (run/'ready.json').exists() and child.poll() is None and time.monotonic()<until:
+                        rclpy.spin_once(node,timeout_sec=.02)
+                    self.assertTrue((run/'ready.json').exists())
+                    start=time.monotonic();last=0.
+                    while child.poll() is None and time.monotonic()-start<6:
+                        elapsed=time.monotonic()-start
+                        if elapsed-last>.08:
+                            last=elapsed;stamp=node.get_clock().now()
+                            if fault!='stale' or elapsed<1.5:
+                                pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
+                                    episode_token=42,route_id=1+int(elapsed/.5),mode=1,
+                                    points=[Point(x=0.,y=0.),Point(x=1.,y=0.)]))
+                            beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
+                        if fault=='ok' and elapsed>2.5:stop.publish(Empty())
+                        rclpy.spin_once(node,timeout_sec=.01)
+                    if child.poll() is None: child.terminate();child.wait(timeout=4)
+                    log.seek(0);detail=log.read()
+                    report=json.loads((run/'summary.json').read_text())
+                    events=json.loads((run/'can-events.json').read_text())
+                    self.assertEqual(events[-1]['v'],0.)
+                    self.assertTrue(report['final_stop']['stationary_feedback_verified'])
+                    if fault=='ok':
+                        self.assertTrue(report['completed'],detail)
+                        moving=[i for i,e in enumerate(events) if e['v']>0]
+                        self.assertGreater(len(moving),50)
+                        self.assertTrue(all(e['v']>0 for e in events[moving[0]:moving[-1]+1]))
+                        self.assertGreater(report['continuous_metrics']['distance_m'],.03)
+                    else:
+                        self.assertIn('error',report,detail)
+                        if fault=='obstacle':self.assertTrue(all(e['v']==0 for e in events))
+                        else:self.assertIn('Stale',report['error'])
+        finally:
+            if child is not None and child.poll() is None:child.terminate();child.wait(timeout=4)
+            node.destroy_node();rclpy.shutdown()
+
+    def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
+    def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')
+    def test_stream_stale_route_stops_even_with_live_semantics(self):self.stream('stale')

@@ -7,6 +7,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
 import os
 import math
@@ -27,6 +28,7 @@ def generate_launch_description():
     depth_topic_arg = DeclareLaunchArgument('depth_topic_', default_value='/real_world/normalized_depth')
     occupancy_source_arg = DeclareLaunchArgument('occupancy_source', default_value='laser_front150',
         choices=['laser_front150', 'depth'])
+    continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     cx_arg = DeclareLaunchArgument('cx_')
     cy_arg = DeclareLaunchArgument('cy_')
     fx_arg = DeclareLaunchArgument('fx_')
@@ -54,6 +56,7 @@ def generate_launch_description():
                 'is_real_world': True,
                 'navigation.shared_review': True,
                 'navigation.step_sync': True,
+                'navigation.continuous': ParameterValue(LaunchConfiguration('continuous'), value_type=bool),
                 'review.enabled': True,
                 'review.automatic': True,
                 'review.fused': True,
@@ -164,6 +167,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         # Arguments
+        continuous_arg,
         map_size_x_arg,
         map_size_y_arg,
         odometry_topic_arg,

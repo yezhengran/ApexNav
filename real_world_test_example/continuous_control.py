@@ -1,0 +1,156 @@
+"""Pure environmental path follower; no ROS, hardware or model dependencies."""
+import math
+from copy import deepcopy
+import threading
+import time
+
+from .action_execution import StopProbe, validate_pose
+from .environment_pose import relative_motion
+
+
+def wrap(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def lookahead(points, xy, distance=.30):
+    """Project onto the nearest segment, then walk along the polyline."""
+    if len(points) < 2:
+        raise StopProbe('Path needs at least two points')
+    best = None
+    for i, (a, b) in enumerate(zip(points, points[1:])):
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        length2 = dx*dx+dy*dy
+        t = max(0., min(1., ((xy[0]-a[0])*dx+(xy[1]-a[1])*dy)/length2)) if length2 else 0.
+        q = (a[0]+t*dx, a[1]+t*dy)
+        error = math.dist(xy, q)
+        if best is None or error < best[0]: best = (error, i, q)
+    error, i, q = best
+    if error > .25: raise StopProbe('Robot left the planned path corridor')
+    for b in points[i+1:]:
+        length = math.dist(q, b)
+        if length >= distance:
+            return tuple(q[j]+distance/length*(b[j]-q[j]) for j in range(2))
+        distance -= length
+        q = b
+    return points[-1]
+
+
+class Follower:
+    """50 Hz streaming controller, independent of semantic observation cadence."""
+    def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=4*math.pi):
+        self.token, self.origin, self.previous_pose = token, deepcopy(pose), deepcopy(pose)
+        self.previous_tick = self.progress_time = now
+        self.progress_pose = deepcopy(pose)
+        self.distance = self.turn = self.command_distance = self.command_turn = 0.
+        self.distance_limit, self.turn_limit = distance_limit, turn_limit
+        self.previous_command = (0., 0.)
+        self.route_id, self.route_signature, self.scan_target = -1, None, None
+        self.reached = False
+        self.validate(pose, now)
+
+    def validate(self, pose, now):
+        validate_pose(pose, now)
+        if (pose['source'] != 'lidar' or pose.get('session_id') != self.origin.get('session_id')
+                or pose['sequence'] < self.previous_pose['sequence']):
+            raise StopProbe('Continuous navigation requires the same live laser session')
+
+    def command(self, route, pose, now, wall_ns, heartbeat_ns):
+        dt = now-self.previous_tick
+        if not 0 <= dt <= .1: raise StopProbe('Continuous control loop delayed')
+        self.previous_tick = now
+        self.validate(pose, now)
+        if pose['sequence'] != self.previous_pose['sequence']:
+            delta = relative_motion(self.previous_pose, pose)
+            if delta['drive_axle_displacement_m'] > .12 or abs(delta['yaw_rad']) > math.radians(10):
+                raise StopProbe('Environmental pose jumped')
+            self.distance += delta['drive_axle_displacement_m']
+            self.turn += abs(delta['yaw_rad'])
+            self.previous_pose = deepcopy(pose)
+        self.command_distance += abs(self.previous_command[0])*dt
+        self.command_turn += abs(self.previous_command[1])*dt
+        if (max(self.distance, self.command_distance) > self.distance_limit
+                or max(self.turn, self.command_turn) > self.turn_limit):
+            raise StopProbe('Continuous task travel budget exceeded')
+        if route is None:
+            self.previous_command = (0., 0.)
+            return (0, 0)
+        if (route['token'] != self.token or route['frame'] != 'world'
+                or not 0 <= wall_ns-route['stamp_ns'] <= 750_000_000
+                or route['id'] < self.route_id or route['mode'] not in (0, 1, 2, 3)):
+            raise StopProbe('Stale, regressed or wrong-task route')
+        signature = (route['mode'], tuple(map(tuple, route['points'])), route['heading'], route['rotation'])
+        if not all(math.isfinite(x) for x in [route['heading'], route['rotation'], *[v for p in route['points'] for v in p]]):
+            raise StopProbe('Nonfinite route')
+        if route['id'] == self.route_id and signature != self.route_signature:
+            raise StopProbe('Route changed without revision')
+        if route['id'] != self.route_id:
+            self.route_id, self.route_signature = route['id'], signature
+            if route['mode'] == 2:
+                if not 0 < route['rotation'] <= 2*math.pi: raise StopProbe('Invalid scan angle')
+                self.scan_target = pose['yaw_rad']+route['rotation']
+            self.reached = False
+        mode = route['mode']
+        if mode == 0:
+            self.previous_command = (0., 0.)
+            self.progress_pose, self.progress_time = deepcopy(pose), now
+            return (0, 0)
+        if not 0 <= wall_ns-heartbeat_ns <= 750_000_000:
+            raise StopProbe('Semantic transport heartbeat expired')
+        v = 0.
+        if mode == 1:
+            target = lookahead(route['points'], pose['xy_m'])
+            remaining = math.dist(pose['xy_m'], route['points'][-1])
+            error = wrap(math.atan2(target[1]-pose['xy_m'][1], target[0]-pose['xy_m'][0])-pose['yaw_rad'])
+            self.reached = remaining < .08
+            if abs(error) < .5 and not self.reached:
+                v = min(.03, max(.008, remaining*.2))*max(0., math.cos(error))
+        elif mode == 2:
+            error = self.scan_target-pose['yaw_rad']
+            if error < -.08: raise StopProbe('Scan overshoot')
+            self.reached = error <= .015
+        else:
+            error = wrap(route['heading']-pose['yaw_rad'])
+            self.reached = abs(error) <= .04
+        w = max(-(.06 if v else .1), min(.06 if v else .1, .8*error))
+        if self.reached:
+            v = w = 0.
+        else:
+            # Acceleration limiting survives replans: a new route is not a stop.
+            pv, pw = self.previous_command
+            v = max(pv-.04*dt, min(pv+.04*dt, v))
+            w = max(pw-.20*dt, min(pw+.20*dt, w))
+            if v > 0: w = max(-.06, min(.06, w))
+        d = relative_motion(self.progress_pose, pose)
+        if (not (v or w) or d['drive_axle_displacement_m'] > .001 or abs(d['yaw_rad']) > .002):
+            self.progress_pose, self.progress_time = deepcopy(pose), now
+        elif now-self.progress_time > 3.:
+            raise StopProbe('No environmental motion progress')
+        self.previous_command = (v, w)
+        return round(v*1000), round(w*1000)
+
+
+class InferenceSlot:
+    """Exactly one immutable exposure in flight. No queue of stale images."""
+    def __init__(self):
+        self.thread = None
+        self.result = self.error = None
+        self.started = None
+
+    def start(self, operation):
+        if self.thread is not None: raise RuntimeError('Inference already in flight')
+        self.result = self.error = None
+        self.started = time.monotonic()
+        def work():
+            try: self.result = operation()
+            except BaseException as exc: self.error = exc
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+
+    def ready(self):
+        return self.thread is not None and not self.thread.is_alive()
+
+    def take(self):
+        if not self.ready(): raise RuntimeError('Inference not ready')
+        self.thread = None
+        if self.error is not None: raise self.error
+        return self.result

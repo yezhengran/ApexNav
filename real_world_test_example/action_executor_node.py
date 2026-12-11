@@ -163,6 +163,7 @@ def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False, m
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
+    p.add_argument('--continuous', action='store_true')
     p.add_argument('--navigation-session', action='store_true',
                    help='Explicit bounded whole-task profile: at most 64 actions, 6 m, 720 degrees, 840 s')
     p.add_argument('--motion-profile', choices=tuple(MOTION_TOLERANCES), default='strict')
@@ -190,6 +191,8 @@ def arguments(argv=None):
         p.error('Starting clearance only applies to explicit laser-plane mode')
     if args.motion_profile == 'navigation' and (args.scan_profile != 'front150' or args.collision_source != 'lidar-plane'):
         p.error('Navigation tolerance requires front150 laser localization and collision checking')
+    if args.continuous and (not args.navigation_session or args.collision_source != 'lidar-plane' or args.scan_profile != 'front150'):
+        p.error('Continuous execution requires the bounded front150 navigation session')
     limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
     if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
             and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
@@ -201,7 +204,7 @@ def arguments(argv=None):
 def main(argv=None):
     args = arguments(argv)
     if not args.execute:
-        print(json.dumps(dict(mode='offline-plan', opens_device=False, starts_motion=False,
+        print(json.dumps(dict(mode='offline-plan', continuous=args.continuous, opens_device=False, starts_motion=False,
             action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
             requires_observed_floor=args.collision_source=='rgbd-lidar',
@@ -217,7 +220,7 @@ def main(argv=None):
     from .can_odometry import interface_info
     from .tracer_turn_10deg import require_idle_commands
     args.output.mkdir(parents=True, exist_ok=False)
-    report = dict(task_token=args.task_token, receipts=[], completed=False,
+    report = dict(task_token=args.task_token, continuous=args.continuous, receipts=[], completed=False,
         motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
         pose_source='lidar', can_role='fault_checks_only',
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
@@ -258,7 +261,8 @@ def main(argv=None):
                     pending.append(data)
             except Exception:
                 stop_event.set()
-        node.create_subscription(String, '/real_world/objectnav/action_request', request, 10)
+        if not args.continuous:
+            node.create_subscription(String, '/real_world/objectnav/action_request', request, 10)
         for topic in ('/real_world/objectnav/stop', '/traj_server/stop'):
             node.create_subscription(Empty, topic, lambda _: stop_event.set(), 10)
         # Separate ROS callback thread keeps stop messages responsive while
@@ -286,30 +290,35 @@ def main(argv=None):
                 io.feedback.check(time.monotonic(), stationary=True)
         (args.output/'ready.json').write_text(json.dumps(dict(task_token=args.task_token,
             ready=True, stamp_ns=time.time_ns()))+'\n')
-        previous_id, used_forward, used_turn = 0, 0., 0.
-        while not cancelled():
-            tick = time.monotonic()
-            io.receive(0); io.feedback.check(time.monotonic(), stationary=True, commanded=True)
-            pose = sensors.pose(); validate_pose(pose, time.monotonic())
-            with request_lock: item = pending[0] if pending else None
-            if item is not None:
-                item = validate_request(item, args.task_token, previous_id, time.time_ns())
-                used_forward += item['forward_m']; used_turn += abs(math.degrees(item['yaw_rad']))
-                if (len(report['receipts']) >= args.max_actions or used_forward > args.max_forward_m+1e-9
-                        or used_turn > args.max_turn_deg+1e-9
-                        or time.monotonic()+item['max_duration_s']+2 > started+args.seconds):
-                    raise StopProbe('Approved action/session budget exceeded')
-                watchdog = CommandWatchdog(io); watchdog.start()
-                receipt = execute_action(item, io, sensors, watchdog, cancelled=cancelled, motion_profile=args.motion_profile)
-                report['receipts'].append(receipt); previous_id = item['request_id']
-                with request_lock: pending.clear()
-                pub.publish(String(data=json.dumps(receipt)))
-                if receipt['status'] != 'completed': raise StopProbe(receipt.get('error', 'Action failed'))
-                if len(report['receipts']) == args.max_actions: break
-            else:
-                io.send(0x111, motion_payload(0, 0))
-                time.sleep(max(0., .02-(time.monotonic()-tick)))
-        report['completed'] = bool(report['receipts']) and all(r['status']=='completed' for r in report['receipts'])
+        if args.continuous:
+            from .continuous_executor import run_stream
+            report['continuous_metrics'] = run_stream(node, args, io, sensors, cancelled)
+            report['completed'] = stop_event.is_set() and time.monotonic()-started < args.seconds
+        else:
+            previous_id, used_forward, used_turn = 0, 0., 0.
+            while not cancelled():
+                tick = time.monotonic()
+                io.receive(0); io.feedback.check(time.monotonic(), stationary=True, commanded=True)
+                pose = sensors.pose(); validate_pose(pose, time.monotonic())
+                with request_lock: item = pending[0] if pending else None
+                if item is not None:
+                    item = validate_request(item, args.task_token, previous_id, time.time_ns())
+                    used_forward += item['forward_m']; used_turn += abs(math.degrees(item['yaw_rad']))
+                    if (len(report['receipts']) >= args.max_actions or used_forward > args.max_forward_m+1e-9
+                            or used_turn > args.max_turn_deg+1e-9
+                            or time.monotonic()+item['max_duration_s']+2 > started+args.seconds):
+                        raise StopProbe('Approved action/session budget exceeded')
+                    watchdog = CommandWatchdog(io); watchdog.start()
+                    receipt = execute_action(item, io, sensors, watchdog, cancelled=cancelled, motion_profile=args.motion_profile)
+                    report['receipts'].append(receipt); previous_id = item['request_id']
+                    with request_lock: pending.clear()
+                    pub.publish(String(data=json.dumps(receipt)))
+                    if receipt['status'] != 'completed': raise StopProbe(receipt.get('error', 'Action failed'))
+                    if len(report['receipts']) == args.max_actions: break
+                else:
+                    io.send(0x111, motion_payload(0, 0))
+                    time.sleep(max(0., .02-(time.monotonic()-tick)))
+            report['completed'] = bool(report['receipts']) and all(r['status']=='completed' for r in report['receipts'])
         report['task_navigation_success'] = False  # A bounded action receipt is not semantic arrival.
     except Exception as exc:
         report['error'] = type(exc).__name__+': '+str(exc)

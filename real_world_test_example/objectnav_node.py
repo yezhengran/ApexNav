@@ -26,6 +26,7 @@ def arguments(argv=None):
     p.add_argument('--fusion-threshold', type=float)
     p.add_argument('--run', action='store_true')
     p.add_argument('--navigate', action='store_true')
+    p.add_argument('--continuous', action='store_true', help='Async perception with shared continuous path transport')
     p.add_argument('--output', type=Path)
     p.add_argument('--budget-cny', type=float, default=1.)
     p.add_argument('--budget-ledger', type=Path,
@@ -40,6 +41,7 @@ def arguments(argv=None):
     p.add_argument('--base-frame', default='base_link')
     p.add_argument('--localization-status-topic', default='/real_world/localization_status')
     a = p.parse_args(argv)
+    if a.continuous and not a.navigate: p.error('--continuous requires --navigate')
     if a.navigate and not a.run: p.error('--navigate requires --run')
     if a.run and a.output is None: p.error('--run requires a new --output directory')
     if not 0 < a.budget_cny <= 20 or not 0 < a.task_timeout <= 3600:
@@ -100,11 +102,12 @@ def run(args):
     from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
     from geometry_msgs.msg import PoseStamped
     from nav_msgs.msg import Odometry
-    from std_msgs.msg import Header, Int32, Float64MultiArray, Empty, String
+    from std_msgs.msg import Header, Int32, Float64MultiArray, Empty, String, Bool
     from rcl_interfaces.srv import GetParameters
     from tf2_ros import Buffer, TransformListener
     from plan_env.msg import (NavigationObservation, MultipleMasksWithConfidence,
-                              DetectionAssociation, ReviewEvidence, ScoredReviewResult, CandidateComparison)
+                              DetectionAssociation, ReviewEvidence, ScoredReviewResult, CandidateComparison,
+                              ContinuousRoute, ContinuousStatus)
     from plan_env.srv import ApplyObservation
     from vlm.qwen_review import QwenReviewer
     from vlm.detector.grounding_dino import GroundingDINOClient
@@ -172,6 +175,16 @@ def run(args):
             self.parameters = self.create_client(GetParameters, '/exploration_node/get_parameters')
             self.calibration = None
             self.deadline = time.monotonic()+args.task_timeout
+            self.continuous_route = self.continuous_status = None
+            if args.continuous:
+                self.heartbeat = self.create_publisher(String, PREFIX+'heartbeat', 1)
+                self.pause = self.create_publisher(Bool, PREFIX+'perception_pause', 1)
+                self.create_timer(.1, lambda: self.heartbeat.publish(String(data=json.dumps(
+                    dict(token=token, stamp_ns=self.get_clock().now().nanoseconds)))))
+                self.create_subscription(ContinuousRoute, PREFIX+'route',
+                    lambda msg: setattr(self, 'continuous_route', msg), 1)
+                self.create_subscription(ContinuousStatus, PREFIX+'continuous_status',
+                    lambda msg: setattr(self, 'continuous_status', msg), 1)
 
         def wait(self, predicate, timeout=10.):
             end = min(self.deadline, time.monotonic()+timeout)
@@ -262,20 +275,28 @@ def run(args):
             names = ['is_real_world', 'navigation.shared_review', 'navigation.step_sync',
                      'review.choice', 'review.annular', 'review.choice_no_frontier',
                      'map_ros/fx', 'map_ros/fy', 'map_ros/cx', 'map_ros/cy']
+            if args.continuous: names.append('navigation.continuous')
             future = self.parameters.call_async(GetParameters.Request(names=names))
             self.wait(future.done, 5.)
             values = future.result().values
             if len(values) != len(names) or not all(v.bool_value for v in values[:6]):
                 raise RuntimeError('Wrong planner: physical shared review profile required')
-            actual = [v.double_value for v in values[6:]]
+            if args.continuous and not values[-1].bool_value: raise RuntimeError('Continuous planner required')
+            actual = [v.double_value for v in values[6:10]]
             if not np.allclose(actual, [info.k[0], info.k[4], info.k[2], info.k[5]], atol=1e-5, rtol=0):
                 raise RuntimeError('Planner intrinsics do not match RGB-D calibration')
 
-        def observe(self, step, action=None, after_ns=0):
-            frame, stamp, camera, base = self.capture(after_ns)
+        def infer(self, captured):
+            # Only immutable capture data and local model clients cross threads.
+            frame = captured[0]
             masks, scores, labels = proposals(frame.rgb, query, detector, sam, policy['distractors'])
             scene_score = float(itm.cosine(frame.rgb, policy['scene_prompt']))
             if not math.isfinite(scene_score): raise ValueError('Invalid ITM')
+            return captured, masks, scores, labels, scene_score
+
+        def observe(self, step, action=None, after_ns=0, prepared=None):
+            captured, masks, scores, labels, scene_score = prepared or self.infer(self.capture(after_ns))
+            frame, stamp, camera, base = captured
             result = view.observe_frame(frame, masks, scores, labels, step, action)
             header = Header(stamp=stamp, frame_id=args.world_frame)
             detections = MultipleMasksWithConfidence(header=header, episode_token=token, observation_id=step)
@@ -309,6 +330,60 @@ def run(args):
                 candidate_ids=[e['candidate'] for e in view.latest_rows]), indent=2)+'\n')
             if result is not None:
                 self.inspection_request([]); self.submit(result)
+
+        def wait_stopped(self):
+            def stopped():
+                route, status = self.continuous_route, self.continuous_status
+                if route is None or status is None: return False
+                stamp = Time.from_msg(status.header.stamp).nanoseconds
+                return (route.episode_token == status.episode_token == token and route.mode == 0
+                    and route.route_id == status.route_id and status.stopped
+                    and 0 <= self.get_clock().now().nanoseconds-stamp <= 300_000_000)
+            self.wait(stopped, 4.)
+
+        def continuous_run(self):
+            from .continuous_control import InferenceSlot
+            slot = InferenceSlot()
+            step = 0
+            while time.monotonic() < self.deadline:
+                rclpy.spin_once(self, timeout_sec=.02)
+                if self.actions:
+                    action = self.actions.popleft()
+                    if action == 0: return
+                    self.wait_stopped()
+                    # A review request freezes its observation lineage. Do not
+                    # commit an in-flight newer exposure beneath that request.
+                    if slot.thread is not None:
+                        self.wait(slot.ready, max(.01, 30-(time.monotonic()-slot.started)))
+                        slot.take()
+                    if action in (6, 11):
+                        step += 1
+                        self.observe(step, after_ns=self.get_clock().now().nanoseconds)
+                    if action == 11 or (action == 6 and view.active is None):
+                        self.state_pub.publish(Int32(data=2))
+                    elif action in (6, 7, 8, 9, 10):
+                        self.dispatch(action, step)
+                    else:
+                        raise RuntimeError('Discrete motion received in continuous mode')
+                    continue
+                if slot.thread is None:
+                    captured = self.capture()
+                    # Capture pumps ROS: a semantic checkpoint can arrive here.
+                    if self.actions: continue
+                    slot.start(lambda captured=captured: self.infer(captured))
+                elif slot.ready():
+                    prepared = slot.take()
+                    if time.time()-prepared[0][0].stamp > 30.:
+                        raise RuntimeError('Perception result exceeded 30 s age limit')
+                    paused = view.active is not None
+                    if paused:
+                        self.pause.publish(Bool(data=True)); self.wait_stopped()
+                    step += 1
+                    self.observe(step, prepared=prepared)
+                    if paused: self.pause.publish(Bool(data=False))
+                elif time.monotonic()-slot.started > 30.:
+                    raise RuntimeError('Local inference timed out during navigation')
+            raise RuntimeError('Continuous ObjectNav deadline')
 
         def dispatch(self, action, step):
             if action == 8:
@@ -358,15 +433,18 @@ def run(args):
         if args.navigate:
             node.wait(lambda: node.state == 1)
             node.trigger.publish(PoseStamped())
-            step = 0
-            while True:
-                node.wait(lambda: bool(node.actions), timeout=30.)
-                action = node.actions.popleft()
-                if action == 0: break
-                step = node.dispatch(action, step)
+            if args.continuous:
+                node.continuous_run()
+            else:
+                step = 0
+                while True:
+                    node.wait(lambda: bool(node.actions), timeout=30.)
+                    action = node.actions.popleft()
+                    if action == 0: break
+                    step = node.dispatch(action, step)
         (args.output/'result.json').write_text(json.dumps(dict(
             state='planner_stopped' if args.navigate else 'stationary_observation_applied',
-            planner_result=node.planner_result, task_token=token, reviewed_objects=view.histories,
+            planner_result=node.planner_result, continuous=args.continuous, task_token=token, reviewed_objects=view.histories,
             step_budget_fallback=False), default=lambda value: list(value) if isinstance(value, set) else str(value), indent=2)+'\n')
     except Exception as exc:
         (args.output/'error.json').write_text(json.dumps(dict(error=type(exc).__name__, message=str(exc), step=view.step))+'\n')
