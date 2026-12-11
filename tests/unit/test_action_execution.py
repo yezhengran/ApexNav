@@ -26,6 +26,50 @@ def request(action=1):
 
 
 class ActionExecutionTests(unittest.TestCase):
+    def test_navigation_tolerates_motion_error_but_keeps_bounded_laser_motion(self):
+        forward = ActionGuard(request(), pose(), (0,0), 100., motion_profile='navigation')
+        forward.final(pose(x=.29, y=.07, angle=7), 100.02)
+        with self.assertRaises(StopProbe):
+            ActionGuard(request(), pose(), (0,0), 100.).final(pose(x=.29), 100.02)
+        for bad in (pose(x=.321), pose(y=.081), pose(angle=10.1), pose(x=-.021),
+                    pose(mono=99.79), dict(pose(), source='can'), dict(pose(), source='rgbd')):
+            with self.subTest(bad=bad), self.assertRaises(StopProbe): forward.measure(bad, 100.)
+        for action, angle in ((2,21.), (3,-21.)):
+            turn = ActionGuard(request(action), pose(), (0,0), 100., motion_profile='navigation')
+            turn.final(pose(angle, x=.10), 100.02)
+            for bad in (pose(x=.121), pose(angle=25 if action == 2 else -25)):
+                with self.assertRaises(StopProbe): turn.measure(bad, 100.02)
+        with self.assertRaisesRegex(StopProbe, 'requires laser'):
+            ActionGuard(request(), dict(pose(), source='rgbd', exposure_monotonic_s=100.),
+                        (0,0), 100., motion_profile='navigation')
+
+    def test_navigation_progress_wait_does_not_increase_command_or_time_limits(self):
+        guard = ActionGuard(request(), pose(), (0,0), 100., motion_profile='navigation')
+        for i in range(1,100):
+            now=100+i*.02
+            (v,w),_=guard.command(pose(mono=now), (0,0), now)
+            self.assertLessEqual(v,30); self.assertLessEqual(abs(w),60)
+        with self.assertRaisesRegex(StopProbe, 'Control loop'):
+            guard.command(pose(mono=102.2), (0,0), 102.2)
+        # Continuous fresh tracking without progress still times out at 3 s.
+        guard = ActionGuard(request(), pose(), (0,0), 100., motion_profile='navigation')
+        for i in range(1,150):
+            now=100+i*.02; guard.command(pose(mono=now), (0,0), now)
+        with self.assertRaisesRegex(StopProbe, 'No environmental progress'):
+            guard.command(pose(mono=103.02), (0,0), 103.02)
+
+    def test_navigation_feedback_keeps_stationary_and_fault_checks(self):
+        feedback=Feedback(); feedback.motion_profile='navigation'; feedback.turning=True
+        feedback.update(0x221,struct.pack('>hhhh',-16,210,0,0),100.)
+        for value in [(21,0,0,0),(-21,0,0,0),(0,221,0,0),(0,0,1,0)]:
+            with self.assertRaises(StopProbe):feedback.update(0x221,struct.pack('>hhhh',*value),100.)
+        feedback.update(0x211,struct.pack('>BBHHBB',0,1,250,0,0,0),100.)
+        feedback.update(0x311,struct.pack('>ii',0,0),100.)
+        feedback.update(0x221,struct.pack('>hhhh',8,0,0,0),100.)
+        with self.assertRaisesRegex(StopProbe,'not stationary'):feedback.check(100.,stationary=True)
+        with self.assertRaisesRegex(StopProbe,'Missing/stale'):feedback.check(101.)
+        with self.assertRaises(StopProbe):feedback.update(0x211,struct.pack('>BBHHBB',0,1,250,1,0,0),100.)
+
     def test_turn_feedback_tolerance_keeps_forward_and_stop_checks(self):
         feedback = Feedback()
         with self.assertRaisesRegex(StopProbe, 'v=-8 mm/s'):

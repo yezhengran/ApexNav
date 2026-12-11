@@ -14,6 +14,17 @@ from tests.unit.test_record_static_sensors import fixture, encode
 
 
 class ProbeSensorTests(unittest.TestCase):
+    def test_navigation_registration_is_forwarded_without_launching_devices(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sensors,'LiveLaserStream') as stream:
+            session=sensors.ProbeSensors(Path(tmp),navigation=True,close_revolution=False,
+                scan_profile='front150',registration_profile='front150_navigation')
+            session.laser=Mock(stdout=io.BytesIO(b'')); session.laser_started_wall=1000.
+            stream.return_value.records=[]
+            session._record_laser()
+            self.assertEqual(stream.call_args.kwargs['registration_profile'],'front150_navigation')
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+            sensors.ProbeSensors(Path(tmp),registration_profile='front150_navigation')
+
     def test_constructor_and_close_without_start_never_launch(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(sensors.subprocess, 'Popen') as launch:
             session = sensors.ProbeSensors(Path(directory))

@@ -44,6 +44,8 @@ class LaserTracker:
         self.scan_profile = scan_profile
         self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
         if self.registration_profile not in POLICIES: raise ValueError('Unknown registration profile')
+        if self.registration_profile == 'front150_navigation' and scan_profile != 'front150':
+            raise ValueError('Navigation registration requires front150 beams')
         self.beams = beam_mask(metadata, laser_mount, scan_profile)
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
@@ -152,12 +154,14 @@ class LaserTracker:
 class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
     def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
-                 allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None):
+                 allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None,
+                 registration_profile=None):
         if scan_count not in (50, 600, 9000): raise ValueError('Invalid finite scan count')
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
         self.max_keyframe_scans = max_keyframe_scans
         self.scan_profile, self.laser_mount = scan_profile, laser_mount
+        self.registration_profile = registration_profile
         self.clock = clock
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
@@ -187,7 +191,8 @@ class LiveLaserStream:
                         scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.keyframes,
                         allow_resolution_fallback=self.allow_resolution_fallback,
                         max_keyframe_scans=self.max_keyframe_scans,
-                        scan_profile=self.scan_profile, laser_mount=self.laser_mount)
+                        scan_profile=self.scan_profile, laser_mount=self.laser_mount,
+                        registration_profile=self.registration_profile)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)

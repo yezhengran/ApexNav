@@ -5,6 +5,17 @@
 RGB-D用于目标检测、深度与复查。保持原融合、条件Qwen、Top5和主动再观测；
 实机无400步后退化规则，失败不自动重启。
 
+2026-12-11按用户要求，整轮入口默认`--tolerance-profile navigation`：
+动作完成/纠偏/发布指标使用前方150°雷达，RGB-D只用于找物。
+25cm前进的终点允许20–30cm、横向偏差最多8cm、终点朝向偏差最多8°；
+18°转向终点允许14–22°、轮轴中点偏移最多12cm。运行中仍瞄准25cm和18°，
+实际结果如实写入回执，不把容差范围内的结果改成理想值。
+雷达配准采用`front150_navigation`，允许25%重叠、5cm中位残差、10cm的80分位残差、
+正反配准差最多4cm/2°；这些是接受界限，不是精度保证。
+`--tolerance-profile strict`恢复先前整轮的运动界限和`front150_relaxed`雷达配置。
+每轮`source.json`及执行器报告保存实际档位和数值，详见
+[宽松档验证记录](../docs/experiments/2026-12-11-tracer-navigation-tolerance.zh-CN.md)。
+
 默认`/usr/bin/python3 -m real_world_test_example.navigation_session`仅输出计划。
 实际`--execute`仍须在说明本轮内容、时长、是否运动后，等待操作者本次放稳确认。
 `--cloud-review`表示本任务已获图片上传授权，必须指定已有`--budget-ledger`，不能重置费用。

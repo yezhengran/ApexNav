@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 import numpy as np
 from .laser_tracking import LaserTracker
+from .laser_registration import POLICIES
 from .environment_pose import BasePose
 from .record_static_sensors import validate_laser
 
@@ -41,7 +42,7 @@ def replay(path, registration_profile='front150_relaxed'):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--laser-jsonl',type=Path);parser.add_argument('--output',type=Path)
-    parser.add_argument('--registration-profile',choices=('strict','front150_relaxed'),default='front150_relaxed')
+    parser.add_argument('--registration-profile',choices=tuple(POLICIES),default='front150_relaxed')
     args=parser.parse_args(argv)
     if args.laser_jsonl is None:
         print(json.dumps(dict(mode='offline-plan',opens_device=False,starts_motion=False)));return 0

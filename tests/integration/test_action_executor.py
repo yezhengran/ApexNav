@@ -40,7 +40,11 @@ class Sensors:
     def start(self):pass
     def close(self):pass
     def pose(self):
-        io=IO.instance; io.advance(); return pose(x=io.x,mono=time.monotonic())
+        io=IO.instance; io.advance()
+        # Late pose error exercises final acceptance. This transport stub does
+        # not model steering response, so it cannot simulate sustained drift.
+        deviation=min(max((io.x-.20)/.04,0.),1.) if sys.argv[2]=='navigation' else 0.
+        return pose(x=io.x,y=.05*deviation,angle=6*deviation,mono=time.monotonic())
     def check(self,pose,cmd):
         if sys.argv[2]=='obstacle' and cmd!=(0,0): raise RuntimeError('synthetic obstacle')
 node.ActionCanIO=IO; action_sensors.ActionSensors=Sensors
@@ -49,7 +53,8 @@ can_odometry.interface_info=lambda:{}
 tracer_turn_10deg.require_idle_commands=lambda:None
 node.can.stop_and_check=lambda io:(io.send(0x111,node.motion_payload(0,0)) or dict(stationary_feedback_verified=True))
 raise SystemExit(node.main(['--execute','--task-token','42','--sensor-directory','synthetic',
-    '--calibration','synthetic','--output',sys.argv[1],'--seconds','30']))
+    '--calibration','synthetic','--output',sys.argv[1],'--seconds','30',
+    '--motion-profile','navigation' if sys.argv[2]=='navigation' else 'strict']))
 '''
 
 
@@ -91,9 +96,12 @@ class ActionExecutorROS(unittest.TestCase):
                         self.assertTrue(receipts[0]['stopped'])
                         events=json.loads((run/'can-events.json').read_text())
                         self.assertEqual(events[-1]['v'],0.)
-                        if fault=='ok':
+                        if fault in ('ok','navigation'):
                             self.assertEqual(receipts[0]['status'],'completed',output)
                             self.assertGreater(receipts[0]['measurement']['forward_m'],.24)
+                            if fault=='navigation':
+                                self.assertEqual(receipts[0]['motion_profile'],'navigation')
+                                self.assertAlmostEqual(receipts[0]['measurement']['lateral_m'],.05)
                         else:
                             self.assertEqual(receipts[0]['status'],'failed',output)
                             self.assertFalse(result['completed'])
@@ -104,5 +112,6 @@ class ActionExecutorROS(unittest.TestCase):
             node.destroy_node(); rclpy.shutdown()
 
     def test_environment_receipt_after_observed_stop(self):self.exercise('ok')
+    def test_navigation_profile_allows_measured_error_and_still_stops(self):self.exercise('navigation')
     def test_obstacle_prevents_motor_command(self):self.exercise('obstacle')
     def test_ros_stop_interrupts_active_action(self):self.exercise('stop')

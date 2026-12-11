@@ -18,6 +18,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from .laser_tracking import LiveLaserStream
+from .laser_registration import POLICIES
 from .record_static_sensors import CAMERA_PYTHON, ROOT, validate_laser
 from .sensor_geometry import read_snapshot, SnapshotTimingError
 
@@ -31,9 +32,14 @@ URG_SOURCE = Path(__file__).with_name('urg_capture.c')
 class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
-                 max_keyframe_scans=0, scan_profile='full', navigation=False):
+                 max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
+        self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
+        if self.registration_profile not in POLICIES:
+            raise ValueError('Unknown registration profile')
+        if self.registration_profile == 'front150_navigation' and scan_profile != 'front150':
+            raise ValueError('Navigation registration requires front150 beams')
         self.output = output
         self.navigation = navigation
         self.revolution = revolution or navigation
@@ -167,7 +173,8 @@ class ProbeSensors:
         stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles,
             scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution,
             allow_resolution_fallback=self.allow_resolution_fallback,
-            max_keyframe_scans=self.max_keyframe_scans, scan_profile=self.scan_profile, laser_mount=self.laser_mount)
+            max_keyframe_scans=self.max_keyframe_scans, scan_profile=self.scan_profile, laser_mount=self.laser_mount,
+            registration_profile=self.registration_profile)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -285,6 +292,7 @@ class ProbeSensors:
                     allow_resolution_fallback=self.allow_resolution_fallback,
                     max_keyframe_scans=self.max_keyframe_scans,
                     scan_profile=self.scan_profile,
+                    registration_profile=self.registration_profile,
                     errors=errors, camera_frames=len(frames), laser_poses=len(poses), laser_summary=summary,
                     laser_sha256=hashlib.sha256(self.raw).hexdigest(), cloud_api_calls=0)
 

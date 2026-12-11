@@ -18,6 +18,22 @@ class NavigationSessionTests(unittest.TestCase):
             self.assertEqual(session.main([]),0)
         launch.assert_not_called()
         self.assertFalse(json.loads(out.getvalue())['starts_motion'])
+        self.assertEqual(json.loads(out.getvalue())['motion_profile'],'navigation')
+        self.assertEqual(json.loads(out.getvalue())['registration_profile'],'front150_navigation')
+
+    def test_precision_profiles_are_explicit_and_do_not_expand_session_budgets(self):
+        self.assertEqual(session.arguments([]).tolerance_profile,'navigation')
+        self.assertEqual(arguments([]).motion_profile,'strict')
+        with patch.object(session.subprocess,'Popen') as launch, redirect_stdout(io.StringIO()) as out:
+            session.main(['--tolerance-profile','strict'])
+        launch.assert_not_called()
+        report=json.loads(out.getvalue())
+        self.assertEqual(report['registration_profile'],'front150_relaxed')
+        self.assertEqual(report['motion_profile'],'strict')
+        self.assertEqual(report['limits'],session.LIMITS)
+        self.assertEqual(arguments(['--motion-profile','navigation']).motion_profile,'navigation')
+        with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+            arguments(['--motion-profile','navigation','--collision-source','rgbd-lidar'])
 
     def test_expanded_budget_requires_explicit_profile_and_remains_finite(self):
         flags=['--max-actions','64','--max-forward-m','6','--max-turn-deg','720','--seconds','840']

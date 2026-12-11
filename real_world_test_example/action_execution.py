@@ -2,6 +2,7 @@
 
 Pure policy/geometry. No ROS, devices, models, implicit free space or CAN pose.
 """
+from dataclasses import dataclass
 import math
 import struct
 
@@ -9,6 +10,44 @@ import numpy as np
 
 from .environment_pose import relative_motion
 from .tracer_move_10cm import StopProbe, delta32
+
+
+@dataclass(frozen=True)
+class MotionTolerance:
+    forward_reverse_m: float = .01
+    forward_max_m: float = .27
+    lateral_m: float = .035
+    heading_deg: float = 5.
+    turn_reverse_deg: float = 1.
+    turn_max_deg: float = 20.
+    axle_drift_m: float = .06
+    body_drift_m: float = .15
+    forward_final_min_m: float = .24
+    forward_final_max_m: float = .265
+    final_heading_deg: float = 3.
+    turn_final_min_deg: float = 17.
+    turn_final_max_deg: float = 19.5
+    progress_timeout_s: float = 1.5
+    stop_translation_m: float = .01
+    stop_angle_deg: float = .5
+    can_reverse_mm_s: int = 5
+    can_forward_mm_s: int = 50
+    can_turn_linear_mm_s: int = 10
+    can_angular_mrad_s: int = 180
+
+
+MOTION_TOLERANCES = {
+    'strict': MotionTolerance(),
+    # Lower precision for supervised navigation; these are acceptance/fault
+    # bounds, not new command speeds or claims of localization accuracy.
+    'navigation': MotionTolerance(forward_reverse_m=.02, forward_max_m=.32,
+        lateral_m=.08, heading_deg=10., turn_reverse_deg=3., turn_max_deg=24.,
+        axle_drift_m=.12, body_drift_m=.25, forward_final_min_m=.20,
+        forward_final_max_m=.30, final_heading_deg=8., turn_final_min_deg=14.,
+        turn_final_max_deg=22., progress_timeout_s=3., stop_translation_m=.02,
+        stop_angle_deg=1., can_reverse_mm_s=10, can_forward_mm_s=60,
+        can_turn_linear_mm_s=20, can_angular_mrad_s=220),
+}
 
 
 def validate_request(request, token, previous_id, now_ns):
@@ -51,8 +90,11 @@ def validate_pose(pose, now):
 
 
 class ActionGuard:
-    def __init__(self, request, pose, wheels, now):
+    def __init__(self, request, pose, wheels, now, *, motion_profile='strict'):
+        self.tolerance = MOTION_TOLERANCES[motion_profile]
         validate_pose(pose, now)
+        if motion_profile == 'navigation' and pose.get('source') != 'lidar':
+            raise StopProbe('Navigation tolerance requires laser localization')
         self.request, self.origin = request, dict(pose)
         self.started = self.previous_tick = self.last_progress = now
         self.previous_wheels = wheels
@@ -60,22 +102,28 @@ class ActionGuard:
         self.integral = [0., 0.]
         self.previous_command = (0, 0)
         self.sequence = pose['sequence']
+        self.source = pose['source']
         self.best = 0.
 
     def measure(self, pose, now):
         validate_pose(pose, now)
+        if pose['source'] != self.source:
+            raise StopProbe('Environmental pose source changed during action')
         if pose['sequence'] < self.sequence:
             raise StopProbe('Environmental sequence regressed')
         self.sequence = pose['sequence']
         measured = relative_motion(self.origin, pose)
+        tol = self.tolerance
         if self.request['action'] == 1:
-            if (not -.01 <= measured['forward_m'] <= .27 or abs(measured['lateral_m']) > .035
-                    or abs(measured['angle_deg']) > 5):
+            if (not -tol.forward_reverse_m <= measured['forward_m'] <= tol.forward_max_m
+                    or abs(measured['lateral_m']) > tol.lateral_m
+                    or abs(measured['angle_deg']) > tol.heading_deg):
                 raise StopProbe('Forward overshoot, lateral or heading deviation')
         else:
             sign = 1 if self.request['action'] == 2 else -1
-            if (not -1 <= sign*measured['angle_deg'] <= 20
-                    or measured['drive_axle_displacement_m'] > .06 or measured['displacement_m'] > .15):
+            if (not -tol.turn_reverse_deg <= sign*measured['angle_deg'] <= tol.turn_max_deg
+                    or measured['drive_axle_displacement_m'] > tol.axle_drift_m
+                    or measured['displacement_m'] > tol.body_drift_m):
                 raise StopProbe('Turn overshoot, reverse direction or axle drift')
         return measured
 
@@ -110,7 +158,7 @@ class ActionGuard:
             return (0, 0), result
         if progress >= self.best+increment:
             self.best, self.last_progress = progress, now
-        if now-self.last_progress > 1.5:
+        if now-self.last_progress > self.tolerance.progress_timeout_s:
             raise StopProbe('No environmental progress; no automatic retry')
         self.previous_command = tuple(int(np.clip(want, old-step, old+step)) for want, old, step in
                                       zip(desired, self.previous_command, (5, 20)))
@@ -118,10 +166,12 @@ class ActionGuard:
 
     def final(self, pose, now):
         result = self.measure(pose, now)
+        tol = self.tolerance
         if self.request['action'] == 1:
-            valid = .24 <= result['forward_m'] <= .265 and abs(result['angle_deg']) <= 3
+            valid = (tol.forward_final_min_m <= result['forward_m'] <= tol.forward_final_max_m
+                     and abs(result['angle_deg']) <= tol.final_heading_deg)
         else:
-            valid = 17 <= abs(result['angle_deg']) <= 19.5
+            valid = tol.turn_final_min_deg <= abs(result['angle_deg']) <= tol.turn_final_max_deg
         if not valid:
             raise StopProbe('Final environmental displacement outside tolerance')
         return result

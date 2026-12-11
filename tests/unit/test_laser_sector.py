@@ -15,7 +15,7 @@ from real_world_test_example import lidar_mapping_node, lidar_navigation, sensor
 from real_world_test_example.action_executor_node import arguments
 from real_world_test_example.action_sensors import ActionSensors
 from real_world_test_example.laser_sector import beam_mask, mapping_ranges
-from real_world_test_example.laser_tracking import LaserTracker
+from real_world_test_example.laser_tracking import LaserTracker, LiveLaserStream
 from real_world_test_example.laser_registration import scan_cloud, LocalizationRejected, Cloud, register_pair, transform
 from tests.unit.test_record_static_sensors import fixture
 from tests.unit.test_environment_pose import pose
@@ -35,6 +35,40 @@ def room_scan(meta, x=0., y=0., yaw=0.):
 
 
 class FrontSectorTests(unittest.TestCase):
+    def test_navigation_registration_accepts_lower_overlap_without_dead_reckoning(self):
+        from tests.unit.test_laser_registration import room
+        previous=room(); points=previous.points.copy()
+        keep=np.r_[np.arange(28),np.arange(100,128),np.arange(200,228)]
+        other=np.ones(300,bool); other[keep]=False; points[other]+=[5,5]
+        current=Cloud(points,previous.normals)
+        with self.assertRaisesRegex(LocalizationRejected,'overlap'):
+            register_pair(current,previous,quality_profile='front150_relaxed')
+        result,q=register_pair(current,previous,quality_profile='front150_navigation')
+        np.testing.assert_allclose(result,np.eye(3),atol=1e-8)
+        self.assertAlmostEqual(q['overlap'],.28)
+        wall=Cloud(previous.points[:100],previous.normals[:100])
+        for source,target in [(wall,wall),(Cloud(previous.points+[4,4],previous.normals),previous)]:
+            with self.assertRaises(LocalizationRejected):
+                register_pair(source,target,quality_profile='front150_navigation')
+        with self.assertRaises(LocalizationRejected):
+            register_pair(previous,previous,initial=transform(.13),quality_profile='front150_navigation')
+        with patch('real_world_test_example.laser_registration._fit',side_effect=[(transform(.03),{}),(transform(.03),{})]):
+            with self.assertRaisesRegex(LocalizationRejected,'Bidirectional'):
+                register_pair(previous,previous,quality_profile='front150_navigation')
+
+    def test_navigation_profile_reaches_live_tracker_and_keeps_expiry(self):
+        rows=fixture(); clock=[100.01]
+        stream=LiveLaserStream(clock=lambda:clock[0],scan_profile='front150',laser_mount=MOUNT,
+                               registration_profile='front150_navigation')
+        stream.feed((json.dumps(rows[0])+'\n').encode())
+        for row in rows[1:3]:
+            row['ranges_mm']=room_scan(rows[0]); clock[0]=row['receive_monotonic_s']+.01
+            stream.feed((json.dumps(row)+'\n').encode())
+        self.assertEqual(stream.records[-1]['registration_profile'],'front150_navigation')
+        clock[0]+=.21
+        with self.assertRaises(LocalizationRejected):stream.check_fresh()
+        with self.assertRaises(ValueError):LaserTracker(rows[0],registration_profile='front150_navigation')
+
     def test_saved_replay_is_bounded_and_keeps_quality_provenance(self):
         from real_world_test_example.replay_front150 import replay
         from tests.unit.test_record_static_sensors import encode

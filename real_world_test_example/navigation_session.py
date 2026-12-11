@@ -4,6 +4,7 @@ Host owns RGB-D/URG; the ROS child owns planner, archive and the single CAN
 executor. No retries, cached goal, simulated pose or replacement semantic score.
 """
 import argparse
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -14,10 +15,19 @@ import subprocess
 import sys
 import time
 
+from .action_execution import MOTION_TOLERANCES
+from .laser_registration import POLICIES
+
 ROOT = Path(__file__).resolve().parents[1]
 LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=720.,
               task_seconds=800, executor_seconds=840, sensor_seconds=900,
               max_linear_m_s=.03, max_angular_rad_s=.1)
+
+
+def tolerance_config(profile):
+    registration = 'front150_navigation' if profile == 'navigation' else 'front150_relaxed'
+    return dict(motion_profile=profile, motion_tolerance=asdict(MOTION_TOLERANCES[profile]),
+        registration_profile=registration, registration_policy=asdict(POLICIES[registration]))
 
 
 def arguments(argv=None):
@@ -34,6 +44,8 @@ def arguments(argv=None):
     p.add_argument('--task-token', type=int)
     p.add_argument('--target', default='盆栽')
     p.add_argument('--detector-text', default='potted plant')
+    p.add_argument('--tolerance-profile', choices=tuple(MOTION_TOLERANCES), default='navigation',
+                   help='Navigation precision by default; strict restores the prior session tolerances')
     args = p.parse_args(argv)
     if args.execute and (not args.cloud_review or any(getattr(args, k) is None for k in
             ('output','calibration','laser_self_mask','budget_ledger','overlay'))):
@@ -111,6 +123,7 @@ def ros_run(args):
             '--allow-diagnostic-calibration','--output',root/'camera-bridge','--seconds',865))
         # Check idle command processes before starting our own planner.
         children.launch('executor', module('action_executor_node','--execute','--navigation-session',
+            '--motion-profile',args.tolerance_profile,
             '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
             '--collision-source','lidar-plane','--scan-profile','front150',
             '--laser-self-mask',args.laser_self_mask,'--initial-clearance-m',.4,'--padding',.08,
@@ -144,7 +157,8 @@ def ros_run(args):
         report = dict(error=error, seconds=time.monotonic()-started, children=children.exits,
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
-            physical_arrival_requires_observation=True, limits=LIMITS)
+            physical_arrival_requires_observation=True, limits=LIMITS,
+            **tolerance_config(args.tolerance_profile))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report), flush=True)
     return 0 if error is None else 1
@@ -176,6 +190,7 @@ def host_run(args):
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
         limits=LIMITS, task_token=token, target=args.target, scan_profile='front150',
+        **tolerance_config(args.tolerance_profile),
         cloud_review=True, budget_ledger=str(args.budget_ledger), shared_objectnav=True)
     (args.output/'source.json').write_text(json.dumps(source,ensure_ascii=False,indent=2)+'\n')
     old = {}
@@ -183,10 +198,12 @@ def host_run(args):
     try:
         for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,interrupted)
         sensors = children.launch('sensors', module('lidar_navigation','--record','--scans',9000,
+            '--registration-profile',tolerance_config(args.tolerance_profile)['registration_profile'],
             '--with-camera','--output',args.output/'sensors'))
         wait_file(args.output/'sensors/frames/0000.npz',children,['sensors'],8)
         wait_file(args.output/'sensors/laser-scan.json',children,['sensors'],5)
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            '--tolerance-profile',args.tolerance_profile,
             '--target',args.target,'--detector-text',args.detector_text]
         for flag in ('output','calibration','laser-self-mask','budget-ledger','overlay'):
             child_args.extend(['--'+flag,str(container_path(getattr(args,flag.replace('-','_'))))])
@@ -240,6 +257,7 @@ def main(argv=None):
     args = arguments(argv)
     if not args.execute:
         print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=LIMITS,
+            **tolerance_config(args.tolerance_profile),
             workflow='shared ObjectNav FSM, laser mapping/localization, RGB-D target perception',
             retains=['RGB-D frames/video','occupancy snapshots','trajectory','decisions','CAN receipts']),ensure_ascii=False))
         return 0

@@ -4,6 +4,7 @@ Requires an already-running finite environmental sensor session, a fixed task
 token, observed floor coverage and explicit per-run action/distance budgets.
 """
 import argparse
+from dataclasses import asdict
 import fcntl
 import hashlib
 import json
@@ -16,7 +17,8 @@ import threading
 import time
 
 from . import tracer_move_10cm as can
-from .action_execution import ActionGuard, StopProbe, motion_payload, validate_pose, validate_request
+from .action_execution import (ActionGuard, StopProbe, MOTION_TOLERANCES,
+    motion_payload, validate_pose, validate_request)
 from .environment_pose import relative_motion
 
 
@@ -24,6 +26,7 @@ class Feedback(can.Feedback):
     def __init__(self):
         super().__init__()
         self.turning = False
+        self.motion_profile = 'strict'
 
     def validate_value(self, can_id, value):
         if can_id == 0x221:
@@ -32,8 +35,10 @@ class Feedback(can.Feedback):
             # Keep the forward-only reverse limit outside a turn. Progress,
             # axle drift and completion still come from environmental pose;
             # stationary=True retains the parent's stricter +/-5 mm/s check.
-            low, high = (-10, 10) if self.turning else (-5, 50)
-            if not low <= v <= high or abs(w) > 180 or lateral or steering:
+            tol = MOTION_TOLERANCES[self.motion_profile]
+            low, high = ((-tol.can_turn_linear_mm_s, tol.can_turn_linear_mm_s) if self.turning
+                         else (-tol.can_reverse_mm_s, tol.can_forward_mm_s))
+            if not low <= v <= high or abs(w) > tol.can_angular_mrad_s or lateral or steering:
                 raise StopProbe(f'Unhealthy execution speed feedback: v={v} mm/s, '
                     f'w={w} mrad/s, lateral={lateral}, steering={steering}, '
                     f'linear_limit=[{low},{high}] mm/s')
@@ -98,16 +103,17 @@ class CommandWatchdog:
         if self.worker.is_alive(): self.worker.join(timeout=.3)
 
 
-def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False):
+def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False, motion_profile='strict'):
     """Stop first; only then emit a success receipt backed by environment pose."""
     receipt = {k: request[k] for k in ('task_token', 'request_id', 'action')}
     receipt.update(status='failed', stopped=False, pose_source='lidar')
+    receipt['motion_profile'] = motion_profile
     guard = None
     try:
         pose = sensors.pose()
         io.feedback.check(time.monotonic(), stationary=True, commanded=True)
         io.feedback.turning = request['action'] in (2, 3)
-        guard = ActionGuard(request, pose, io.feedback.wheels(), time.monotonic())
+        guard = ActionGuard(request, pose, io.feedback.wheels(), time.monotonic(), motion_profile=motion_profile)
         while True:
             tick = time.monotonic()
             if cancelled() or io.cancelled: raise StopProbe('Task cancelled')
@@ -144,7 +150,8 @@ def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False):
             io.feedback.check(time.monotonic(), stationary=True)
             current = sensors.pose(); validate_pose(current, time.monotonic())
             d = relative_motion(first, current)
-            if d['displacement_m'] > .01 or abs(d['angle_deg']) > .5:
+            if (d['displacement_m'] > guard.tolerance.stop_translation_m
+                    or abs(d['angle_deg']) > guard.tolerance.stop_angle_deg):
                 raise StopProbe('Environmental stop not verified')
         receipt.update(status='completed', environmental_stop_verified=True)
     except Exception as exc:
@@ -158,6 +165,7 @@ def arguments(argv=None):
     p.add_argument('--execute', action='store_true')
     p.add_argument('--navigation-session', action='store_true',
                    help='Explicit bounded whole-task profile: at most 64 actions, 6 m, 720 degrees, 840 s')
+    p.add_argument('--motion-profile', choices=tuple(MOTION_TOLERANCES), default='strict')
     p.add_argument('--task-token', type=int)
     p.add_argument('--sensor-directory', type=Path)
     p.add_argument('--calibration', type=Path)
@@ -180,6 +188,8 @@ def arguments(argv=None):
         p.error('--execute needs token, sensor directory, new output and camera calibration for RGB-D collision')
     if args.initial_clearance_m and args.collision_source != 'lidar-plane':
         p.error('Starting clearance only applies to explicit laser-plane mode')
+    if args.motion_profile == 'navigation' and (args.scan_profile != 'front150' or args.collision_source != 'lidar-plane'):
+        p.error('Navigation tolerance requires front150 laser localization and collision checking')
     limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
     if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
             and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
@@ -197,6 +207,7 @@ def main(argv=None):
             requires_observed_floor=args.collision_source=='rgbd-lidar',
             collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
             scan_profile=args.scan_profile,
+            motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
             no_can_pose_fallback=True)))
         return 0
     import rclpy
@@ -207,6 +218,7 @@ def main(argv=None):
     from .tracer_turn_10deg import require_idle_commands
     args.output.mkdir(parents=True, exist_ok=False)
     report = dict(task_token=args.task_token, receipts=[], completed=False,
+        motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
         pose_source='lidar', can_role='fault_checks_only',
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
         scan_profile=args.scan_profile,
@@ -232,6 +244,7 @@ def main(argv=None):
         report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
         sensors.start()
         io = ActionCanIO()
+        io.feedback.motion_profile = args.motion_profile
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, lambda *_: stop_event.set())
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
@@ -287,7 +300,7 @@ def main(argv=None):
                         or time.monotonic()+item['max_duration_s']+2 > started+args.seconds):
                     raise StopProbe('Approved action/session budget exceeded')
                 watchdog = CommandWatchdog(io); watchdog.start()
-                receipt = execute_action(item, io, sensors, watchdog, cancelled=cancelled)
+                receipt = execute_action(item, io, sensors, watchdog, cancelled=cancelled, motion_profile=args.motion_profile)
                 report['receipts'].append(receipt); previous_id = item['request_id']
                 with request_lock: pending.clear()
                 pub.publish(String(data=json.dumps(receipt)))

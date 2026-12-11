@@ -9,6 +9,7 @@ import signal
 import time
 
 from .probe_sensors import ProbeSensors
+from .laser_registration import POLICIES
 
 
 def main(argv=None):
@@ -17,17 +18,20 @@ def main(argv=None):
     p.add_argument('--output', type=Path)
     p.add_argument('--scans', type=int, choices=(50, 600, 9000), default=50)
     p.add_argument('--with-camera', action='store_true')
+    p.add_argument('--registration-profile', choices=tuple(POLICIES), default='front150_relaxed')
     args = p.parse_args(argv)
     if not args.record:
         print(json.dumps(dict(starts_motion=False, opens_device=False, scan_profile='front150',
             localization_source='lidar', occupancy_source='lidar', camera_role='object_detection_and_depth',
-            scans=args.scans, starts_camera=args.with_camera if args.record else False)))
+            scans=args.scans, starts_camera=args.with_camera if args.record else False,
+            registration_profile=args.registration_profile)))
         return 0
     if args.output is None: p.error('--record requires a new --output directory')
     args.output.mkdir(parents=True, exist_ok=False)
     sensors = ProbeSensors(args.output, revolution=args.scans == 600, navigation=args.scans == 9000, close_revolution=False,
         resolve_small_cycles=True, allow_resolution_fallback=True,
-        max_keyframe_scans=10 if args.scans >= 600 else 0, scan_profile='front150')
+        max_keyframe_scans=10 if args.scans >= 600 else 0, scan_profile='front150',
+        registration_profile=args.registration_profile)
     cancelled = False
     failure = None
     def stop(*_):

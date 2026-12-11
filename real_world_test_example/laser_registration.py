@@ -51,6 +51,13 @@ POLICIES = {
         tail_quantile=.8, iterations=50, translation_tolerance_m=.001, angle_tolerance_rad=.0005,
         fallback_translation_m=.003, fallback_angle_rad=.0015,
         closure_translation_m=.025, closure_angle_deg=1.),
+    # User-selected navigation precision. Keep observable geometry and two-way
+    # consistency, but tolerate sparser overlap and centimetre-scale residuals.
+    'front150_navigation': RegistrationPolicy(min_samples=24, correspondence_m=.18,
+        overlap=.25, condition_ratio=.0001, median_residual_m=.05, tail_residual_m=.10,
+        tail_quantile=.8, iterations=50, translation_tolerance_m=.001, angle_tolerance_rad=.0005,
+        fallback_translation_m=.003, fallback_angle_rad=.0015,
+        closure_translation_m=.04, closure_angle_deg=2.),
 }
 
 
