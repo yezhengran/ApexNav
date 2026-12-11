@@ -334,3 +334,25 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /usr/bin/python3 -
 后续支架/低速参考帧修复：`test_action_sensors` 覆盖显式后方400mm/侧方300mm
 过滤、边界外及前方回波保留、外廓扩大；`test_laser_tracking` 覆盖仅在成功匹配后
 每10帧更新参考，默认行为与失败锁止保留。600帧PTY测试同步验证此配置的整条发布链。
+
+## 实机录像与地图归档
+
+`unit/test_recording_export.py`验证原始深度/时间戳保留、缺帧显示、混合相机会话拒绝、
+三态栅格/原点/Y轴方向、地图重启拒绝、输出不覆盖及中断前缀保存：
+
+```bash
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:docker /usr/bin/python3 -m unittest \
+  tests.unit.test_recording_export tests.unit.test_physical_objectnav tests.unit.test_laser_sector -q
+```
+
+`integration/test_front150_mapping.py`另检查实际C++缓冲区到ROS行主序栅格的导出、
+前视空闲/侧面未知/末行边界，以及实际地图NPZ/PGM落盘。容器中source
+`outputs/build/tracer-recording-20261211/install/setup.bash`后，在隔离ROS域运行：
+
+```bash
+ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-map-recording-tests OPENBLAS_NUM_THREADS=1 \
+  /opt/apexnav_venv/bin/python -m unittest \
+  tests.integration.test_front150_mapping tests.integration.test_physical_objectnav -v
+```
+
+上述均不连接设备或云端。实际视频另用FFmpeg完整解码验证，原始数据留在忽略目录。

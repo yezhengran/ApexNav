@@ -84,6 +84,7 @@ def generate_launch_description():
 
                 # Map ROS
                 'map_ros/occupancy_source': LaunchConfiguration('occupancy_source'),
+                'map_ros/publish_occupancy_grid': True,
                 'map_ros/cx': LaunchConfiguration('cx_'),
                 'map_ros/cy': LaunchConfiguration('cy_'),
                 'map_ros/fx': LaunchConfiguration('fx_'),

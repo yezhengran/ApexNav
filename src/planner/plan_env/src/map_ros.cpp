@@ -114,6 +114,17 @@ void MapROS::init()
   laser_occupancy_ = source == "laser_front150";
   if (laser_occupancy_ && !is_real_world)
     throw std::invalid_argument("Front laser occupancy is a physical-only profile");
+  if (!node_->has_parameter("map_ros/publish_occupancy_grid"))
+    node_->declare_parameter("map_ros/publish_occupancy_grid", false);
+  if (laser_occupancy_ && node_->get_parameter("map_ros/publish_occupancy_grid").as_bool()) {
+    // Optional, read-only export. Baseline simulation and mapping updates are unchanged.
+    const auto qos = rclcpp::QoS(1).reliable().transient_local();
+    grid_pub_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/grid_map/occupancy_grid", qos);
+    inflated_grid_pub_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/grid_map/inflated_grid", qos);
+    grid_timer_ = node_->create_wall_timer(1s, std::bind(&MapROS::publishOccupancyGrids, this));
+  }
   if (laser_occupancy_) {
     laser_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::LaserScan>>(
         node_, "/real_world/front_scan", rmw_qos_profile_default);
@@ -232,6 +243,38 @@ void MapROS::visCallback()
   // publishConfidenceMap();
   publishESDFMap();
   // publishUpdateRange();
+}
+
+void MapROS::publishOccupancyGrids()
+{
+  if (!grid_pub_ || last_laser_stamp_ns_ <= last_grid_stamp_ns_)
+    return;
+  nav_msgs::msg::OccupancyGrid grid;
+  grid.header.frame_id = frame_id_;
+  // Preserve the contributing scan time: a stopped mapper must not look fresh.
+  grid.header.stamp = rclcpp::Time(last_laser_stamp_ns_);
+  grid.info.map_load_time = map_start_time_;
+  grid.info.resolution = map_->mp_->resolution_;
+  grid.info.width = map_->mp_->map_voxel_num_.x();
+  grid.info.height = map_->mp_->map_voxel_num_.y();
+  grid.info.origin.position.x = map_->mp_->map_origin_.x();
+  grid.info.origin.position.y = map_->mp_->map_origin_.y();
+  grid.info.origin.orientation.w = 1.0;
+  grid.data.resize(static_cast<size_t>(grid.info.width) * grid.info.height);
+  auto inflated = grid;
+  // Internal SDF storage is x-major; ROS is row-major, x changes first.
+  for (unsigned y = 0; y < grid.info.height; ++y)
+    for (unsigned x = 0; x < grid.info.width; ++x) {
+      const Eigen::Vector2i index(x, y);
+      const auto offset = static_cast<size_t>(y) * grid.info.width + x;
+      const int value = map_->getOccupancy(index);
+      grid.data[offset] = value == SDFMap2D::UNKNOWN || value < 0 ? -1 :
+          (value == SDFMap2D::OCCUPIED ? 100 : 0);
+      inflated.data[offset] = map_->getInflateOccupancy(index) == 1 ? 100 : grid.data[offset];
+    }
+  grid_pub_->publish(grid);
+  inflated_grid_pub_->publish(inflated);
+  last_grid_stamp_ns_ = last_laser_stamp_ns_;
 }
 
 void MapROS::itmScoreCallback(const std_msgs::msg::Float64::SharedPtr msg)

@@ -12,7 +12,9 @@ import unittest
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import Odometry, OccupancyGrid
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from real_world_test_example.map_archive import MapArchive
 from sensor_msgs.msg import LaserScan, PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header
@@ -29,12 +31,21 @@ class Front150MappingROS(unittest.TestCase):
                     'fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
                     stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
                 rclpy.init();node=rclpy.create_node('test_front150_map')
+                archive=None
                 try:
                     client=node.create_client(ApplyObservation,'/real_world/objectnav/apply_observation')
                     self.assertTrue(client.wait_for_service(timeout_sec=30.))
                     scan_pub=node.create_publisher(LaserScan,'/real_world/front_scan',10)
                     pose_pub=node.create_publisher(Odometry,'/real_world/laser_pose',10)
-                    clouds={};associations=[]
+                    clouds={};associations=[];grids={}
+                    archive=MapArchive(root/'archive')
+                    def grid(kind,msg):
+                        grids[kind]=msg;archive.add_grid(kind,msg)
+                    qos=QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE,
+                                   durability=DurabilityPolicy.TRANSIENT_LOCAL)
+                    for kind,topic in (('occupancy','occupancy_grid'),('inflated','inflated_grid')):
+                        node.create_subscription(OccupancyGrid,'/grid_map/'+topic,
+                            lambda m,k=kind:grid(k,m),qos)
                     def cloud(kind,msg):
                         clouds[kind]=point_cloud2.read_points_numpy(msg,field_names=('x','y'),skip_nans=True)
                     for kind in ('occupied','free','unknown'):
@@ -72,7 +83,7 @@ class Front150MappingROS(unittest.TestCase):
                         if mode[0]=='invalid':scan.angle_increment=float('nan')
                         elif mode[0]=='mismatch':pose.header.stamp.nanosec=(stamp.nanosec+1)%10**9
                         pose_pub.publish(pose);scan_pub.publish(scan)
-                    timer=node.create_timer(.1,publish);spin(1.)
+                    timer=node.create_timer(.1,publish);spin(1.5)
                     def near(kind,p,r=.1):
                         data=clouds.get(kind,np.empty((0,2)))
                         return len(data)>0 and np.any(np.linalg.norm(data-np.asarray(p),axis=1)<r)
@@ -82,6 +93,19 @@ class Front150MappingROS(unittest.TestCase):
                     self.assertFalse(near('free',[0.,1.]))
                     self.assertTrue(near('unknown',[0.,1.]))
                     self.assertFalse(near('free',[-.5,0.]))
+                    self.assertEqual(set(grids),{'occupancy','inflated'})
+                    raw=grids['occupancy'];info=raw.info
+                    self.assertEqual(len(raw.data),info.width*info.height)
+                    self.assertEqual(raw.header.frame_id,'world')
+                    self.assertAlmostEqual(info.resolution,.05)
+                    def cell(x,y):
+                        ix=int(math.floor((x-info.origin.position.x)/info.resolution))
+                        iy=int(math.floor((y-info.origin.position.y)/info.resolution))
+                        return raw.data[iy*info.width+ix]
+                    self.assertEqual(cell(1.,.025),0)
+                    self.assertEqual(cell(.025,1.),-1)  # Detect internal/ROS transposition.
+                    self.assertEqual(cell(2.025,.025),100)
+                    self.assertEqual(raw.data[-1],-1)  # Full map, including last row/column.
                     for bad in ('invalid','mismatch'):
                         mode[0]=bad;spin(.7)
                         self.assertIn('fresh laser',call(request()).reason,bad)
@@ -101,7 +125,14 @@ class Front150MappingROS(unittest.TestCase):
                     self.assertGreater(associations[-1].candidate_ids[0],0,associations[-1].reasons)
                     self.assertEqual(set(map(tuple,clouds['occupied'])),before)
                     self.assertFalse(near('occupied',[.8,0.]))
+                    report=archive.close()
+                    self.assertTrue(report['completed'])
+                    with np.load(root/'archive/occupancy.npz',allow_pickle=False) as saved:
+                        self.assertEqual(saved['grid'].shape,(info.height,info.width))
+                    self.assertTrue((root/'archive/occupancy.pgm').exists())
                 finally:
+                    if archive is not None and not archive.index_file.closed:
+                        archive.close('test exited before final assertions')
                     node.destroy_node();rclpy.shutdown()
                     os.killpg(child.pid,signal.SIGINT)
                     try:child.wait(timeout=10)

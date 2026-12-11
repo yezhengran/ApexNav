@@ -23,6 +23,7 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/occupancy_grid.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <plan_env/msg/detection_association.hpp>
@@ -85,6 +86,7 @@ private:
   void publishInfOccupied();
   void publishFree();
   void publishUnknown();
+  void publishOccupancyGrids();
 
   void publishObjectMap();
   void publishESDFMap();
@@ -128,6 +130,9 @@ private:
   bool laser_occupancy_ = false;
   int64_t last_laser_stamp_ns_ = 0;
   std::vector<Eigen::Vector2i> laser_free_grids_;
+  int64_t last_grid_stamp_ns_ = 0;
+  rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_, inflated_grid_pub_;
+  rclcpp::TimerBase::SharedPtr grid_timer_;
 
   // ROS2 publishers for map visualization
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr occupied_pub_;

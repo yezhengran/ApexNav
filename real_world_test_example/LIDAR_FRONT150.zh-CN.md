@@ -81,6 +81,9 @@ python3 -m real_world_test_example.action_executor_node
 
 ## 回放与边界
 
+需要保留RGB-D视频、米制原始深度、占据栅格及轨迹时，见[实机记录说明](RECORDING.zh-CN.md)。
+地图导出采用`tracer-recording-20261211`独立overlay，不从可视化点云反推空闲区域。
+
 ```bash
 python3 -m real_world_test_example.replay_front150 \
   --laser-jsonl 已保存的laser.jsonl --output 新回放报告.json
