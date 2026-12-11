@@ -5,9 +5,10 @@
 默认仅输出计划；只有显式 `--execute` 才打开CAN，实测仍须逐次准备确认。
 这是有限动作接口的实现和合成验证，**尚未通过真实行走验收，也不是完整目标导航验收**。
 
-用户随后明确允许单源定位/运动。本轮新增显式 `--collision-source lidar-plane`，
+用户随后明确允许单源定位/运动。2026-12-11默认采用`--scan-profile front150`
+及`--collision-source lidar-plane`，见[150°雷达模式](LIDAR_FRONT150.zh-CN.md)，
 取消对RGB-D地面覆盖和相机外参的依赖；二维范围、初始空地声明和直接靠近入口见
-[雷达靠近模式](LIDAR_APPROACH.zh-CN.md)。下文原双源默认模式保留。
+[雷达靠近模式](LIDAR_APPROACH.zh-CN.md)。下文双源模式仍可显式选择。
 
 ## 接口与边界
 

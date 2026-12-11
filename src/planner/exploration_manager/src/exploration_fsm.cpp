@@ -124,11 +124,19 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
           response->reason = "inconsistent observation packet";
           return;
         }
-        odometryCallback(std::make_shared<nav_msgs::msg::Odometry>(frame.robot_pose));
+        if (!expl_manager_->sdf_map_->observationReady()) {
+          response->reason = "waiting for fresh laser occupancy";
+          return;
+        }
         auto threshold = std::make_shared<std_msgs::msg::Float64>();
         threshold->data = frame.confidence_threshold;
         confidenceThresholdCallback(threshold);
-        expl_manager_->sdf_map_->applyObservation(frame);
+        if (!expl_manager_->sdf_map_->applyObservation(frame)) {
+          response->reason = "waiting for fresh laser occupancy";
+          return;
+        }
+        // A rejected observation must not advance INIT via have_odom_.
+        odometryCallback(std::make_shared<nav_msgs::msg::Odometry>(frame.robot_pose));
         observation_sequence_.commit(frame.episode_token, frame.observation_id);
         expl_manager_->object_map2d_->logCandidateScores(frame.observation_id);
         response->accepted = true;

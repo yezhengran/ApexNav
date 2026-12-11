@@ -1,5 +1,9 @@
 # ApexNav 测试入口
 
+2026-12-11前方150°雷达配置验证：543项unit、6个C++程序、16项ROS与1项PTY管道通过。
+新增`test_laser_sector`、`test_front150_mapping`、`test_lidar_mapping_node`及相机只找物测试；
+复现命令和全部回放（含失败）见[本次记录](../docs/experiments/2026-12-11-tracer-front150.zh-CN.md)。
+
 测试集中在本目录，运行算法留在`vlm/`、`habitat2ros/`和`src/`。项目架构见[设计说明](../docs/OBJECTNAV_DESIGN.zh-CN.md)。
 
 ## 分组

@@ -236,7 +236,10 @@ inline bool ObjectMap2D::isSatisfyObject(const Eigen::Vector2i& idx)
 
 inline bool ObjectMap2D::isSatisfyObject(const Eigen::Vector2d& pos)
 {
-  if (sdf_map_->isInMap(pos) && sdf_map_->getOccupancy(pos) == SDFMap2D::OCCUPIED)
+  // An elevated object need not intersect the 2-D laser plane. Its RGB-D
+  // geometry is semantic evidence only; it never writes obstacle/free cells.
+  if (sdf_map_->isInMap(pos) && (sdf_map_->usesLaserOccupancy() ||
+      sdf_map_->getOccupancy(pos) == SDFMap2D::OCCUPIED))
     return true;
   return false;
 }

@@ -81,7 +81,7 @@ class PhysicalObjectNavROS(unittest.TestCase):
                 planner=None; child=None
                 if real:
                     planner=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
-                        'fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],stdout=planner_log,stderr=subprocess.STDOUT,start_new_session=True)
+                        'fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0','occupancy_source:=depth'],stdout=planner_log,stderr=subprocess.STDOUT,start_new_session=True)
                 rclpy.init(); node=rclpy.create_node('test_physical_input' if real else 'exploration_node')
                 try:
                     bridge=CvBridge(); broadcaster=TransformBroadcaster(node)

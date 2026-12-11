@@ -1,5 +1,8 @@
 # ApexNav Real-world Test Example
 
+2026-12-11最新实机配置：[前方150°雷达定位/占据地图，RGB-D找物](LIDAR_FRONT150.zh-CN.md)。
+包含150°专用宽松配准、独立雷达ROS发布及共享规划器接线；默认预览不启动设备。
+
 Tracer Mini 实机首次接线、CAN 一次安装配置及 10 cm 有界测试，见
 [Tracer Mini 实机接入](TRACER_MINI.zh-CN.md)。下方原示例仍是 Habitat 连续控制入口。
 

@@ -22,7 +22,11 @@ def arguments(argv=None):
     parser.add_argument('--seconds', type=int, default=30)
     parser.add_argument('--odometry-source', choices=('environment', 'can-diagnostic'), default='environment')
     parser.add_argument('--environment-pose', type=Path)
+    parser.add_argument('--camera-only', action='store_true',
+        help='Object images only; an independent lidar bridge owns odometry and localization status')
     args = parser.parse_args(argv)
+    if args.camera_only and args.odometry_source != 'environment':
+        parser.error('--camera-only requires environmental pose for object projection')
     url = urlsplit(args.camera_url)
     if (url.scheme!='http' or url.hostname not in ('127.0.0.1', 'localhost', '::1')
             or url.username or url.password or url.path!='/snapshot.npz' or url.query or url.fragment):
@@ -81,13 +85,13 @@ def run(args):
             self.depth = self.create_publisher(Image, '/camera/camera/aligned_depth_to_color/image_raw', qos_profile_sensor_data)
             self.info = self.create_publisher(CameraInfo, '/camera/camera/color/camera_info', qos_profile_sensor_data)
             self.odom = self.create_publisher(Odometry,
-                '/localization/odom' if environmental else '/diagnostics/chassis/odom', 10)
-            self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10)
-            self.sensor_pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10)
+                '/localization/odom' if environmental else '/diagnostics/chassis/odom', 10) if not args.camera_only else None
+            self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10) if not args.camera_only else None
+            self.sensor_pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10) if not args.camera_only else None
             self.stop = self.create_publisher(Empty, '/traj_server/stop', 10)
             self.status = self.create_publisher(String, '/real_world/sensor_status',
                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-            self.localization_status = self.create_publisher(String, '/real_world/localization_status', 10) if environmental else None
+            self.localization_status = self.create_publisher(String, '/real_world/localization_status', 10) if environmental and not args.camera_only else None
             self.tf, self.static_tf = TransformBroadcaster(self), StaticTransformBroadcaster(self)
             transform = TransformStamped()
             transform.header.frame_id, transform.child_frame_id = 'base_link', 'camera_color_optical_frame'
@@ -103,7 +107,7 @@ def run(args):
             self.last_camera = self.started
             self.max_age, self.max_skew = 0., 0.
             self.records = []
-            self.odom_timer = self.create_timer(.02, self.publish_odometry)
+            self.odom_timer = self.create_timer(.02, self.publish_odometry) if not args.camera_only else None
             self.camera_timer = self.create_timer(.1, self.publish_camera)
             self.state('waiting_for_sensors')
 
@@ -111,14 +115,14 @@ def run(args):
             data = dict(state=state, odometry=(receiver.source or 'environment') if environmental else 'can_diagnostic_only',
                 diagnostic_calibration=mount.diagnostic_only, starts_motion=False, frames=self.frames, **extra)
             self.status.publish(String(data=json.dumps(data)))
-            if environmental and state == 'error':
+            if self.localization_status is not None and state == 'error':
                 self.localization_status.publish(String(data=json.dumps(dict(state='error', source=receiver.source or 'environment',
                     stamp_ns=self.get_clock().now().nanoseconds, **extra))))
 
         def fail(self, reason):
             if self.failure is None:
                 self.failure = reason
-                self.odom_timer.cancel()
+                if self.odom_timer is not None: self.odom_timer.cancel()
                 self.camera_timer.cancel()
                 self.stop.publish(Empty())
                 self.state('error', reason=reason)
@@ -212,7 +216,7 @@ def run(args):
                 camera.header.stamp, camera.header.frame_id = depth_msg.header.stamp, 'world'
                 camera.child_frame_id = rgb_msg.header.frame_id
                 pose(camera.pose.pose, translation, quaternion)
-                if environmental:
+                if environmental and not args.camera_only:
                     self.sensor_pose.publish(camera); self.map_depth.publish(mapped)
                 self.last_frame, self.last_stamp = frame['frame_number'], frame['stamp']
                 self.pending_frame = None
@@ -261,7 +265,7 @@ def main(argv=None):
     args = arguments(argv)
     if not args.run:
         print(json.dumps(dict(mode='preview', starts_motion=False, opens_can=False,
-            pose_source=args.odometry_source,
+            pose_source=args.odometry_source, camera_only=args.camera_only,
             needs='schema-v2 RGB-D preview + camera mount + fresh environmental pose history')))
         return 0
     return run(args)

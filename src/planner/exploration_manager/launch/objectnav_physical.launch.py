@@ -25,6 +25,8 @@ def generate_launch_description():
     odometry_topic_arg = DeclareLaunchArgument('odometry_topic_', default_value='/localization/odom')
     sensor_pose_topic_arg = DeclareLaunchArgument('sensor_pose_topic_', default_value='/real_world/sensor_pose')
     depth_topic_arg = DeclareLaunchArgument('depth_topic_', default_value='/real_world/normalized_depth')
+    occupancy_source_arg = DeclareLaunchArgument('occupancy_source', default_value='laser_front150',
+        choices=['laser_front150', 'depth'])
     cx_arg = DeclareLaunchArgument('cx_')
     cy_arg = DeclareLaunchArgument('cy_')
     fx_arg = DeclareLaunchArgument('fx_')
@@ -81,6 +83,7 @@ def generate_launch_description():
                 'sdf_map.signed_dist': False,
 
                 # Map ROS
+                'map_ros/occupancy_source': LaunchConfiguration('occupancy_source'),
                 'map_ros/cx': LaunchConfiguration('cx_'),
                 'map_ros/cy': LaunchConfiguration('cy_'),
                 'map_ros/fx': LaunchConfiguration('fx_'),
@@ -165,6 +168,7 @@ def generate_launch_description():
         odometry_topic_arg,
         sensor_pose_topic_arg,
         depth_topic_arg,
+        occupancy_source_arg,
         cx_arg,
         cy_arg,
         fx_arg,

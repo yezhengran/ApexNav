@@ -20,7 +20,8 @@ from .action_execution import StopProbe, motion_payload, validate_pose
 from .action_executor_node import ActionCanIO, CommandWatchdog
 from .action_sensors import ActionSensors
 from .environment_pose import relative_motion
-from .laser_registration import register_pair, scan_cloud, transform
+from .laser_registration import register_pair, scan_cloud, transform, POLICIES
+from .laser_sector import beam_mask
 from .probe_sensors import ProbeSensors
 from . import tracer_move_10cm as can
 
@@ -107,14 +108,19 @@ def load_plan(path):
     return plan
 
 
-def anchor_goal(plan,live):
+def anchor_goal(plan,live,scan_profile='full'):
     """Relocalize the frozen RGB-D target using a fresh, independent laser fit."""
     reference=plan['reference_scan_data'];meta=reference['metadata']
     for key in ('angle_min_rad','angle_increment_rad','count','model'):
         if live['metadata'][key]!=meta[key]:raise StopProbe('Reference scanner geometry changed')
-    cloud=lambda row:scan_cloud(row['ranges_mm'],meta['angle_min_rad'],meta['angle_increment_rad'])
+    if live.get('scan_profile','full') != scan_profile:
+        raise StopProbe('Anchor and live scan profiles differ')
+    beams=beam_mask(meta,plan['laser_mount'],scan_profile)
+    quality_profile='front150_relaxed' if scan_profile=='front150' else 'strict'
+    cloud=lambda row:scan_cloud(row['ranges_mm'],meta['angle_min_rad'],meta['angle_increment_rad'],
+        beam_mask=beams,min_samples=POLICIES[quality_profile].min_samples)
     alignment,quality=register_pair(cloud(live['scan']),cloud(reference['scan']),
-        resolve_small_cycles=True,allow_resolution_fallback=True)
+        resolve_small_cycles=True,allow_resolution_fallback=True,quality_profile=quality_profile)
     mount=plan['laser_mount'];ex=transform(*mount['translation_m'][:2],mount['yaw_rad'])
     pose=live['pose']
     reference_from_origin=ex@alignment@np.linalg.inv(ex)@np.linalg.inv(transform(*pose['xy_m'],pose['yaw_rad']))
@@ -169,24 +175,25 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--execute',action='store_true');parser.add_argument('--plan',type=Path,required=True)
     parser.add_argument('--output',type=Path);parser.add_argument('--laser-self-mask',type=Path)
+    parser.add_argument('--scan-profile',choices=('front150','full'),default='front150')
     args=parser.parse_args(argv);plan=load_plan(args.plan)
     if not args.execute:
         print(json.dumps(dict(mode='offline-plan',target=plan['target'],starts_motion=False,
             max_forward_m=1.,max_linear_m_s=.03,max_angular_rad_s=.06,motion_timeout_s=45,
-            stand_off_m=.5,collision_source='lidar-plane',initial_clearance_m=.4,
+            stand_off_m=.5,collision_source='lidar-plane',scan_profile=args.scan_profile,initial_clearance_m=.4,
             goal_reference_xy_m=plan['goal_reference_xy_m']),ensure_ascii=False));return 0
     if args.output is None or args.laser_self_mask is None:parser.error('--execute needs new output and confirmed support mask')
     from .can_odometry import interface_info
     from .tracer_turn_10deg import require_idle_commands
     args.output.mkdir(parents=True,exist_ok=False)
     report=dict(reached=False,nonzero_command_sent=False,controller='cached-target-direct-approach',target=plan['target'],
-        localization_source='lidar',collision_source='lidar-plane',rgbd_role='cached verified target and support geometry; recording only',
+        localization_source='lidar',collision_source='lidar-plane',scan_profile=args.scan_profile,rgbd_role='cached verified target and support geometry; recording only',
         cloud_calls=0,shared_objectnav_fsm=False,plan_sha256=hashlib.sha256(args.plan.read_bytes()).hexdigest(),
         source_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob('*.py')})
     io=owned=collision=lock=None;handlers={};cancel=threading.Event()
     try:
         owned=ProbeSensors(args.output,resolve_small_cycles=True,allow_resolution_fallback=True,
-            revolution=True,close_revolution=False,target=plan['target'],max_keyframe_scans=10)
+            revolution=True,close_revolution=False,target=plan['target'],max_keyframe_scans=10,scan_profile=args.scan_profile)
         binary,digest=owned.validate_laser_binary()
         report['laser_executable']=dict(path=str(binary),sha256=digest)
         if json.loads((args.output/'laser-mount.json').read_text())!=plan['laser_mount']:
@@ -207,10 +214,10 @@ def main(argv=None):
             if pose['sequence']>=5 and time.monotonic()-started>=2:break
         io.feedback.check(time.monotonic(),stationary=True)
         live=json.loads((args.output/'laser-scan.json').read_text())
-        goal,plane,normal,alignment=anchor_goal(plan,live)
+        goal,plane,normal,alignment=anchor_goal(plan,live,args.scan_profile)
         report.update(goal_world_xy_m=goal.tolist(),anchor=alignment)
         collision=ActionSensors(args.output,None,collision_source='lidar-plane',padding=.08,
-            initial_clearance=.4,self_mask=args.laser_self_mask)
+            initial_clearance=.4,self_mask=args.laser_self_mask,scan_profile=args.scan_profile)
         collision.start();started=time.monotonic()
         while collision.scene.scan_stamp is None:
             if cancel.is_set() or time.monotonic()-started>2:raise StopProbe('Collision startup expired')

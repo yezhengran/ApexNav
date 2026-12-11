@@ -23,6 +23,7 @@
 #include <vector>
 #include <chrono>
 #include <functional>
+#include <stdexcept>
 
 using namespace std;
 using namespace std::chrono_literals;
@@ -105,6 +106,24 @@ void MapROS::init()
     node_->declare_parameter("is_real_world", false);
   }
   bool is_real_world = node_->get_parameter("is_real_world").as_bool();
+  if (!node_->has_parameter("map_ros/occupancy_source"))
+    node_->declare_parameter("map_ros/occupancy_source", "depth");
+  const auto source = node_->get_parameter("map_ros/occupancy_source").as_string();
+  if (source != "depth" && source != "laser_front150")
+    throw std::invalid_argument("Unknown occupancy source");
+  laser_occupancy_ = source == "laser_front150";
+  if (laser_occupancy_ && !is_real_world)
+    throw std::invalid_argument("Front laser occupancy is a physical-only profile");
+  if (laser_occupancy_) {
+    laser_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::LaserScan>>(
+        node_, "/real_world/front_scan", rmw_qos_profile_default);
+    laser_pose_sub_ = std::make_shared<message_filters::Subscriber<nav_msgs::msg::Odometry>>(
+        node_, "/real_world/laser_pose", rmw_qos_profile_default);
+    sync_laser_pose_ = std::make_shared<message_filters::Synchronizer<SyncPolicyLaserPose>>(
+        SyncPolicyLaserPose(10), *laser_sub_, *laser_pose_sub_);
+    sync_laser_pose_->registerCallback(std::bind(&MapROS::laserPoseCallback, this,
+        std::placeholders::_1, std::placeholders::_2));
+  }
 
   if (!is_real_world) {
     // Override depth parameters with Habitat simulator settings
@@ -391,8 +410,18 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
       "[Calculating Time] Object Map process time = %.3f s", object_map_process_time);
 }
 
-void MapROS::applyObservation(const plan_env::msg::NavigationObservation& observation)
+bool MapROS::observationReady() const
 {
+  if (laser_occupancy_) {
+    const auto age = node_->get_clock()->now().nanoseconds() - last_laser_stamp_ns_;
+    if (!last_laser_stamp_ns_ || age < 0 || age > 500000000) return false;
+  }
+  return true;
+}
+
+bool MapROS::applyObservation(const plan_env::msg::NavigationObservation& observation)
+{
+  if (!observationReady()) return false;
   // Called on the node's mutually exclusive default callback group. Complete
   // all map inputs (including ESDF) before replying to the simulator barrier.
   itm_score_ = observation.itm_score;
@@ -406,6 +435,45 @@ void MapROS::applyObservation(const plan_env::msg::NavigationObservation& observ
     detectedObjectCloudCallback(
         std::make_shared<plan_env::msg::MultipleMasksWithConfidence>(observation.detections));
   updateESDFCallback();
+  return true;
+}
+
+void MapROS::laserPoseCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr& scan,
+    const nav_msgs::msg::Odometry::ConstSharedPtr& pose)
+{
+  if (!laser_occupancy_) return;
+  const int64_t stamp = rclcpp::Time(scan->header.stamp).nanoseconds();
+  const auto age = node_->get_clock()->now().nanoseconds()-stamp;
+  const auto& p = pose->pose.pose.position;
+  const auto& q = pose->pose.pose.orientation;
+  if (scan->header.frame_id != "laser_front" || pose->header.frame_id != "world" ||
+      pose->child_frame_id != "laser_front" || scan->header.stamp != pose->header.stamp ||
+      stamp <= last_laser_stamp_ns_ || age < 0 || age > 250000000 || scan->ranges.size() != 682 ||
+      !std::isfinite(scan->angle_min) || !std::isfinite(scan->angle_increment) ||
+      std::abs(scan->angle_increment-2*M_PI/1024) > 1e-6 ||
+      !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+      !std::isfinite(q.z) || !std::isfinite(q.w) || q.x != 0 || q.y != 0 ||
+      std::abs(q.z*q.z+q.w*q.w-1) > 1e-4) return;
+  Eigen::Vector3d origin(p.x,p.y,p.z);
+  if (!map_->isInMap(Eigen::Vector2d(p.x,p.y))) return;
+  const double yaw = 2*std::atan2(q.z,q.w);
+  PointCloud2D::Ptr endpoints(new PointCloud2D());
+  for (size_t i=0; i<scan->ranges.size(); ++i) {
+    const double a = scan->angle_min+i*scan->angle_increment;
+    const double bearing = std::atan2(std::sin(a),std::cos(a));
+    const double r = scan->ranges[i];
+    // Invalid/out-of-sector beams produce neither occupied nor free cells.
+    if (!std::isfinite(r) || r < .02 || r > 5.6 || std::abs(bearing) > 75*M_PI/180+1e-6) continue;
+    Point2D pt; pt.x=p.x+r*std::cos(yaw+a); pt.y=p.y+r*std::sin(yaw+a);
+    endpoints->push_back(pt);
+  }
+  if (endpoints->size() < 40) return;
+  map_->inputDepthCloud2D(endpoints,origin,laser_free_grids_);
+  if (local_updated_) {
+    map_->clearAndInflateLocalMap(); esdf_need_update_=true; local_updated_=false;
+  }
+  updateESDFCallback();
+  last_laser_stamp_ns_=stamp;
 }
 
 void MapROS::updateESDFCallback()
@@ -454,13 +522,15 @@ void MapROS::depthPoseCallback(
 
   // Process depth image into 3D point cloud and filter to 2D representation
   processDepthImage();
-  filterPointCloudToXY();
 
   // Update occupancy grid with filtered depth data
-  vector<Eigen::Vector2i> free_grids;
+  vector<Eigen::Vector2i> free_grids = laser_occupancy_ ? laser_free_grids_ : vector<Eigen::Vector2i>();
   // Dilate free_grids to ensure more complete coverage
-  dilateGrids(free_grids, 1);
-  map_->inputDepthCloud2D(filtered_depth_cloud2d_, camera_pos_, free_grids);
+  if (!laser_occupancy_) {
+    filterPointCloudToXY();
+    dilateGrids(free_grids, 1);
+    map_->inputDepthCloud2D(filtered_depth_cloud2d_, camera_pos_, free_grids);
+  }
   double process_time = (node_->get_clock()->now() - t1).seconds();
   RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 50000,
       "[Calculating Time] Grid Map process time = %.3f s", process_time);

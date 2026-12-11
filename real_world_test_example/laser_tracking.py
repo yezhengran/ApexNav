@@ -9,14 +9,16 @@ import time
 
 import numpy as np
 
-from .laser_registration import LocalizationRejected, register_pair, scan_cloud
+from .laser_registration import LocalizationRejected, register_pair, scan_cloud, POLICIES
+from .laser_sector import beam_mask
 
 
 class LaserTracker:
     MAX_AGE_S = .20
 
     def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
-                 allow_resolution_fallback=False, max_keyframe_scans=0):
+                 allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None,
+                 registration_profile=None):
         if scan_count not in (50, 600):
             raise ValueError('Only bounded 50/600-frame sessions are supported')
         self.scan_count = scan_count
@@ -39,6 +41,10 @@ class LaserTracker:
                 or not math.isclose(metadata.get('angle_increment_rad', 0), 2*math.pi/1024, abs_tol=1e-10)):
             raise LocalizationRejected('Unexpected laser metadata')
         self.metadata = dict(metadata)
+        self.scan_profile = scan_profile
+        self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
+        if self.registration_profile not in POLICIES: raise ValueError('Unknown registration profile')
+        self.beams = beam_mask(metadata, laser_mount, scan_profile)
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
         self.previous = None
@@ -76,7 +82,8 @@ class LaserTracker:
             host_dt = mono-old['receive_monotonic_s']
             if not .05 <= sensor_dt <= .25 or not 0 < host_dt <= .25 or abs(host_dt-sensor_dt) > .10:
                 raise LocalizationRejected('Laser time discontinuity or queued stream')
-        current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'])
+        current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'],
+                             beam_mask=self.beams, min_samples=POLICIES[self.registration_profile].min_samples)
         if self.first_cloud is None:
             self.first_cloud = self.key_cloud = current
         quality = None
@@ -85,7 +92,7 @@ class LaserTracker:
                 delta, quality = register_pair(current, self.key_cloud,
                     initial=np.linalg.inv(self.key_pose)@self.pose,
                     resolve_small_cycles=self.resolve_small_cycles,
-                    allow_resolution_fallback=self.allow_resolution_fallback)
+                    allow_resolution_fallback=self.allow_resolution_fallback, quality_profile=self.registration_profile)
                 self.pose = self.key_pose@delta
                 self.yaw = self.key_yaw+math.atan2(delta[1, 0], delta[0, 0])
                 # Refresh only AFTER a successful fit. This bounds reference age
@@ -97,14 +104,14 @@ class LaserTracker:
             else:
                 delta, quality = register_pair(current, self.previous,
                                                resolve_small_cycles=self.resolve_small_cycles,
-                                               allow_resolution_fallback=self.allow_resolution_fallback)
+                                               allow_resolution_fallback=self.allow_resolution_fallback, quality_profile=self.registration_profile)
                 self.pose = self.pose@delta
                 self.yaw += math.atan2(delta[1, 0], delta[0, 0])
         closure = None
         if self.close_revolution and math.radians(355) <= self.yaw <= math.radians(365):
             absolute, closure = register_pair(current, self.first_cloud, initial=self.pose,
                 resolve_small_cycles=self.resolve_small_cycles,
-                allow_resolution_fallback=self.allow_resolution_fallback)
+                allow_resolution_fallback=self.allow_resolution_fallback, quality_profile=self.registration_profile)
             corrected = 2*math.pi + math.atan2(absolute[1, 0], absolute[0, 0])
             angle_correction = corrected-self.yaw
             position_correction = float(np.linalg.norm(absolute[:2, 2]-self.pose[:2, 2]))
@@ -124,6 +131,8 @@ class LaserTracker:
             xy_m=self.pose[:2, 2].tolist(), yaw_rad=self.yaw, matched=self.sequence > 0,
             coordinate_frame='laser_unaligned', time_is_synchronized=False,
             diagnostic_only=True, navigation_ready=False, quality=quality, loop_closure=closure,
+            scan_profile=self.scan_profile, selected_beams=int(self.beams.sum()),
+            registration_profile=self.registration_profile,
             keyframe_index=self.key_index if self.keyframes else None)
         return self.sample(now)
 
@@ -143,11 +152,12 @@ class LaserTracker:
 class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
     def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
-                 allow_resolution_fallback=False, max_keyframe_scans=0):
+                 allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None):
         if scan_count not in (50, 600): raise ValueError('Invalid finite scan count')
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
         self.max_keyframe_scans = max_keyframe_scans
+        self.scan_profile, self.laser_mount = scan_profile, laser_mount
         self.clock = clock
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
@@ -176,7 +186,8 @@ class LiveLaserStream:
                     self.tracker = LaserTracker(row, resolve_small_cycles=self.resolve_small_cycles,
                         scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.keyframes,
                         allow_resolution_fallback=self.allow_resolution_fallback,
-                        max_keyframe_scans=self.max_keyframe_scans)
+                        max_keyframe_scans=self.max_keyframe_scans,
+                        scan_profile=self.scan_profile, laser_mount=self.laser_mount)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)

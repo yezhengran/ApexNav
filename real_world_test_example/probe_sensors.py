@@ -30,7 +30,9 @@ URG_SOURCE = Path(__file__).with_name('urg_capture.c')
 class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
-                 max_keyframe_scans=0):
+                 max_keyframe_scans=0, scan_profile='full'):
+        if scan_profile not in ('full', 'front150'):
+            raise ValueError('Unknown laser scan profile')
         self.output = output
         self.revolution = revolution
         self.close_revolution = revolution if close_revolution is None else close_revolution
@@ -42,9 +44,12 @@ class ProbeSensors:
         self.session_id = uuid.uuid4().hex
         self.base_poses = []
         self.base_converter = None
-        if revolution:
+        self.scan_profile = scan_profile
+        self.laser_mount = None
+        if revolution or scan_profile != 'full':
             from .environment_pose import BasePose
             mount = json.loads((Path(__file__).parent/'config/tracer_mini_laser_estimated.json').read_text())
+            self.laser_mount = mount
             self.base_converter = BasePose(mount)
             (output/'laser-mount.json').write_text(json.dumps(mount, indent=2)+'\n')
         self.resolve_small_cycles = resolve_small_cycles
@@ -144,7 +149,7 @@ class ProbeSensors:
         stream = LiveLaserStream(resolve_small_cycles=self.resolve_small_cycles,
             scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution,
             allow_resolution_fallback=self.allow_resolution_fallback,
-            max_keyframe_scans=self.max_keyframe_scans)
+            max_keyframe_scans=self.max_keyframe_scans, scan_profile=self.scan_profile, laser_mount=self.laser_mount)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -169,13 +174,15 @@ class ProbeSensors:
                                 converted = None
                                 if self.base_converter is not None and row_is_scan(line):
                                     converted = self.base_converter.convert(stream.records[-1])
+                                    converted['scan_profile'] = self.scan_profile
                                     self.base_poses.append(converted)
                                     self._publish_state('tracking')
                                     # Only a successfully tracked, timestamp-checked scan
                                     # is exposed to the independent collision consumer.
                                     scan_file = self.output/'laser-scan.tmp'
                                     scan_file.write_text(json.dumps(dict(session_id=self.session_id,
-                                        metadata=stream.tracker.metadata, scan=row, pose=converted))+'\n')
+                                        metadata=stream.tracker.metadata, scan=row, pose=converted,
+                                        scan_profile=self.scan_profile))+'\n')
                                     scan_file.replace(self.output/'laser-scan.json')
                                 with self.lock:
                                     self.latest_pose = copy.deepcopy(converted or stream.records[-1])
@@ -254,6 +261,7 @@ class ProbeSensors:
                     resolve_small_cycles=self.resolve_small_cycles,
                     allow_resolution_fallback=self.allow_resolution_fallback,
                     max_keyframe_scans=self.max_keyframe_scans,
+                    scan_profile=self.scan_profile,
                     errors=errors, camera_frames=len(frames), laser_poses=len(poses), laser_summary=summary,
                     laser_sha256=hashlib.sha256(self.raw).hexdigest(), cloud_api_calls=0)
 

@@ -1,5 +1,8 @@
 # 实机共享 ObjectNav 状态机
 
+2026-12-11传感器配置更新见[前方150°雷达模式](LIDAR_FRONT150.zh-CN.md)：
+实机launch默认占据地图来自雷达，RGB-D只用于语义观测；下面决策机制不变。
+
 2026-12-08 新入口 `objectnav_node.py` + `objectnav_physical.launch.py` 复用最终仿真
 Q8-C2-semantic-v2 的 C++ `ExplorationFSM` 和 Python `CropPoseTargetReviewer` 继承链。
 替换的是传感器、坐标和动作执行接口；运行不依赖 Habitat 包、场景或目标真值。
@@ -58,14 +61,16 @@ python3 -m real_world_test_example.objectnav_node \
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-source outputs/build/tracer-review-20261208/install/setup.bash
+source outputs/build/tracer-front150-20261211/install/setup.bash
 # FX/FY/CX/CY 来自当前 CameraInfo.k 的 [0]/[4]/[2]/[5]。
 ros2 launch exploration_manager objectnav_physical.launch.py \
   fx_:="$FX" fy_:="$FY" cx_:="$CX" cy_:="$CY"
 ```
 
-此 launch 不启动传感器、CAN、轨迹执行器或任务触发。使用 Tracer Mini 实体外廓、
-未知空间和高度过滤；底盘外伸部分仍需纳入外廓。保留其依赖的 tracer-point/stop/target overlays。
+此 launch 不启动传感器、CAN、轨迹执行器或任务触发。默认`occupancy_source:=laser_front150`，
+需另启动雷达发布桥；旧RGB-D占据地图需显式`occupancy_source:=depth`。
+使用 Tracer Mini 实体外廓、未知空间；底盘外伸部分仍需纳入外廓。
+保留其依赖的 tracer-review/point/stop/target overlays。
 
 `objectnav_node --run --output 新目录` 只提交一次静止观测。
 额外添加 `--navigate` 才触发规划、按条件调用 Qwen、发送有界动作请求。

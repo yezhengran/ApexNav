@@ -20,10 +20,13 @@
 namespace apexnav_planner {
 SDFMap2D::~SDFMap2D() = default;
 
-void SDFMap2D::applyObservation(const plan_env::msg::NavigationObservation& observation)
+bool SDFMap2D::applyObservation(const plan_env::msg::NavigationObservation& observation)
 {
-  map_ros_->applyObservation(observation);
+  return map_ros_->applyObservation(observation);
 }
+
+bool SDFMap2D::usesLaserOccupancy() const { return map_ros_->usesLaserOccupancy(); }
+bool SDFMap2D::observationReady() const { return map_ros_->observationReady(); }
 
 void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
 {

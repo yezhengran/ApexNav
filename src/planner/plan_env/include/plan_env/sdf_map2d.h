@@ -75,7 +75,9 @@ public:
 
   // Map processing functions
   void updateESDFMap();
-  void applyObservation(const plan_env::msg::NavigationObservation& observation);
+  bool applyObservation(const plan_env::msg::NavigationObservation& observation);
+  bool usesLaserOccupancy() const;
+  bool observationReady() const;
 
   // Map property accessors
   void getRegion(Eigen::Vector2d& ori, Eigen::Vector2d& size);

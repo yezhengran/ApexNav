@@ -46,7 +46,7 @@ environment_pose.EnvironmentReceiver=Receiver
 raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
     '--environment-pose','synthetic-pose.json',
     '--allow-diagnostic-calibration','--camera-url',sys.argv[2],
-    '--output',sys.argv[3],'--seconds','4']))
+    '--output',sys.argv[3],'--seconds','4']+(['--camera-only'] if sys.argv[4]=='camera-only' else [])))
 '''
 
 
@@ -108,7 +108,7 @@ class TestRealSensors(unittest.TestCase):
                     while time.monotonic()<drain: rclpy.spin_once(node, timeout_sec=.02)
                     summary = json.loads((root/'run/summary.json').read_text())
                     log.seek(0); detail = log.read()[-4000:]
-                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase', 'rgbd') else 1, detail)
+                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase', 'rgbd','camera-only') else 1, detail)
                     self.assertFalse(summary['starts_motion'])
                     self.assertFalse(motion_topics)
                     if fault=='startup':
@@ -117,6 +117,13 @@ class TestRealSensors(unittest.TestCase):
                         return
                     self.assertGreater(summary['frames'], 5, detail)
                     self.assertTrue(stops, detail)
+                    if fault=='camera-only':
+                        self.assertIsNone(summary['error'])
+                        self.assertGreater(len(observed['rgb']),3);self.assertGreater(len(observed['depth']),3)
+                        self.assertFalse(statuses)
+                        for name in ('map','pose','odom'):self.assertFalse(observed[name],name)
+                        self.assertEqual(summary['odometry_samples'],0)
+                        return
                     if fault in ('none', 'phase', 'rgbd'): self.assertIsNone(summary['error'])
                     elif fault=='session': self.assertIn('Camera session changed', summary['error'])
                     elif fault=='phase-stall':
@@ -158,6 +165,7 @@ class TestRealSensors(unittest.TestCase):
     def test_exposure_ahead_of_laser_waits_without_replacing_pending_frame(self): self.check_stream('phase')
     def test_pending_frame_expiry_stops_stream(self): self.check_stream('phase-stall')
     def test_rgbd_source_and_observed_camera_pose_reach_ros(self): self.check_stream('rgbd')
+    def test_camera_only_has_no_occupancy_odometry_or_localization_publisher(self): self.check_stream('camera-only')
 
 
 if __name__=='__main__': unittest.main()

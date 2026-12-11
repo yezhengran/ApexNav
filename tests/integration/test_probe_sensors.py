@@ -32,7 +32,7 @@ class TestProbeSensorPipeline(unittest.TestCase):
     def tearDownClass(cls):
         driver_test.TestUrgCapture.tearDownClass()
 
-    def run_pipeline(self, ranges, *, revolution=False):
+    def run_pipeline(self, ranges, *, revolution=False, scan_profile='full'):
         emulator = driver_test.Emulator(ranges_mm=ranges, interval_s=.1)
         binary = driver_test.TestUrgCapture.binary
         binary.with_suffix('.json').write_text(json.dumps(dict(
@@ -47,7 +47,7 @@ class TestProbeSensorPipeline(unittest.TestCase):
                 session = sensors.ProbeSensors(Path(directory), resolve_small_cycles=True,
                                                 allow_resolution_fallback=True,
                                                 revolution=revolution, close_revolution=False,
-                                                max_keyframe_scans=10 if revolution else 0)
+                                                max_keyframe_scans=10 if revolution else 0, scan_profile=scan_profile)
                 try:
                     session.start_laser()
                 finally:
@@ -60,6 +60,11 @@ class TestProbeSensorPipeline(unittest.TestCase):
                 command=b'MD0044072501000' if revolution else b'MD0044072501050'
                 self.assertEqual(emulator.commands.count(command), 1)
                 self.assertIsNone(emulator.error)
+                if scan_profile == 'front150':
+                    packet=json.loads((Path(directory)/'laser-scan.json').read_text())
+                    self.assertEqual(packet['scan_profile'],'front150')
+                    self.assertEqual(packet['pose']['source'],'lidar')
+                    self.assertEqual(packet['pose']['coordinate_frame'],'world')
                 return result, session.poses
         finally:
             emulator.close()
@@ -78,6 +83,13 @@ class TestProbeSensorPipeline(unittest.TestCase):
         self.assertTrue(any('Degenerate' in error for error in result['errors']))
         self.assertEqual(len(poses), 1)
         self.assertFalse(result['completed'])
+
+    def test_front150_finite_driver_and_base_pose_without_camera(self):
+        result, poses = self.run_pipeline(room_ranges(), scan_profile='front150')
+        self.assertEqual(result['errors'], [], result)
+        self.assertEqual(len(poses), 50)
+        self.assertTrue(all(p['scan_profile']=='front150' for p in poses))
+        self.assertLess(max(p['receipt_to_result_seconds'] for p in poses), .20)
 
     def test_default_revolution_build_tracks_all_600_scans_and_stops(self):
         result, poses = self.run_pipeline(room_ranges(), revolution=True)

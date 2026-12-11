@@ -21,6 +21,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/laser_scan.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <std_msgs/msg/float64.hpp>
@@ -63,9 +64,13 @@ public:
   void setMap(SDFMap2D* map);
   void setNode(rclcpp::Node::SharedPtr node);
   void init();
-  void applyObservation(const plan_env::msg::NavigationObservation& observation);
+  bool applyObservation(const plan_env::msg::NavigationObservation& observation);
+  bool usesLaserOccupancy() const { return laser_occupancy_; }
+  bool observationReady() const;
 
 private:
+  void laserPoseCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr& scan,
+      const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
   // ROS2 callback functions
   void depthPoseCallback(  ///< Process synchronized depth image and pose data
       const sensor_msgs::msg::Image::ConstSharedPtr& img,
@@ -115,6 +120,14 @@ private:
   std::shared_ptr<message_filters::Subscriber<sensor_msgs::msg::Image>> depth_sub_;
   std::shared_ptr<message_filters::Subscriber<nav_msgs::msg::Odometry>> pose_sub_;
   SynchronizerImagePose sync_image_pose_;  ///< Synchronizer for depth and pose messages
+  using SyncPolicyLaserPose = message_filters::sync_policies::ExactTime<
+      sensor_msgs::msg::LaserScan, nav_msgs::msg::Odometry>;
+  std::shared_ptr<message_filters::Subscriber<sensor_msgs::msg::LaserScan>> laser_sub_;
+  std::shared_ptr<message_filters::Subscriber<nav_msgs::msg::Odometry>> laser_pose_sub_;
+  std::shared_ptr<message_filters::Synchronizer<SyncPolicyLaserPose>> sync_laser_pose_;
+  bool laser_occupancy_ = false;
+  int64_t last_laser_stamp_ns_ = 0;
+  std::vector<Eigen::Vector2i> laser_free_grids_;
 
   // ROS2 publishers for map visualization
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr occupied_pub_;

@@ -12,6 +12,7 @@ import numpy as np
 from .action_execution import ObservedFloor, LaserPlane, StopProbe, validate_pose
 from .environment_pose import EnvironmentReceiver
 from .laser_tracking import LaserTracker
+from .laser_sector import mapping_ranges
 from .sensor_geometry import CameraMount, read_snapshot
 from .target_perception import quaternion_matrix, rectify_rgbd
 
@@ -28,11 +29,14 @@ def dense_points(depth, intrinsic, rotation, translation):
 
 class ActionSensors:
     def __init__(self, directory, calibration, *, allow_diagnostic=False, padding=.1, self_mask=None,
-                 collision_source='rgbd-lidar', initial_clearance=0.):
+                 collision_source='rgbd-lidar', initial_clearance=0., scan_profile='full'):
+        if scan_profile not in ('full', 'front150'):
+            raise ValueError('Unknown laser scan profile')
         self.directory = Path(directory)
         if collision_source not in ('rgbd-lidar', 'lidar-plane'):
             raise ValueError('Unknown collision source')
         self.collision_source = collision_source
+        self.scan_profile = scan_profile
         self.mount = (CameraMount.from_dict(json.loads(Path(calibration).read_text()), allow_diagnostic)
                       if collision_source == 'rgbd-lidar' else None)
         # Estimated camera fore/aft placements disagree by ~16 cm. Until a new
@@ -61,11 +65,20 @@ class ActionSensors:
         try:
             while not self.quit.is_set():
                 self.receiver.sample()
+                if self.scan_profile == 'front150' and (
+                        self.receiver.status.get('source') != 'lidar'
+                        or self.receiver.status.get('scan_profile') != 'front150'):
+                    raise StopProbe('Front150 requires matching laser pose history profile/source')
                 with self.lock: self.latest = copy.deepcopy(self.receiver.status)
                 data = json.loads((self.directory/'laser-scan.json').read_text())
                 if data['session_id'] != self.receiver.session:
                     raise StopProbe('Laser collision/localization sessions differ')
                 scan, pose, meta = data['scan'], data['pose'], data['metadata']
+                if (data.get('scan_profile', 'full') != self.scan_profile
+                        or pose.get('scan_profile', 'full') != self.scan_profile):
+                    raise StopProbe('Collision/localization laser scan profiles differ')
+                if self.scan_profile == 'front150' and pose.get('source') != 'lidar':
+                    raise StopProbe('Front150 control requires laser localization')
                 LaserTracker(meta)  # Recheck the physical scanner/angular contract.
                 validate_pose(pose, time.monotonic())
                 if (scan['index'] != pose['sequence']
@@ -77,12 +90,11 @@ class ActionSensors:
                 if scan['index'] < self.last_scan:
                     raise StopProbe('Collision scan sequence regressed')
                 if scan['index'] > self.last_scan:
-                    ranges = np.asarray(scan['ranges_mm'], float)/1000
+                    ranges, valid = mapping_ranges(scan['ranges_mm'], meta, self.laser_mount, self.scan_profile)
                     if ranges.shape != (682,) or not np.isfinite(ranges).all():
                         raise StopProbe('Invalid raw scan shape/ranges')
                     # Invalid/error/no-return beams are NOT free. Actual returns
                     # down to 20 mm remain obstacles (localization filters at 30 cm).
-                    valid = (ranges >= .02) & (ranges <= 5.6)
                     if self.self_mask is not None:
                         valid &= ~self.self_mask.excluded(scan['ranges_mm'])
                     angles = meta['angle_min_rad']+np.arange(len(ranges))*meta['angle_increment_rad']

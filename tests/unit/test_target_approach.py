@@ -78,7 +78,7 @@ class TargetApproachTests(unittest.TestCase):
             laser_mount=dict(translation_m=[.15,.035,.25],yaw_rad=-.02),goal_reference_xy_m=[.9,-.1],
             plane_point_reference_xy_m=[1.6,0.],plane_normal_reference_xy=[1.,0.])
         live=dict(metadata=meta,scan=dict(ranges_mm=[2]),pose=livepose)
-        with patch.object(approach,'scan_cloud',side_effect=lambda r,*_:{1:reference,2:current}[r[0]]):
+        with patch.object(approach,'scan_cloud',side_effect=lambda r,*_,**kw:{1:reference,2:current}[r[0]]):
             goal,point,normal,audit=approach.anchor_goal(plan,live)
         expected=transform(.01,.02,.005)@np.linalg.inv(base)
         np.testing.assert_allclose(goal,(expected@[.9,-.1,1.])[:2],atol=1e-5)

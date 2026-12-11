@@ -164,6 +164,7 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
     Eigen::Vector2i idx;
     Eigen::Vector2d pt_w;
     pt_w << object_cloud->points[i].x, object_cloud->points[i].y;
+    if (!pt_w.allFinite() || !sdf_map_->isInMap(pt_w)) continue;
     sdf_map_->posToIndex(pt_w, idx);
     int adr = sdf_map_->toAddress(idx);
 

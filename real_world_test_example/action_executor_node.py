@@ -148,7 +148,8 @@ def arguments(argv=None):
     p.add_argument('--sensor-directory', type=Path)
     p.add_argument('--calibration', type=Path)
     p.add_argument('--laser-self-mask', type=Path)
-    p.add_argument('--collision-source', choices=('rgbd-lidar','lidar-plane'), default='rgbd-lidar')
+    p.add_argument('--collision-source', choices=('rgbd-lidar','lidar-plane'), default='lidar-plane')
+    p.add_argument('--scan-profile', choices=('front150','full'), default='front150')
     p.add_argument('--initial-clearance-m', type=float, default=0.,
                    help='Explicit operator-checked clearance around the starting body, laser-plane mode only')
     p.add_argument('--output', type=Path)
@@ -180,6 +181,7 @@ def main(argv=None):
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
             requires_observed_floor=args.collision_source=='rgbd-lidar',
             collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
+            scan_profile=args.scan_profile,
             no_can_pose_fallback=True)))
         return 0
     import rclpy
@@ -192,6 +194,7 @@ def main(argv=None):
     report = dict(task_token=args.task_token, receipts=[], completed=False,
         pose_source='lidar', can_role='fault_checks_only',
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
+        scan_profile=args.scan_profile,
         limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,
                     max_turn_deg=args.max_turn_deg, seconds=args.seconds, padding_m=args.padding),
         source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -210,7 +213,7 @@ def main(argv=None):
         sensors = ActionSensors(args.sensor_directory, args.calibration,
             allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
             self_mask=args.laser_self_mask, collision_source=args.collision_source,
-            initial_clearance=args.initial_clearance_m)
+            initial_clearance=args.initial_clearance_m, scan_profile=args.scan_profile)
         report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
         sensors.start()
         io = ActionCanIO()

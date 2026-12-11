@@ -1,0 +1,62 @@
+"""Finite front-150 laser localization recording; optional RGB-D object images.
+
+No CAN sender. --record still requires a fresh experiment readiness confirmation.
+"""
+import argparse
+import json
+from pathlib import Path
+import signal
+import time
+
+from .probe_sensors import ProbeSensors
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--record', action='store_true')
+    p.add_argument('--output', type=Path)
+    p.add_argument('--scans', type=int, choices=(50, 600), default=50)
+    p.add_argument('--with-camera', action='store_true')
+    args = p.parse_args(argv)
+    if not args.record:
+        print(json.dumps(dict(starts_motion=False, opens_device=False, scan_profile='front150',
+            localization_source='lidar', occupancy_source='lidar', camera_role='object_detection_and_depth',
+            scans=args.scans, starts_camera=args.with_camera if args.record else False)))
+        return 0
+    if args.output is None: p.error('--record requires a new --output directory')
+    args.output.mkdir(parents=True, exist_ok=False)
+    sensors = ProbeSensors(args.output, revolution=args.scans == 600, close_revolution=False,
+        resolve_small_cycles=True, allow_resolution_fallback=True,
+        max_keyframe_scans=10 if args.scans == 600 else 0, scan_profile='front150')
+    cancelled = False
+    failure = None
+    def stop(*_):
+        nonlocal cancelled
+        cancelled = True
+        if sensors.laser is not None and sensors.laser.poll() is None:
+            sensors.laser.send_signal(signal.SIGINT)
+    handlers = {s: signal.signal(s, stop) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        # Validate the reviewed finite driver before opening either sensor.
+        sensors.validate_laser_binary()
+        if args.with_camera: sensors.start_camera()
+        sensors.start_laser()
+        while sensors.laser.poll() is None and not cancelled:
+            time.sleep(.05)
+    except Exception as exc:
+        failure = type(exc).__name__+': '+str(exc)
+    finally:
+        result = sensors.close()
+        for s, h in handlers.items(): signal.signal(s, h)
+    result.update(starts_motion=False, cancelled=cancelled, camera_enabled=args.with_camera)
+    if failure:
+        result['errors'].append(failure)
+        result['completed'] = False
+    if not args.with_camera:
+        result['completed'] = not result['errors'] and result['laser_poses'] == args.scans and result['laser_summary'] is not None
+    (args.output/'summary.json').write_text(json.dumps(result, indent=2)+'\n')
+    print(json.dumps(result))
+    return 0 if result['completed'] and not cancelled else 1
+
+
+if __name__ == '__main__': raise SystemExit(main())

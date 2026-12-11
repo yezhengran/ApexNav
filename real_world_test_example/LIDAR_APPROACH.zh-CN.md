@@ -1,5 +1,8 @@
 # 单源雷达定位与已确认目标靠近
 
+2026-12-11更新：`target_approach`默认[前方150°雷达及宽松定位配置](LIDAR_FRONT150.zh-CN.md)，
+参考帧与当前帧用相同扇区配准；显式`--scan-profile full`保留历史全扫描行为。
+
 用户2026-12-08明确要求放宽双传感器检查、允许只用RGB-D或雷达定位与运动。
 本轮使用雷达定位和二维避障；RGB-D提供已核验目标、承载家具几何及记录，
 不再以相机近地覆盖或实时RGB-D独立核验作为运动启动条件。
@@ -7,7 +10,8 @@
 ## 显式模式
 
 `ActionSensors(..., collision_source='lidar-plane')` 不访问相机HTTP或要求相机外参。
-共享动作执行器可用 `--collision-source lidar-plane`；原双源默认模式保留。
+共享动作执行器现默认 `--collision-source lidar-plane --scan-profile front150`；
+原双源模式可显式指定`--collision-source rgbd-lidar --scan-profile full`。
 位姿、控制和发布指标均来自雷达，CAN只检查故障和独立行程预算。
 
 有效射线提供扫描面自由空间；无效/自遮挡射线保持未知，障碍覆盖初始空地声明。
