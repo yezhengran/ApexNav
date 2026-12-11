@@ -46,7 +46,7 @@ environment_pose.EnvironmentReceiver=Receiver
 raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
     '--environment-pose','synthetic-pose.json',
     '--allow-diagnostic-calibration','--camera-url',sys.argv[2],
-    '--output',sys.argv[3],'--seconds','4']+(['--camera-only'] if sys.argv[4]=='camera-only' else [])))
+    '--output',sys.argv[3],'--seconds','4']+(['--camera-only'] if sys.argv[4].startswith('camera-only') else [])))
 '''
 
 
@@ -61,6 +61,9 @@ class TestRealSensors(unittest.TestCase):
                 if state['started'] is None: state['started']=time.monotonic()
                 state['count'] += 1
                 now = time.time()
+                elapsed=time.monotonic()-state['started']
+                gap = (fault=='camera-only-gap' and 1.2 < elapsed < 2.0) or (fault=='camera-only-expired' and elapsed > 1.2)
+                exposure = now-1. if gap else now
                 session = 'changed' if fault=='session' and time.monotonic()-state['started']>1.5 else 'first'
                 depth = np.ones((24, 32), np.float32)
                 depth[:3] = 0
@@ -68,7 +71,7 @@ class TestRealSensors(unittest.TestCase):
                 np.savez(payload, schema_version=2, clock_domain='global_time', session_id=session,
                     rgb=np.zeros((24, 32, 3), np.uint8), depth=depth,
                     intrinsic=[20., 0., 16., 0., 20., 12., 0., 0., 1.], distortion=[0.]*5,
-                    rgb_stamp=now-.06, depth_stamp=now-.04, frame_number=state['count'])
+                    rgb_stamp=exposure-.06, depth_stamp=exposure-.04, frame_number=state['count'])
                 self.send_response(200); self.end_headers(); self.wfile.write(payload.getvalue())
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
@@ -108,7 +111,7 @@ class TestRealSensors(unittest.TestCase):
                     while time.monotonic()<drain: rclpy.spin_once(node, timeout_sec=.02)
                     summary = json.loads((root/'run/summary.json').read_text())
                     log.seek(0); detail = log.read()[-4000:]
-                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase', 'rgbd','camera-only') else 1, detail)
+                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase', 'rgbd','camera-only','camera-only-gap') else 1, detail)
                     self.assertFalse(summary['starts_motion'])
                     self.assertFalse(motion_topics)
                     if fault=='startup':
@@ -117,8 +120,19 @@ class TestRealSensors(unittest.TestCase):
                         return
                     self.assertGreater(summary['frames'], 5, detail)
                     self.assertTrue(stops, detail)
-                    if fault=='camera-only':
-                        self.assertIsNone(summary['error'])
+                    if fault.startswith('camera-only'):
+                        if fault=='camera-only-expired':
+                            self.assertIn('RGB-D timing rejected',summary['error'])
+                        else:
+                            self.assertIsNone(summary['error'])
+                        if fault!='camera-only':
+                            gaps=json.loads((root/'run/camera-gaps.json').read_text())
+                            self.assertTrue(gaps)
+                            self.assertGreater(gaps[0]['rgb_age_s'],.5)
+                        if fault=='camera-only-gap':
+                            records=json.loads((root/'run/frames.json').read_text())
+                            self.assertGreater(records[-1]['stamp']-records[0]['stamp'],3.)
+                            self.assertLess(max(r['camera_age_s'] for r in records),.5)
                         self.assertGreater(len(observed['rgb']),3);self.assertGreater(len(observed['depth']),3)
                         self.assertFalse(statuses)
                         for name in ('map','pose','odom'):self.assertFalse(observed[name],name)
@@ -165,6 +179,8 @@ class TestRealSensors(unittest.TestCase):
     def test_exposure_ahead_of_laser_waits_without_replacing_pending_frame(self): self.check_stream('phase')
     def test_pending_frame_expiry_stops_stream(self): self.check_stream('phase-stall')
     def test_rgbd_source_and_observed_camera_pose_reach_ros(self): self.check_stream('rgbd')
+    def test_camera_only_transient_stale_pair_is_dropped_then_resumes(self): self.check_stream('camera-only-gap')
+    def test_camera_only_persistent_gap_still_stops(self): self.check_stream('camera-only-expired')
     def test_camera_only_has_no_occupancy_odometry_or_localization_publisher(self): self.check_stream('camera-only')
 
 

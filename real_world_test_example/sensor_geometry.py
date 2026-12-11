@@ -40,6 +40,15 @@ class CameraMount:
         return translation, quaternion
 
 
+class SnapshotTimingError(ValueError):
+    """A structurally valid pair that must not be used for perception or control."""
+    def __init__(self, rgb_age, depth_age, skew, number):
+        self.diagnostics = dict(rgb_age_s=rgb_age, depth_age_s=depth_age,
+                                rgb_depth_skew_s=skew, frame_number=number)
+        super().__init__(f'RGB-D timing rejected: rgb_age={rgb_age:.6f}s, '
+            f'depth_age={depth_age:.6f}s, skew={skew:.6f}s, frame={number}')
+
+
 def read_snapshot(payload, now):
     with np.load(io.BytesIO(payload), allow_pickle=False) as data:
         if int(data['schema_version']) != 2 or str(data['clock_domain']) != 'global_time':
@@ -51,12 +60,13 @@ def read_snapshot(payload, now):
     if (rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3
             or depth.dtype != np.float32 or depth.shape != rgb.shape[:2]
             or not 0<=number or not session or not math.isfinite(stamp)
-            or not math.isfinite(depth_stamp) or not 0<=now-stamp<=.5
-            or not 0<=now-depth_stamp<=.5 or abs(stamp-depth_stamp)>.04):
-        raise ValueError('Stale, unsynchronized or invalid RGB-D')
+            or not math.isfinite(depth_stamp) or not math.isfinite(now)):
+        raise ValueError('Invalid RGB-D structure or timestamp')
     mask_points(depth, np.zeros(depth.shape, bool), k, np.eye(3), [0., 0., 0.])
     if distortion.shape != (5,) or not np.isfinite(distortion).all():
         raise ValueError('Invalid color camera distortion')
+    if not 0 <= now-stamp <= .5 or not 0 <= now-depth_stamp <= .5 or abs(stamp-depth_stamp) > .04:
+        raise SnapshotTimingError(now-stamp, now-depth_stamp, abs(stamp-depth_stamp), number)
     return dict(rgb=rgb, depth=depth, intrinsic=k, distortion=distortion,
                 stamp=stamp, depth_stamp=depth_stamp, frame_number=number, session_id=session)
 

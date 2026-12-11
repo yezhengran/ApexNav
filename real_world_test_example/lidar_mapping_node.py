@@ -110,9 +110,12 @@ def run(args):
     except Exception as exc:
         failure = type(exc).__name__+': '+str(exc)
     finally:
-        status_pub.publish(String(data=json.dumps(dict(state='stopped', source='lidar', error=failure,
-            stamp_ns=node.get_clock().now().nanoseconds))))
-        stop_pub.publish(Empty()); receiver.close(); node.destroy_node(); rclpy.shutdown()
+        if rclpy.ok():
+            status_pub.publish(String(data=json.dumps(dict(state='stopped', source='lidar', error=failure,
+                stamp_ns=node.get_clock().now().nanoseconds))))
+            stop_pub.publish(Empty())
+        receiver.close(); node.destroy_node()
+        if rclpy.ok(): rclpy.shutdown()
     print(json.dumps(dict(scans=count, error=failure, starts_motion=False)))
     return 1 if failure else 0
 

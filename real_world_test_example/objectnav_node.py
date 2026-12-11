@@ -372,10 +372,12 @@ def run(args):
         (args.output/'error.json').write_text(json.dumps(dict(error=type(exc).__name__, message=str(exc), step=view.step))+'\n')
         raise
     finally:
-        node.stop.publish(Empty()); node.traj_stop.publish(Empty())
-        # Allow the stop request to leave DDS before tearing down this participant.
-        rclpy.spin_once(node, timeout_sec=.1)
-        node.destroy_node(); rclpy.shutdown()
+        if rclpy.ok():
+            node.stop.publish(Empty()); node.traj_stop.publish(Empty())
+            # Allow STOP to leave DDS before tearing down this participant.
+            rclpy.spin_once(node, timeout_sec=.1)
+        node.destroy_node()
+        if rclpy.ok(): rclpy.shutdown()
 
 
 def main(argv=None):

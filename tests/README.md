@@ -362,3 +362,6 @@ ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-map-recording-tests OPENBLAS_NUM_THRE
 是水平转向的检查；`test_urg_capture.py`新增9000帧与取消时QT/OFF/IDLE检查。
 仍使用合成输入，不因测试启动真实设备。整轮入口见
 [导航说明](../real_world_test_example/NAVIGATION_SESSION.zh-CN.md)。
+
+首次整轮转向后相机帧时间检查退出：新增导航相机短暂坏帧丢弃/恢复与持续缺帧停止，
+`test_probe_sensors`和`test_real_sensors`相关28项unit、10项合成ROS通过；不代表新的现场验收。

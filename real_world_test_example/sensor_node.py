@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
+from urllib.error import URLError
 
 
 def arguments(argv=None):
@@ -53,7 +54,7 @@ def run(args):
     from std_msgs.msg import String, Empty
     from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
     from .can_odometry import ReceiveOnlyOdometry
-    from .sensor_geometry import CameraMount, read_snapshot
+    from .sensor_geometry import CameraMount, read_snapshot, SnapshotTimingError
     from .target_perception import rectify_rgbd
 
     mount_data = json.loads(args.calibration.read_text())
@@ -107,6 +108,7 @@ def run(args):
             self.last_camera = self.started
             self.max_age, self.max_skew = 0., 0.
             self.records = []
+            self.camera_gaps = []
             self.odom_timer = self.create_timer(.02, self.publish_odometry) if not args.camera_only else None
             self.camera_timer = self.create_timer(.1, self.publish_camera)
             self.state('waiting_for_sensors')
@@ -172,7 +174,7 @@ def run(args):
                     raise ValueError('Camera session changed; restart mapper and sensors')
                 self.session = frame['session_id']
                 if frame['frame_number']<=self.last_frame:
-                    if time.monotonic()-self.last_camera>.5:
+                    if time.monotonic()-self.last_camera > (2. if args.camera_only else .5):
                         raise ValueError('Camera stopped advancing')
                     return
                 if frame['stamp']<=self.last_stamp:
@@ -184,9 +186,13 @@ def run(args):
                 # the live camera above, including session and age checks.
                 if self.pending_frame is None:
                     self.pending_frame = frame
+                if not 0 <= time.time()-min(self.pending_frame['stamp'], self.pending_frame['depth_stamp']) <= .5:
+                    if not args.camera_only:
+                        raise ValueError('Pending RGB-D exposure expired while waiting for pose')
+                    # Discard the expired pending pair, retain the independently
+                    # validated fresh pair fetched above. No old pose is reused.
+                    self.pending_frame = frame
                 frame = self.pending_frame
-                if not 0 <= time.time()-min(frame['stamp'], frame['depth_stamp']) <= .5:
-                    raise ValueError('Pending RGB-D exposure expired while waiting for pose')
                 try:
                     _, x, y, yaw, _, _ = receiver.sample(frame['stamp'])
                     _, dx, dy, dyaw, _, _ = receiver.sample(frame['depth_stamp'])
@@ -228,6 +234,13 @@ def run(args):
                     depth_stamp=frame['depth_stamp'], base_xy_yaw=[x, y, yaw],
                     depth_base_xy_yaw=[dx, dy, dyaw], camera_age_s=age, rgb_depth_skew_s=skew))
                 self.state('streaming')
+            except (SnapshotTimingError, URLError, TimeoutError) as exc:
+                self.camera_gaps.append(dict(wall_s=time.time(), reason=str(exc),
+                    **getattr(exc, 'diagnostics', {})))
+                if args.camera_only and time.monotonic()-self.last_camera <= 2.:
+                    self.state('waiting_for_fresh_camera', reason=str(exc))
+                    return  # Lidar still owns localization/collision; no invalid image is published.
+                self.fail('RGB-D: '+type(exc).__name__+': '+str(exc))
             except Exception as exc:
                 self.fail('RGB-D: '+type(exc).__name__+': '+str(exc))
 
@@ -252,6 +265,7 @@ def run(args):
             summary.update(frames=node.frames, odometry_samples=node.odom_samples,
                 error=node.failure or failure, max_camera_age_s=node.max_age,
                 max_rgb_depth_skew_s=node.max_skew)
+            (args.output/'camera-gaps.json').write_text(json.dumps(node.camera_gaps, indent=2)+'\n')
             (args.output/'frames.json').write_text(json.dumps(node.records, indent=2)+'\n')
             node.destroy_node()
         (args.output/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')

@@ -124,3 +124,40 @@ class ProbeSensorTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class NavigationCameraGapTests(unittest.TestCase):
+    def exercise(self, schedule, navigation):
+        from tests.unit.test_real_sensors import TestSensorGeometry
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); (root/'frames').mkdir()
+            state=SimpleNamespace(mono=100., wall=1000., index=0)
+            with patch.object(sensors.time,'monotonic',lambda:state.mono):
+                session=sensors.ProbeSensors(root,navigation=navigation,close_revolution=False)
+            session.camera=Mock();session.camera.poll.return_value=None
+            session.quit_camera=Mock();session.quit_camera.is_set.side_effect=lambda:state.index>=len(schedule)
+            def opened(*args,**kwargs):
+                elapsed,age=schedule[state.index];state.index+=1
+                state.mono=100.+elapsed;state.wall=1000.+elapsed
+                raw=TestSensorGeometry().snapshot(rgb_stamp=state.wall-age,
+                    depth_stamp=state.wall-age+.01,frame_number=state.index)
+                return io.BytesIO(raw)
+            with (patch.object(sensors,'urlopen',opened),
+                  patch.object(sensors.time,'monotonic',lambda:state.mono),
+                  patch.object(sensors.time,'time',lambda:state.wall)):
+                session._record_camera()
+            return session.frames,session.camera_gaps,session.camera_error
+
+    def test_navigation_gap_discards_invalid_pair_without_resetting_session(self):
+        frames,gaps,error=self.exercise([(0.,.1),(.4,1.),(.8,.1)],True)
+        self.assertIsNone(error)
+        self.assertEqual([f['frame_number'] for f in frames],[1,3])
+        self.assertEqual(len(gaps),1)
+        self.assertGreater(gaps[0]['rgb_age_s'],.5)
+
+    def test_persistent_gap_or_strict_probe_still_fails(self):
+        for navigation,elapsed in [(True,2.1),(False,.4)]:
+            frames,_,error=self.exercise([(0.,.1),(elapsed,1.)],navigation)
+            self.assertEqual(len(frames),1)
+            self.assertIn('SnapshotTimingError',error)

@@ -19,7 +19,7 @@ from urllib.request import urlopen
 
 from .laser_tracking import LiveLaserStream
 from .record_static_sensors import CAMERA_PYTHON, ROOT, validate_laser
-from .sensor_geometry import read_snapshot
+from .sensor_geometry import read_snapshot, SnapshotTimingError
 
 URG_BINARY = ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture'
 URG_SHA256 = '57b7be5564760e13f4acf7210fd597bb81f784745b69f2de7d034054b9846b94'
@@ -64,6 +64,7 @@ class ProbeSensors:
         self.camera_log = self.laser_log = None
         self.frames, self.poses = [], []
         self.camera_error = self.laser_error = None
+        self.camera_gaps = []
         self.latest_frame = self.latest_pose = None
         self.laser_summary = None
         self.raw = bytearray()
@@ -82,6 +83,7 @@ class ProbeSensors:
 
     def _record_camera(self):
         session, previous_number, previous_stamp = None, -1, 0.
+        last_good = time.monotonic()
         try:
             while not self.quit_camera.is_set() and time.monotonic()-self.started < self.camera_seconds:
                 if self.camera.poll() is not None:
@@ -89,17 +91,31 @@ class ProbeSensors:
                 try:
                     with urlopen('http://127.0.0.1:8765/snapshot.npz', timeout=.3) as response:
                         payload = response.read(4_000_001)
-                except (URLError, TimeoutError):
+                    if len(payload) > 4_000_000: raise ValueError('Oversized RGB-D')
+                    frame = read_snapshot(payload, time.time())
+                except (URLError, TimeoutError, SnapshotTimingError) as exc:
+                    if isinstance(exc, SnapshotTimingError) and not self.navigation:
+                        raise
+                    if self.navigation:
+                        self.camera_gaps.append(dict(wall_s=time.time(), reason=str(exc),
+                            **getattr(exc, 'diagnostics', {})))
+                        if time.monotonic()-last_good <= 2.:
+                            self.quit_camera.wait(.05)
+                            continue
                     if self.frames or time.monotonic()-self.started > 3:
                         raise
                 else:
-                    if len(payload) > 4_000_000: raise ValueError('Oversized RGB-D')
-                    frame = read_snapshot(payload, time.time())
+                    if (self.navigation and frame['session_id'] == session
+                            and frame['frame_number'] == previous_number and frame['stamp'] == previous_stamp
+                            and time.monotonic()-last_good <= 2.):
+                        self.quit_camera.wait(.05)
+                        continue
                     if ((session is not None and session != frame['session_id'])
                             or frame['frame_number'] <= previous_number or frame['stamp'] <= previous_stamp):
                         raise ValueError('Repeated frame or changed camera session')
                     session, previous_number, previous_stamp = frame['session_id'], frame['frame_number'], frame['stamp']
                     (self.output/'frames'/f'{len(self.frames):04d}.npz').write_bytes(payload)
+                    last_good = time.monotonic()
                     record = dict(frame_number=previous_number, rgb_stamp=previous_stamp,
                                   depth_stamp=frame['depth_stamp'])
                     with self.lock:
@@ -260,6 +276,7 @@ class ProbeSensors:
             frames, poses = list(self.frames), list(self.poses)
             summary = self.laser_summary
         (self.output/'frames.json').write_text(json.dumps(frames, indent=2)+'\n')
+        (self.output/'camera-gaps.json').write_text(json.dumps(self.camera_gaps, indent=2)+'\n')
         (self.output/'laser-poses.json').write_text(json.dumps(poses, indent=2)+'\n')
         if self.base_converter is not None:
             (self.output/'base-poses.json').write_text(json.dumps(self.base_poses, indent=2)+'\n')
