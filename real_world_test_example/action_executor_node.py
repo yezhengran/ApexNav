@@ -21,12 +21,22 @@ from .environment_pose import relative_motion
 
 
 class Feedback(can.Feedback):
-    @staticmethod
-    def validate_value(can_id, value):
+    def __init__(self):
+        super().__init__()
+        self.turning = False
+
+    def validate_value(self, can_id, value):
         if can_id == 0x221:
             v, w, lateral, steering = value
-            if not -5 <= v <= 50 or abs(w) > 180 or lateral or steering:
-                raise StopProbe('Unhealthy execution speed feedback')
+            # Turn recordings contain isolated +/-8 mm/s linear feedback.
+            # Keep the forward-only reverse limit outside a turn. Progress,
+            # axle drift and completion still come from environmental pose;
+            # stationary=True retains the parent's stricter +/-5 mm/s check.
+            low, high = (-10, 10) if self.turning else (-5, 50)
+            if not low <= v <= high or abs(w) > 180 or lateral or steering:
+                raise StopProbe(f'Unhealthy execution speed feedback: v={v} mm/s, '
+                    f'w={w} mrad/s, lateral={lateral}, steering={steering}, '
+                    f'linear_limit=[{low},{high}] mm/s')
         else:
             can.Feedback.validate_value(can_id, value)
 
@@ -96,6 +106,7 @@ def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False):
     try:
         pose = sensors.pose()
         io.feedback.check(time.monotonic(), stationary=True, commanded=True)
+        io.feedback.turning = request['action'] in (2, 3)
         guard = ActionGuard(request, pose, io.feedback.wheels(), time.monotonic())
         while True:
             tick = time.monotonic()
@@ -118,6 +129,7 @@ def execute_action(request, io, sensors, watchdog, *, cancelled=lambda: False):
         # nonzero sender remains and the helper supplies its own zero stream.
         watchdog.close()
         stopped = can.stop_and_check(io)
+        io.feedback.turning = False
         receipt['stop'] = stopped
         receipt['stopped'] = stopped['stationary_feedback_verified']
     try:

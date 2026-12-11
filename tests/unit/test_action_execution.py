@@ -13,7 +13,7 @@ import numpy as np
 
 from real_world_test_example.action_execution import (ActionGuard, ObservedFloor, StopProbe,
     motion_payload, validate_request)
-from real_world_test_example.action_executor_node import CommandWatchdog, ActionCanIO, execute_action, main
+from real_world_test_example.action_executor_node import CommandWatchdog, ActionCanIO, Feedback, execute_action, main
 from real_world_test_example.action_sensors import dense_points
 from real_world_test_example.objectnav_node import budget_ledger
 from tests.unit.test_environment_pose import pose
@@ -26,6 +26,48 @@ def request(action=1):
 
 
 class ActionExecutionTests(unittest.TestCase):
+    def test_turn_feedback_tolerance_keeps_forward_and_stop_checks(self):
+        feedback = Feedback()
+        with self.assertRaisesRegex(StopProbe, 'v=-8 mm/s'):
+            feedback.update(0x221, struct.pack('>hhhh', -8, 70, 0, 0), 100.)
+        feedback.turning = True
+        for v in (-10, -8, 0, 8, 10):
+            feedback.update(0x221, struct.pack('>hhhh', v, 70, 0, 0), 100.)
+        for value in [(-11, 70, 0, 0), (11, 70, 0, 0), (0, 181, 0, 0),
+                      (0, -181, 0, 0), (0, 70, 1, 0), (0, 70, 0, 1)]:
+            with self.subTest(value=value), self.assertRaises(StopProbe):
+                feedback.update(0x221, struct.pack('>hhhh', *value), 100.)
+        feedback.update(0x211, struct.pack('>BBHHBB', 0, 1, 250, 0, 0, 0), 100.)
+        feedback.update(0x311, struct.pack('>ii', 0, 0), 100.)
+        feedback.update(0x221, struct.pack('>hhhh', -8, 0, 0, 0), 100.)
+        with self.assertRaisesRegex(StopProbe, 'not stationary'):
+            feedback.check(100., stationary=True)
+        feedback.turning = False
+        with self.assertRaisesRegex(StopProbe, 'linear_limit='):
+            feedback.check(100.)
+
+    def test_turn_tolerance_restored_after_fault_and_stop(self):
+        io = Mock(cancelled=False)
+        io.feedback = Feedback()
+        io.feedback.latest = {0x211: ((0, 1, 250, 0, 0, 0), 100.),
+                              0x221: ((0, 0, 0, 0), 100.), 0x311: ((0, 0), 100.)}
+        sensors = Mock(); sensors.pose.return_value = pose()
+        sensors.check.side_effect = StopProbe('synthetic obstacle')
+        def receive(_):
+            self.assertTrue(io.feedback.turning)
+            io.feedback.update(0x221, struct.pack('>hhhh', -8, 70, 0, 0), 100.)
+        io.receive.side_effect = receive
+        watch = Mock()
+        with patch('time.monotonic', return_value=100.), patch('time.sleep'), \
+             patch('real_world_test_example.action_executor_node.can.stop_and_check',
+                   return_value={'stationary_feedback_verified': True}):
+            result = execute_action(request(2), io, sensors, watch)
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('synthetic obstacle', result['error'])
+        self.assertFalse(io.feedback.turning)
+        watch.send.assert_not_called()
+        watch.trip.assert_called_once()
+
     def test_protocol_replay_identity_age_shape_and_units(self):
         r = request(); self.assertEqual(validate_request(r,42,0,r['issued_ns']),r)
         for key, bad in [('task_token',43), ('request_id',True), ('issued_ns',0),
