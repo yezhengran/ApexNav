@@ -20,6 +20,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.step_sync", false);
     node_->declare_parameter("navigation.continuous", false);
     node_->declare_parameter("navigation.odom_max_age_ms", 250);
+    node_->declare_parameter("navigation.visual_recovery", false);
     node_->declare_parameter("navigation.stabilize_approach", false);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
@@ -45,6 +46,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   continuous_scan_started_ = continuous_sample_pending_ = false;
   continuous_scan_yaw_ = 0;
   continuous_scan_done_ = continuous_paused_ = false;
+  visual_recovery_ = false;
   continuous_scan_direction_ = 1;
   continuous_blocked_route_ = 0;
   continuous_odom_ns_ = 0;
@@ -106,6 +108,9 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
       expl_manager_->sdf_map_->streamsOccupancy() && !expl_manager_->sdf_map_->usesLaserOccupancy()))
     throw std::invalid_argument("400 ms odometry requires continuous physical RGB-D mapping");
   odom_max_age_ns_ = age_ms * 1000000;
+  visual_recovery_enabled_ = node_->get_parameter("navigation.visual_recovery").as_bool();
+  if (visual_recovery_enabled_ && age_ms != 400)
+    throw std::invalid_argument("Visual recovery requires the 400 ms visual profile");
   if (continuous_ && !expl_manager_->sdf_map_->streamsOccupancy())
     throw std::invalid_argument("Continuous physical mode requires streaming occupancy");
   expl_manager_->object_map2d_->stop_review_gating_ = review_stop_;
@@ -305,6 +310,25 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
       "/real_world/objectnav/continuous_status", 1,
       [this](const plan_env::msg::ContinuousStatus::SharedPtr msg) {
         const auto age=node_->get_clock()->now().nanoseconds()-rclcpp::Time(msg->header.stamp).nanoseconds();
+        // Independent of the semantic checkpoint. A pause must discard the
+        // old path, including its retained approach, before acknowledging it.
+        if (visual_recovery_enabled_ && msg->episode_token &&
+            msg->episode_token == continuous_route_.episode_token && !msg->blocked &&
+            age >= 0 && age <= 300000000 && msg->route_id == continuous_route_.route_id) {
+          if (msg->reason == "visual_timeout") {
+            visual_recovery_ = true;
+            return;
+          }
+          if (visual_recovery_ && msg->reason == "visual_ready" && msg->stopped &&
+              continuous_route_.mode == 0 && continuous_route_.reason == "visual_recovery") {
+            visual_recovery_ = false;
+            review_replan_ = true;
+            fd_->replan_flag_ = true;
+            continuous_plan_time_ = std::chrono::steady_clock::time_point{};
+            continuousHold("visual_replan");
+            return;
+          }
+        }
         if (!msg->blocked || msg->episode_token != continuous_route_.episode_token ||
             msg->route_id != continuous_route_.route_id || msg->route_id == continuous_blocked_route_ ||
             age < 0 || age > 300000000) return;
@@ -492,6 +516,7 @@ void ExplorationFSM::continuousTick()
     continuousHold(stale_odom ? odom_reason : "waiting_for_fresh_occupancy");
     continuousPublish(); return;
   }
+  if (visual_recovery_) { continuousHold("visual_recovery"); continuousPublish(); return; }
   if (continuous_paused_) { continuousHold("perception_checkpoint"); continuousPublish(); return; }
   if (state_ == ROS_STATE::INIT) {
     continuousHold("initial_observation");

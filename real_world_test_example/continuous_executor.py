@@ -6,7 +6,55 @@ import time
 from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, PoseBacklogWait
 from .action_executor_node import CommandWatchdog
 from .continuous_control import Follower
-from .environment_pose import relative_motion
+from .environment_pose import ADAPTIVE_VISUAL_AGE_MS, relative_motion
+
+
+class VisualRecovery:
+    """Stop on stale visual odometry. Resume only after a planner hold and a new revision."""
+    def __init__(self):
+        self.started = self.ready_route = None
+        self.poses = 0
+        self.sequence = -1
+        self.count = self.completed = 0
+
+    def hold(self, now, pose, route, waiting):
+        reason = route['reason'] if route else ''
+        expired = now-pose['exposure_monotonic_s'] > ADAPTIVE_VISUAL_AGE_MS / 1000
+        stale_route = reason in ('waiting_for_fresh_rgbd_pose', 'waiting_for_fresh_occupancy')
+        if self.started is None:
+            if not expired and not stale_route:
+                return False
+            self.started = now
+            self.count += 1
+            self.poses = 0
+            self.sequence = pose['sequence']
+        if now-self.started >= 3.:
+            raise StopProbe('Visual recovery timed out waiting for a fresh route')
+        if waiting or expired or stale_route:
+            self.poses = 0
+            self.sequence = pose['sequence']
+            self.ready_route = None
+        elif self.ready_route is not None and route and route['id'] > self.ready_route:
+            # The old route is invalid. Even the first new command is held
+            # for one tick so the next iteration rechecks all sensors.
+            self.started = self.ready_route = None
+            self.completed += 1
+        elif pose['sequence'] > self.sequence and pose['exposure_monotonic_s'] >= self.started:
+            self.sequence = pose['sequence']
+            self.poses += 1
+        return True
+
+    def status(self, route, stopped, feedback, pose):
+        if self.started is None:
+            return ''
+        if (stopped and self.poses >= 3 and route and route['mode'] == 0
+                and route['reason'] == 'visual_recovery'):
+            since = max(self.started, feedback.last_motion_stamp or self.started)
+            if min(feedback.latest[0x221][1],pose['exposure_monotonic_s'])-since >= .5:
+                self.ready_route = route['id']
+                return 'visual_ready'
+        self.ready_route = None
+        return 'visual_timeout'
 
 
 class SettlingHold:
@@ -78,6 +126,7 @@ def run_stream(node, args, io, sensors, cancelled):
     last_block = None
     last_block_reason = None
     pose_wait = PoseBacklogWait()
+    recovery = VisualRecovery() if args.visual_recovery else None
     settling = (SettlingHold() if args.localization_source == 'rgbd' and args.smooth_tracking
                 and args.dynamic_obstacles else None)
     try:
@@ -101,7 +150,8 @@ def run_stream(node, args, io, sensors, cancelled):
                     waiting_for_pose = True
                     command = (0, 0)
                 zero_only = settling is not None and settling.required(tick, zero_since, io.feedback, pose)
-                if zero_only:
+                recovering = recovery is not None and recovery.hold(tick,pose,current_route,waiting_for_pose)
+                if zero_only or recovering:
                     command = (0, 0)
                 if current_route is not None and current_route['mode'] == 0:
                     blocked_since = clear_since = last_block = None
@@ -148,10 +198,13 @@ def run_stream(node, args, io, sensors, cancelled):
                         stopped = True
                 if tick-published >= .1:
                     published = tick
+                    recovery_reason = recovery.status(current_route,stopped,io.feedback,pose) if recovery else ''
+                    if recovery_reason:
+                        stopped = recovery_reason == 'visual_ready'
                     status = ContinuousStatus(episode_token=args.task_token,
                         route_id=max(0, follower.route_id), stopped=stopped, reached=follower.reached,
                         distance_m=follower.distance, turn_rad=follower.turn,
-                        blocked=last_block is not None, reason=last_block or '')
+                        blocked=last_block is not None and not recovering, reason=recovery_reason or last_block or '')
                     status.header.stamp = node.get_clock().now().to_msg(); status.header.frame_id = 'world'
                     pub.publish(status)
                     log.write(json.dumps(dict(stamp_ns=time.time_ns(), route_id=follower.route_id,
@@ -162,7 +215,7 @@ def run_stream(node, args, io, sensors, cancelled):
                         raw_pose_path_length_m=follower.raw_distance,
                         waiting_for_fresh_pose=waiting_for_pose, settling_hold=zero_only,
                         alternative_turn_target_rad=follower.alternative_target,
-                        blocked=last_block is not None, reason=last_block or ''))+'\n')
+                        blocked=status.blocked, reason=status.reason, visual_recovery=recovering))+'\n')
                     log.flush()
                 time.sleep(max(0., .02-(time.monotonic()-tick)))
     finally:
@@ -173,6 +226,8 @@ def run_stream(node, args, io, sensors, cancelled):
             raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
             command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
             settling_holds=settling.count if settling else 0,
+            visual_holds=recovery.count if recovery else 0,
+            visual_resumes=recovery.completed if recovery else 0,
             blocked_reason=last_block, last_collision_reason=last_block_reason,
             alternative_turn_count=follower.alternative_turn_count), indent=2)+'\n')
         node.destroy_subscription(route_sub); node.destroy_subscription(heartbeat_sub)

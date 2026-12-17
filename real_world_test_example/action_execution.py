@@ -60,10 +60,14 @@ class PoseTimingError(StopProbe):
         self.diagnostics = dict(source=pose.get('source'), sequence=pose.get('sequence'),
                                 age_s=age_s, limit_s=limit_s,
                                 registration_profile=pose.get('registration_profile'))
+        recover = (pose.get('source') == 'rgbd' and pose.get('localization_mode') == 'rgbd_direct'
+                   and pose.get('adaptive_visual') is True and pose.get('visual_recovery') is True
+                   and limit_s in (.23, .4, .5))
+        self.wait_limit_s = 2. if recover else 1.
         self.transient = (pose.get('scan_profile') == 'front150'
             and ((pose.get('source') == 'lidar' and pose.get('registration_profile') == 'front150_navigation')
                  or (pose.get('source') == 'rgbd' and pose.get('localization_mode') == 'rgbd_direct'))
-            and math.isfinite(age_s) and limit_s < age_s <= .75)
+            and math.isfinite(age_s) and limit_s < age_s <= (2. if recover else .75))
         super().__init__('Environmental pose invalid or expired; no CAN fallback: '
                          f'{self.diagnostics}')
 
@@ -77,8 +81,9 @@ class PoseBacklogWait:
     def hold(self, error, now):
         if not error.transient: raise error
         if self.since is None: self.since = now
-        if not math.isfinite(now) or not 0 <= now-self.since <= 1.:
-            raise StopProbe('Fresh environmental pose unavailable for one second')
+        if not math.isfinite(now) or not 0 <= now-self.since <= error.wait_limit_s:
+            raise StopProbe('Fresh environmental pose unavailable for one second' if error.wait_limit_s == 1.
+                            else 'Fresh visual pose unavailable for two seconds')
 
 
 def validate_request(request, token, previous_id, now_ns):

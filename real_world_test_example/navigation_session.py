@@ -42,6 +42,10 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
+    p.add_argument('--visual-recovery', action=argparse.BooleanOptionalAction, default=None,
+                   help='Bounded zero-speed recovery for adaptive direct RGB-D navigation')
+    p.add_argument('--rgbd-interval-ms', type=int, choices=(100,200),
+                   help='Recording and mapping interval, independent of direct visual odometry')
     p.add_argument('--scene-policy', choices=('adaptive','classic'),
                    help='Frame selection and observation-based clearing, or the run 008 policy')
     p.add_argument('--navigation-style', choices=('smooth','classic'),
@@ -89,6 +93,13 @@ def arguments(argv=None):
     if args.ros_child and (not args.execute or not args.task_token or args.task_token <= 0):
         p.error('ROS child needs explicit execution and shared positive token')
     args.odom_max_age_ms = odometry_age_ms(args.localization_source, args.scene_policy == 'adaptive')
+    direct = args.odom_max_age_ms == 400 and args.navigation_style == 'smooth'
+    if args.visual_recovery is None:
+        args.visual_recovery = direct
+    if args.rgbd_interval_ms is None:
+        args.rgbd_interval_ms = 200 if direct else 100
+    if (args.visual_recovery or args.rgbd_interval_ms != 100) and not direct:
+        p.error('Timed visual recovery and RGB-D sampling require smooth adaptive direct RGB-D')
     return args
 
 
@@ -152,6 +163,7 @@ def ros_run(args):
     inflation = None
     sensors = root/'sensors'
     visual = args.localization_source == 'rgbd'
+    recovery = ['--visual-recovery'] if args.visual_recovery else []
     adaptive = args.scene_policy == 'adaptive'
     depth_clearing = adaptive and args.occupancy_source == 'rgbd'
     bridges = ['camera-bridge'] if visual else ['camera-bridge','laser-bridge']
@@ -162,6 +174,7 @@ def ros_run(args):
         if not visual:
             children.launch('laser-bridge', module('lidar_mapping_node','--run','--sensor-directory',sensors,'--seconds',865))
         children.launch('camera-bridge', module('sensor_node','--run',
+            *recovery, '--rgbd-interval-ms',args.rgbd_interval_ms,
             *(['--dynamic-depth'] if depth_clearing else []),
             *(['--direct-visual'] if visual else ['--camera-only']),
             *(['--publish-map-depth'] if not visual and args.occupancy_source == 'rgbd' else []),
@@ -169,6 +182,7 @@ def ros_run(args):
             '--allow-diagnostic-calibration','--output',root/'camera-bridge','--seconds',865))
         # Check idle command processes before starting our own planner.
         children.launch('executor', module('action_executor_node','--execute','--navigation-session',
+            *recovery,
             *(['--dynamic-obstacles'] if adaptive else []),
             '--localization-source',args.localization_source,
             *(['--continuous','--defer-can-until-hold'] if args.control_mode == 'continuous' else []),
@@ -185,12 +199,14 @@ def ros_run(args):
         mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
         inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+            *(['visual_recovery:=true'] if args.visual_recovery else []),
             *(['dynamic_depth:=true'] if depth_clearing else []),
             *([f'odom_max_age_ms:={args.odom_max_age_ms}'] if visual and adaptive else []),
             f'stabilize_approach:={str(args.navigation_style == "smooth").lower()}',
             f'occupancy_source:={args.occupancy_source}',
             f'planning_inflation:={inflation}',f'continuous:={str(args.control_mode == "continuous").lower()}',f'fx_:={k[0,0]}',f'fy_:={k[1,1]}',f'cx_:={k[0,2]}',f'cy_:={k[1,2]}'])
         task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
+            *recovery,
             *(['--require-dynamic-depth'] if depth_clearing else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
             *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
@@ -221,6 +237,7 @@ def ros_run(args):
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
+            visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
             **tolerance_config(args.tolerance_profile))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
@@ -264,9 +281,12 @@ def host_run(args):
             raise RuntimeError('Use the dynamic-depth overlay before starting sensors')
         if args.localization_source == 'rgbd' and 'navigation.odom_max_age_ms' not in launch.read_text():
             raise RuntimeError('Use the visual odometry 400 ms overlay before starting sensors')
+        if args.visual_recovery and 'navigation.visual_recovery' not in launch.read_text():
+            raise RuntimeError('Use the visual recovery overlay before starting sensors')
         files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
+        visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
         limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target, scan_profile='front150',
@@ -280,6 +300,7 @@ def host_run(args):
         for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,interrupted)
         visual = args.localization_source == 'rgbd'
         sensors = children.launch('sensors', module('lidar_navigation','--record','--scans',9000,
+            *(['--visual-recovery'] if args.visual_recovery else []), '--rgbd-interval-ms',args.rgbd_interval_ms,
             *(['--select-frames'] if args.scene_policy == 'adaptive' else []),
             *(['--adaptive-keyframes'] if not visual and args.navigation_style == 'smooth' else []),
             *(['--visual-calibration',args.calibration,'--allow-diagnostic-calibration'] if visual else []),
@@ -294,6 +315,8 @@ def host_run(args):
                     or read_json(args.output/'sensors/laser-scan.json')['state'] != 'scanning'):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            '--visual-recovery' if args.visual_recovery else '--no-visual-recovery',
+            '--rgbd-interval-ms',str(args.rgbd_interval_ms),
             '--scene-policy',args.scene_policy,
             '--localization-source',args.localization_source,
             '--navigation-style',args.navigation_style,
@@ -357,6 +380,7 @@ def main(argv=None):
             workflow='shared ObjectNav FSM, front150 collision checks, RGB-D target perception',
             localization_source=args.localization_source,scene_policy=args.scene_policy,
             odom_max_age_ms=args.odom_max_age_ms,
+            visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist, collision_source='lidar-plane',
             retains=['RGB-D frames/video','occupancy snapshots','trajectory','decisions','CAN receipts']),ensure_ascii=False))
         return 0

@@ -35,6 +35,15 @@ class Receiver:
     def sample(self, stamp=None):
         if delayed_visual:
             latest = time.time()-.18
+            if '--visual-recovery' in sys.argv[5:]:
+                elapsed = time.time()-self.origin
+                self.status.update(source='rgbd', scan_profile='front150',
+                                   adaptive_visual=True, visual_recovery=True)
+                if 1.2 < elapsed < 1.5:
+                    latest = time.time()-.45
+                elif 1.5 <= elapsed < 1.9:
+                    from real_world_test_example.action_execution import PoseTimingError
+                    raise PoseTimingError(self.status, .65, .5)
             self.status['exposure_wall_s'] = latest
             self.history = [dict(exposure_wall_s=latest-.8), self.status]
             if stamp is not None and not latest-.8 <= stamp <= latest:
@@ -186,7 +195,14 @@ class TestRealSensors(unittest.TestCase):
                                         for t in common))  # Depth keeps its own acquisition timestamp.
                     records = json.loads((root/'run/frames.json').read_text())
                     if '--dynamic-depth' in options:
-                        self.assertGreater(len(records), 24)  # serial waiting yields ~13 in 4 s
+                        if '--visual-recovery' in options:
+                            self.assertEqual(summary['rgbd_interval_ms'], 200)
+                            self.assertEqual(summary['odometry_holds'], 1)
+                            self.assertLess(summary['max_odom_age_s'], .4)
+                            self.assertTrue(10 <= len(records) <= 20, len(records))
+                            self.assertGreater(records[-1]['stamp']-records[0]['stamp'], 3.)
+                        else:
+                            self.assertGreater(len(records), 24)  # serial waiting yields ~13 in 4 s
                         self.assertTrue(all(a['frame_number']<b['frame_number'] for a,b in zip(records,records[1:])))
                         self.assertTrue(all(.18 <= r['camera_age_s'] <= .5 for r in records))
                     self.assertTrue(all(abs((r['depth_base_xy_yaw'][0]-r['base_xy_yaw'][0])-.001)<1e-6
@@ -205,6 +221,8 @@ class TestRealSensors(unittest.TestCase):
     def test_pending_frame_expiry_stops_stream(self): self.check_stream('phase-stall')
     def test_rgbd_source_and_observed_camera_pose_reach_ros(self): self.check_stream('rgbd')
     def test_delayed_visual_poses_keep_the_map_streaming(self): self.check_stream('rgbd','--dynamic-depth')
+    def test_sampled_map_and_pose_resume_after_expiry(self):
+        self.check_stream('rgbd','--dynamic-depth','--visual-recovery','--rgbd-interval-ms','200')
     def test_camera_only_transient_stale_pair_is_dropped_then_resumes(self): self.check_stream('camera-only-gap')
     def test_camera_only_persistent_gap_still_stops(self): self.check_stream('camera-only-expired')
     def test_camera_only_has_no_occupancy_odometry_or_localization_publisher(self): self.check_stream('camera-only')

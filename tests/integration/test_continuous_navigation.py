@@ -77,6 +77,15 @@ SETTLING_CHILD=STREAM_CHILD.replace("'--continuous',",
         if unsettled or not hasattr(self.feedback,'last_motion_stamp'):
             self.feedback.last_motion_stamp=now if unsettled else None
         self.feedback.latest[0x221]=((0,35 if unsettled else 0,0,0),now)""")
+RECOVERY_CHILD=SETTLING_CHILD.replace("'--continuous',", "'--continuous','--visual-recovery',").replace(
+    "'smooth','settling'", "'smooth','settling','visual-delay','no-replan'").replace(
+    '        return p\n    def checked_continuous_command', """        p.update(adaptive_visual=True,visual_recovery=True)
+        if io.x>.006 and not hasattr(self,'freeze'):
+            self.freeze=now
+            self.frozen=dict(p)
+        if hasattr(self,'freeze') and now-self.freeze<.82:return dict(self.frozen)
+        return p
+    def checked_continuous_command""")
 DEFERRED_CHILD=STREAM_CHILD.replace("'--continuous',", "'--continuous','--defer-can-until-hold',").replace(
     'IO.instance=self;', "open(sys.argv[1]+'/opened','x').close(); IO.instance=self;")
 
@@ -311,6 +320,9 @@ class ContinuousNavigationROS(unittest.TestCase):
                     script = STREAM_CHILD
                     if fault == 'settling':
                         script = SETTLING_CHILD
+                    recover = fault in ('visual-delay','no-replan')
+                    if recover:
+                        script = RECOVERY_CHILD
                     if fault == 'smooth':
                         script = script.replace("'--continuous',", "'--continuous','--smooth-tracking',")
                     child=subprocess.Popen([sys.executable,'-c',script,str(run),fault],cwd=ROOT,stdout=log,stderr=log)
@@ -327,12 +339,20 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 revision = 1+int(elapsed/.5)
                                 mode = 3 if fault.startswith('turn-') else 1
                                 if fault=='settling' and revision in (3,4): mode=0
+                                reason=''
+                                if recover:
+                                    revision=1
+                                    if any(s.reason=='visual_timeout' for s in statuses):
+                                        revision,mode,reason=2,0,'visual_recovery'
+                                    if fault=='visual-delay' and any(s.reason=='visual_ready' for s in statuses):
+                                        revision,mode,reason=3,1,'navigation'
                                 pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
-                                    episode_token=42,route_id=revision,
+                                    episode_token=42,route_id=revision,reason=reason,
                                     mode=mode,heading=-1.,
                                     points=[Point(x=0.,y=0.),Point(x=1.,y=.12 if fault=='smooth' else 0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
                         if fault in ('ok','recover','pose-gap','turn-recover','smooth','settling') and elapsed>3.:stop.publish(Empty())
+                        if fault=='visual-delay' and elapsed>4.:stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -340,7 +360,21 @@ class ContinuousNavigationROS(unittest.TestCase):
                     events=json.loads((run/'can-events.json').read_text())
                     self.assertEqual(events[-1]['v'],0.)
                     self.assertTrue(report['final_stop']['stationary_feedback_verified'])
-                    if fault=='settling':
+                    if recover:
+                        rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
+                        held=[r for r in rows if r['visual_recovery']]
+                        self.assertTrue(held,detail)
+                        self.assertTrue(all(r['command_mm_mrad_s']==[0,0] for r in held))
+                        self.assertTrue(any(r['reason']=='visual_ready' and r['stopped'] for r in held))
+                        resumed=[r for r in rows if r['stamp_ns']>held[-1]['stamp_ns'] and r['command_mm_mrad_s'][0]>0]
+                        if fault=='no-replan':
+                            self.assertFalse(resumed)
+                            self.assertIn('Visual recovery timed out',report['error'])
+                        else:
+                            self.assertTrue(report['completed'],detail)
+                            self.assertTrue(resumed)
+                            self.assertTrue(all(r['route_id']==3 for r in resumed))
+                    elif fault=='settling':
                         self.assertTrue(report['completed'],detail)
                         rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
                         held=[r for r in rows if r['settling_hold']]
@@ -403,6 +437,8 @@ class ContinuousNavigationROS(unittest.TestCase):
 
     def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
     def test_rgbd_settling_hold_survives_new_route_and_releases_after_quiet(self):self.stream('settling')
+    def test_visual_delay_resumes_only_on_new_planner_revision(self):self.stream('visual-delay')
+    def test_visual_delay_without_replan_exits_at_zero(self):self.stream('no-replan')
     def test_smooth_tracking_records_routes_and_limits_forward_steering(self):self.stream('smooth')
     def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')
     def test_stream_stale_route_stops_even_with_live_semantics(self):self.stream('stale')

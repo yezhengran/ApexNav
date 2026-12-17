@@ -150,6 +150,7 @@ private:
   bool approachStillClear(const vector<Vector2d>& path) const;
   bool confirmedTarget(int id) const;
   bool continuous_paused_ = false, continuous_scan_done_ = false;
+  bool visual_recovery_enabled_ = false, visual_recovery_ = false;
   int continuous_scan_direction_ = 1;
   uint64_t continuous_blocked_route_ = 0;
   rclcpp::Subscription<plan_env::msg::ContinuousStatus>::SharedPtr continuous_status_sub_;

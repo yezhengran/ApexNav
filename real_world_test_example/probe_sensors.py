@@ -33,7 +33,8 @@ class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
                  max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None,
-                 assist_mount=None, adaptive_keyframes=False, visual_mount=None, select_frames=False):
+                 assist_mount=None, adaptive_keyframes=False, visual_mount=None, select_frames=False,
+                 visual_recovery=False, rgbd_interval_ms=100):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
@@ -58,6 +59,12 @@ class ProbeSensors:
         self.camera_motion = self.pose_assist = self.latest_motion = None
         self.visual = None
         self.select_frames = select_frames
+        if rgbd_interval_ms not in (100,200) or ((visual_recovery or rgbd_interval_ms != 100)
+                and not (select_frames and visual_mount is not None)):
+            raise ValueError('Invalid direct RGB-D sampling profile')
+        self.visual_recovery = visual_recovery
+        self.rgbd_interval_ms = rgbd_interval_ms
+        self.camera_inputs = 0
         self.laser_skips = []
         self.visual_skips = []
         self.selection_hold = False
@@ -148,12 +155,19 @@ class ProbeSensors:
                             or frame['frame_number'] <= previous_number or frame['stamp'] <= previous_stamp):
                         raise ValueError('Repeated frame or changed camera session')
                     session, previous_number, previous_stamp = frame['session_id'], frame['frame_number'], frame['stamp']
-                    (self.output/'frames'/f'{len(self.frames):04d}.npz').write_bytes(payload)
                     last_good = time.monotonic()
                     record = dict(frame_number=previous_number, rgb_stamp=previous_stamp,
                                   depth_stamp=frame['depth_stamp'])
+                    self.camera_inputs += 1
+                    # Exposure clock, not CPU completion time. Allow small camera jitter
+                    # around 200 ms. Skipped archive frames still feed the pose solver.
+                    archive = (self.rgbd_interval_ms == 100 or not self.frames or
+                        frame['depth_stamp']-self.frames[-1]['depth_stamp'] >= self.rgbd_interval_ms/1000-.01)
+                    if archive:
+                        (self.output/'frames'/f'{len(self.frames):04d}.npz').write_bytes(payload)
                     with self.lock:
-                        self.frames.append(record)
+                        if archive:
+                            self.frames.append(record)
                         self.latest_frame = record
                     if self.visual is not None:
                         self._record_visual_pose(frame)
@@ -187,6 +201,7 @@ class ProbeSensors:
         ready = time.monotonic()
         pose.update(localization_mode='rgbd_direct', scan_profile='front150',
                     adaptive_visual=self.select_frames,
+                    visual_recovery=self.visual_recovery,
                     processing_seconds=ready-start, ready_age_s=ready-pose['exposure_monotonic_s'],
                     drive_axle_offset_m=self.laser_mount['drive_axle_offset_m'])
         self.base_poses.append(pose)
@@ -393,9 +408,11 @@ class ProbeSensors:
             (self.output/'base-poses.json').write_text(json.dumps(self.base_poses, indent=2)+'\n')
         (self.output/'frame-selection.json').write_text(json.dumps(dict(
             visual=self.visual_skips,laser=self.laser_skips),indent=2)+'\n')
-        tracked = (len(self.base_poses) >= 2 and len(self.base_poses)+len(self.visual_skips) == len(frames)
+        tracked = (len(self.base_poses) >= 2 and len(self.base_poses)+len(self.visual_skips) == self.camera_inputs
                    if self.visual is not None else len(poses)+len(self.laser_skips) == self.scan_count)
         return dict(completed=not errors and len(frames) >= 5 and tracked and summary is not None,
+                    camera_inputs=self.camera_inputs, rgbd_interval_ms=self.rgbd_interval_ms,
+                    visual_recovery=self.visual_recovery,
                     select_frames=self.select_frames, laser_skipped=len(self.laser_skips),
                     visual_skipped=len(self.visual_skips),
                     localization_source='rgbd' if self.visual is not None else 'lidar',

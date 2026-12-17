@@ -166,6 +166,7 @@ def arguments(argv=None):
     p.add_argument('--continuous', action='store_true')
     p.add_argument('--smooth-tracking', action='store_true')
     p.add_argument('--dynamic-obstacles', action='store_true')
+    p.add_argument('--visual-recovery', action='store_true')
     p.add_argument('--defer-can-until-hold', action='store_true',
                    help='Wait for the task planner to accept observation zero before opening CAN')
     p.add_argument('--navigation-session', action='store_true',
@@ -209,6 +210,8 @@ def arguments(argv=None):
         p.error('Smooth tracking requires continuous navigation')
     if args.dynamic_obstacles and (not args.continuous or args.motion_profile != 'navigation'):
         p.error('Observed obstacle clearing requires continuous navigation')
+    if args.visual_recovery and not (args.smooth_tracking and args.dynamic_obstacles and args.localization_source == 'rgbd'):
+        p.error('Timed recovery requires smooth adaptive direct RGB-D')
     limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
     if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
             and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
@@ -282,6 +285,7 @@ def main(argv=None):
         smooth_tracking=args.smooth_tracking,
         motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
         pose_source=args.localization_source, can_role='fault_checks_only', dynamic_obstacles=args.dynamic_obstacles,
+        visual_recovery=args.visual_recovery,
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
         scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
         limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,

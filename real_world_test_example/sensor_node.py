@@ -22,8 +22,9 @@ def snapshot_bytes(url):
 
 class SnapshotReader:
     """Keep at most one HTTP read in flight, off the ROS odometry timer."""
-    def __init__(self):
+    def __init__(self, interval_ms=100):
         self.pool = ThreadPoolExecutor(max_workers=1)
+        self.interval = interval_ms/1000
         self.pending = None
         self.next_read = 0.
 
@@ -36,7 +37,7 @@ class SnapshotReader:
         if now >= self.next_read:
             self.pending = self.pool.submit(snapshot_bytes, url)
             # Do not accumulate a timer tick of drift on each poll.
-            self.next_read = self.next_read+.1 if now-self.next_read < .02 else now+.1
+            self.next_read = (self.next_read if now-self.next_read < .02 else now)+self.interval
         return None
 
     def close(self):
@@ -97,11 +98,15 @@ def arguments(argv=None):
     parser.add_argument('--direct-visual', action='store_true',
         help='Publish RGB-D odometry and depth from a single camera session')
     parser.add_argument('--dynamic-depth', action='store_true')
+    parser.add_argument('--visual-recovery', action='store_true')
+    parser.add_argument('--rgbd-interval-ms', type=int, choices=(100,200), default=100)
     parser.add_argument('--camera-only', action='store_true',
         help='An independent lidar bridge owns odometry and localization status')
     parser.add_argument('--publish-map-depth', action='store_true',
         help='Also send rectified map depth and the exposure-time optical pose in camera-only mode')
     args = parser.parse_args(argv)
+    if (args.visual_recovery or args.rgbd_interval_ms != 100) and not (args.direct_visual and args.dynamic_depth):
+        parser.error('Timed recovery and sampling require adaptive visual mapping')
     if args.direct_visual and (args.camera_only or args.odometry_source != 'environment'):
         parser.error('Direct visual mode must own environmental odometry')
     if args.dynamic_depth and not (args.direct_visual or args.publish_map_depth):
@@ -146,7 +151,7 @@ def run(args):
     (args.output/'mount.json').write_text(json.dumps(mount_data, indent=2)+'\n')
     environmental = args.odometry_source == 'environment'
     if environmental:
-        from .environment_pose import EnvironmentReceiver
+        from .environment_pose import ADAPTIVE_VISUAL_AGE_MS, EnvironmentReceiver
         receiver = EnvironmentReceiver(args.environment_pose)
     else:
         receiver = ReceiveOnlyOdometry()
@@ -194,13 +199,15 @@ def run(args):
             self.last_camera = self.started
             self.max_age, self.max_skew = 0., 0.
             self.pose_wait = PoseBacklogWait()
+            self.odom_wait = PoseBacklogWait()
+            self.odom_holds = 0
             self.records = []
             self.camera_gaps = []
             self.max_odom_age = self.max_previous_odom_age = 0.
             self.odom_timer = self.create_timer(.01 if self.visual_pairs else .02,
                 self.publish_odometry) if not args.camera_only else None
             self.camera_timer = self.create_timer(.01 if self.visual_pairs else .1, self.publish_camera)
-            self.reader = SnapshotReader() if self.visual_pairs else None
+            self.reader = SnapshotReader(args.rgbd_interval_ms) if self.visual_pairs else None
             self.state('waiting_for_sensors')
 
         def state(self, state, **extra):
@@ -223,6 +230,11 @@ def run(args):
         def publish_odometry(self):
             try:
                 t, x, y, yaw, linear, angular = receiver.sample()
+                if args.visual_recovery:
+                    age = time.time() - t
+                    limit = ADAPTIVE_VISUAL_AGE_MS / 1000
+                    if not 0 <= age <= limit:
+                        raise PoseTimingError(receiver.status, age, limit)
                 if t<=self.last_odom:
                     return
                 q = [0., 0., np.sin(yaw/2), np.cos(yaw/2)]
@@ -253,6 +265,19 @@ def run(args):
                         time_uncertainty_s=receiver.status.get('time_uncertainty_s', .10),
                         mount_estimated=True))))
                 self.odom_samples += 1
+                self.odom_wait.clear()
+            except PoseTimingError as exc:
+                if not args.visual_recovery or not exc.transient:
+                    self.fail('Pose: '+str(exc))
+                    return
+                if self.odom_wait.since is None:
+                    self.odom_holds += 1
+                    self.state('waiting_for_fresh_rgbd_pose', reason=str(exc))
+                try:
+                    self.odom_wait.hold(exc, time.monotonic())
+                except Exception as failure:
+                    self.fail('Pose: '+str(failure))
+                # No odometry, TF or tracking heartbeat for an expired sample.
             except LookupError:
                 if time.monotonic()-self.started>3:
                     self.fail('Pose startup timed out')
@@ -274,7 +299,7 @@ def run(args):
                     raise ValueError('Camera calibration changed during RGB-D mapping')
                 self.map_calibration = calibration
             if frame['frame_number']<=self.last_frame:
-                if time.monotonic()-self.last_camera > (2. if args.camera_only else .5):
+                if time.monotonic()-self.last_camera > (2. if args.camera_only or args.visual_recovery else .5):
                     raise ValueError('Camera stopped advancing')
                 return None
             if frame['stamp']<=self.last_stamp:
@@ -289,9 +314,11 @@ def run(args):
                         if frame is not None:
                             self.visual_pairs.push(frame)
                         # An odometry delivery can release a pair without
-                        # waiting an additional 100 ms for another HTTP read.
+                        # waiting another sampling interval for an HTTP read.
                         if not self.visual_pairs.pending or not self.last_odom:
                             return
+                        if args.visual_recovery and time.time()-self.last_odom > ADAPTIVE_VISUAL_AGE_MS / 1000:
+                            return  # Odometry timer owns the recovery deadline.
                         if receiver.source != 'rgbd' or receiver.status.get('session_id') != self.session:
                             raise ValueError('RGB-D odometry and camera sessions differ')
                         frame = self.visual_pairs.take(receiver.history[0]['exposure_wall_s'],
@@ -314,7 +341,7 @@ def run(args):
                             or receiver.status.get('session_id') != frame['session_id']):
                         raise ValueError('RGB-D odometry and camera sessions differ')
                 except LookupError:
-                    if time.monotonic()-self.last_camera<.5 or time.monotonic()-self.started<3:
+                    if time.monotonic()-self.last_camera < (2. if args.visual_recovery else .5) or time.monotonic()-self.started<3:
                         return  # Wait for two real poses bracketing exposure; never extrapolate.
                     raise
                 translation, quaternion = mount.world_pose(dx, dy, dyaw)
@@ -352,11 +379,12 @@ def run(args):
                 self.state('streaming')
                 self.pose_wait.clear()
             except PoseTimingError as exc:
-                if args.camera_only and exc.transient:
+                if (args.camera_only or args.visual_recovery) and exc.transient:
                     try: self.pose_wait.hold(exc, time.monotonic())
                     except Exception as failure:
                         self.fail('RGB-D: '+str(failure)); return
-                    self.state('waiting_for_fresh_laser', reason=str(exc))
+                    self.state('waiting_for_fresh_rgbd_pose' if args.visual_recovery else 'waiting_for_fresh_laser',
+                               reason=str(exc))
                     return
                 self.fail('RGB-D: '+type(exc).__name__+': '+str(exc))
             except (SnapshotTimingError, URLError, TimeoutError) as exc:
@@ -390,6 +418,7 @@ def run(args):
             if node.reader:
                 node.reader.close()
             summary.update(frames=node.frames, odometry_samples=node.odom_samples,
+                odometry_holds=node.odom_holds, rgbd_interval_ms=args.rgbd_interval_ms,
                 error=node.failure or failure, max_camera_age_s=node.max_age,
                 max_odom_age_s=node.max_odom_age, max_previous_odom_age_s=node.max_previous_odom_age,
                 max_rgb_depth_skew_s=node.max_skew)

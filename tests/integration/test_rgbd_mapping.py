@@ -11,7 +11,7 @@ import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from nav_msgs.msg import OccupancyGrid, Odometry
-from plan_env.msg import ContinuousRoute, NavigationObservation
+from plan_env.msg import ContinuousRoute, ContinuousStatus, NavigationObservation
 from rclpy.duration import Duration
 from plan_env.srv import ApplyObservation
 from rclpy.qos import QoSProfile, DurabilityPolicy
@@ -124,12 +124,17 @@ class RgbdMappingROS(unittest.TestCase):
     def test_depth_stream_is_independent_of_scans_and_delayed_semantic_updates(self):
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
-                'continuous:=true','occupancy_source:=rgbd','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
+                'continuous:=true','occupancy_source:=rgbd','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0',
+                'visual_recovery:=true','odom_max_age_ms:=400'],
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             rclpy.init()
             node = rclpy.create_node('test_rgbd_occupancy')
             try:
                 client = node.create_client(ApplyObservation, '/real_world/objectnav/apply_observation')
+                base_pub = node.create_publisher(Odometry,'/localization/odom',10)
+                status_pub = node.create_publisher(ContinuousStatus,'/real_world/objectnav/continuous_status',1)
+                routes = []
+                node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',routes.append,10)
                 depth = node.create_publisher(Image, '/real_world/normalized_depth', 10)
                 pose = node.create_publisher(Odometry, '/real_world/sensor_pose', 10)
                 grids = []
@@ -153,6 +158,8 @@ class RgbdMappingROS(unittest.TestCase):
                     base.pose.pose.orientation.w = 1.
                     obs = NavigationObservation(episode_token=42, itm_score=.4, confidence_threshold=.45,
                         depth=img, camera_pose=od, robot_pose=base)
+                    obs.detections.episode_token=obs.episode_token
+                    obs.detections.header=copy.deepcopy(img.header)
                     f = client.call_async(ApplyObservation.Request(observation=obs))
                     rclpy.spin_until_future_complete(node, f, timeout_sec=4.)
                     self.assertTrue(f.done())
@@ -194,6 +201,31 @@ class RgbdMappingROS(unittest.TestCase):
                 self.assertTrue(np.any(cells_near(1.52)==100))
                 self.assertTrue(np.all(cells_near(.8)==0))
                 self.assertTrue(np.all(cells_near(-.8)==-1))
+                def recovery_tick(reason='', stopped=False, token=42, previous=False):
+                    img,od = pair()
+                    base = Odometry(header=od.header,child_frame_id='base_link')
+                    base.pose.pose.orientation.w=1.
+                    base_pub.publish(base);depth.publish(img);pose.publish(od)
+                    if reason:
+                        status_pub.publish(ContinuousStatus(header=base.header,episode_token=token,
+                            route_id=routes[-1].route_id-int(previous),reason=reason,stopped=stopped))
+                    spin(.16)
+                for _ in range(4):recovery_tick()
+                self.assertEqual(routes[-1].reason,'waiting_for_trigger')
+                self.assertEqual(routes[-1].episode_token,42)
+                recovery_tick('visual_timeout')
+                recovery_tick()
+                self.assertEqual(routes[-1].reason,'visual_recovery')
+                held=routes[-1].route_id
+                recovery_tick('visual_ready',False)
+                recovery_tick('visual_ready',True,43)
+                recovery_tick('visual_ready',True,previous=True)
+                self.assertEqual(routes[-1].route_id,held)
+                recovery_tick('visual_ready',True)
+                recovery_tick()
+                self.assertGreater(routes[-1].route_id,held)
+                self.assertEqual(routes[-1].reason,'waiting_for_trigger')
+                self.assertTrue(all(r.mode==0 for r in routes))
             finally:
                 node.destroy_node();rclpy.shutdown()
                 if child.poll() is None:

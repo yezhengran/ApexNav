@@ -31,6 +31,7 @@ def arguments(argv=None):
     p.add_argument('--require-stable-approach', action='store_true',
                    help='Verify the requested physical planner profile before the initial observation')
     p.add_argument('--require-dynamic-depth', action='store_true')
+    p.add_argument('--visual-recovery', action='store_true')
     p.add_argument('--output', type=Path)
     p.add_argument('--budget-cny', type=float, default=1.)
     p.add_argument('--budget-ledger', type=Path,
@@ -46,6 +47,8 @@ def arguments(argv=None):
     p.add_argument('--localization-status-topic', default='/real_world/localization_status')
     a = p.parse_args(argv)
     if a.continuous and not a.navigate: p.error('--continuous requires --navigate')
+    if a.visual_recovery and not (a.continuous and a.require_dynamic_depth):
+        p.error('Visual recovery requires continuous RGB-D mapping')
     if a.require_stable_approach and not a.continuous: p.error('--require-stable-approach needs --continuous')
     if a.navigate and not a.run: p.error('--navigate requires --run')
     if a.run and a.output is None: p.error('--run requires a new --output directory')
@@ -98,12 +101,12 @@ def localization_ready(status, capture_ns, now_ns, *, adaptive=False):
         and abs(capture_ns-status['stamp_ns']) <= 250_000_000)
 
 
-def apply_observation(request, send, wait_for_map=None):
+def apply_observation(request, send, wait_for_map=None, *, recovery_seconds=1.):
     """Only a matching, explicitly uncommitted RGB-D observation can be resubmitted."""
     packet = request.observation
     expected = packet.episode_token, packet.observation_id
     response = send(request, 10.)
-    deadline = time.monotonic()+1.
+    deadline = time.monotonic()+recovery_seconds
     retries = 0
     while True:
         if (response.episode_token, response.observation_id) != expected:
@@ -114,11 +117,11 @@ def apply_observation(request, send, wait_for_map=None):
             raise RuntimeError('Rejected observation: '+response.reason)
         remaining = deadline-time.monotonic()
         if remaining <= 0:
-            raise RuntimeError('RGB-D occupancy did not recover within 1 s')
+            raise RuntimeError(f'RGB-D occupancy did not recover within {recovery_seconds:g} s')
         wait_for_map(remaining)
         remaining = deadline-time.monotonic()
         if remaining <= 0:
-            raise RuntimeError('RGB-D occupancy did not recover within 1 s')
+            raise RuntimeError(f'RGB-D occupancy did not recover within {recovery_seconds:g} s')
         retries += 1
         response = send(request, remaining)
 
@@ -314,6 +317,7 @@ def run(args):
             if args.require_dynamic_depth: names.append('map_ros/dynamic_depth')
             visual = args.require_dynamic_depth and self.localization.get('source') == 'rgbd'
             if visual: names.append('navigation.odom_max_age_ms')
+            if args.visual_recovery: names.append('navigation.visual_recovery')
             future = self.parameters.call_async(GetParameters.Request(names=names))
             self.wait(future.done, 5.)
             values = future.result().values
@@ -324,8 +328,10 @@ def run(args):
                 raise RuntimeError('Stable approach unavailable: check the physical planner overlay and launch settings')
             if args.require_dynamic_depth and not values[names.index('map_ros/dynamic_depth')].bool_value:
                 raise RuntimeError('Dynamic depth clearing unavailable: check the physical planner overlay')
-            if visual and values[-1].integer_value != odometry_age_ms('rgbd', True):
+            if visual and values[names.index('navigation.odom_max_age_ms')].integer_value != odometry_age_ms('rgbd', True):
                 raise RuntimeError('RGB-D odometry deadline does not match the physical planner')
+            if args.visual_recovery and (not visual or not values[-1].bool_value):
+                raise RuntimeError('Visual recovery requires a matching planner and direct visual pose')
             actual = [v.double_value for v in values[6:10]]
             if not np.allclose(actual, [info.k[0], info.k[4], info.k[2], info.k[5]], atol=1e-5, rtol=0):
                 raise RuntimeError('Planner intrinsics do not match RGB-D calibration')
@@ -382,7 +388,8 @@ def run(args):
                     raise RuntimeError('Expired perception while waiting for RGB-D occupancy')
 
             retries = apply_observation(ApplyObservation.Request(observation=packet), send,
-                wait_for_map if args.continuous and args.require_dynamic_depth else None)
+                wait_for_map if args.continuous and args.require_dynamic_depth else None,
+                recovery_seconds=4. if args.visual_recovery else 1.)
             self.wait(lambda: view.last_association == step)
             (args.output/f'observation-{step:06d}.json').write_text(json.dumps(dict(
                 task_token=token, observation_id=step, capture_stamp=frame.stamp,

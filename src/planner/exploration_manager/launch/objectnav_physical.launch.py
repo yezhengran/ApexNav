@@ -32,6 +32,7 @@ def generate_launch_description():
     clearing_arg = DeclareLaunchArgument('dynamic_depth', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     odom_age_arg = DeclareLaunchArgument('odom_max_age_ms', default_value='250', choices=['250','400'])
+    visual_recovery_arg = DeclareLaunchArgument('visual_recovery', default_value='false', choices=['true','false'])
     stable_arg = DeclareLaunchArgument('stabilize_approach', default_value='false', choices=['true','false'])
     confirmed_arg = DeclareLaunchArgument('prefer_confirmed_target', default_value='true', choices=['true','false'])
     cx_arg = DeclareLaunchArgument('cx_')
@@ -63,6 +64,7 @@ def generate_launch_description():
                 'navigation.step_sync': True,
                 'navigation.continuous': ParameterValue(LaunchConfiguration('continuous'), value_type=bool),
                 'navigation.odom_max_age_ms': ParameterValue(LaunchConfiguration('odom_max_age_ms'), value_type=int),
+                'navigation.visual_recovery': ParameterValue(LaunchConfiguration('visual_recovery'), value_type=bool),
                 'navigation.stabilize_approach': ParameterValue(LaunchConfiguration('stabilize_approach'), value_type=bool),
                 'navigation.prefer_confirmed_target': ParameterValue(LaunchConfiguration('prefer_confirmed_target'), value_type=bool),
                 'review.enabled': True,
@@ -179,6 +181,7 @@ def generate_launch_description():
         # Arguments
         continuous_arg,
         odom_age_arg,
+        visual_recovery_arg,
         stable_arg,
         confirmed_arg,
         inflation_arg,
