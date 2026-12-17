@@ -4,7 +4,7 @@ from copy import deepcopy
 import threading
 import time
 
-from .action_execution import StopProbe, validate_pose
+from .action_execution import StopProbe, CollisionBlocked, validate_pose
 from .environment_pose import relative_motion
 
 
@@ -37,7 +37,8 @@ def lookahead(points, xy, distance=.30):
 
 class Follower:
     """50 Hz streaming controller, independent of semantic observation cadence."""
-    def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=4*math.pi):
+    def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=4*math.pi,
+                 alternative_turns=False):
         self.token, self.origin, self.previous_pose = token, deepcopy(pose), deepcopy(pose)
         self.previous_tick = self.progress_time = now
         self.progress_pose = deepcopy(pose)
@@ -48,7 +49,59 @@ class Follower:
         self.previous_command = (0., 0.)
         self.route_id, self.route_signature, self.scan_target = -1, None, None
         self.reached = False
+        self.alternative_turns = alternative_turns
+        self.turn_goal = self.turn_heading = self.turn_error = None
+        self.alternative_target = None
+        self.turn_attempted = False
+        self.alternative_turn_count = 0
         self.validate(pose, now)
+
+    def reset_turn(self):
+        self.turn_goal = self.turn_heading = self.turn_error = None
+        self.alternative_target = None
+        self.turn_attempted = False
+
+    def heading_error(self, mode, goal, heading, yaw):
+        # A planner revision every 0.5 s is not a new destination. Keep the
+        # chosen turn direction across small changes, but release it on reroute.
+        if (self.turn_goal is None or self.turn_goal[0] != mode
+                or math.dist(self.turn_goal[1], goal) > .4
+                or abs(wrap(heading-self.turn_heading)) > math.pi/3):
+            self.reset_turn()
+            self.turn_goal, self.turn_heading = (mode, tuple(goal)), heading
+        error = wrap(heading-yaw)
+        if self.alternative_target is not None:
+            target = self.alternative_target+wrap(heading-self.alternative_target)
+            error = target-yaw
+            if abs(error) < .04:
+                self.alternative_target = None
+                error = wrap(heading-yaw)
+            else:
+                self.alternative_target = target
+        self.turn_error = error
+        return error
+
+    def try_alternative_turn(self, pose, command, check):
+        """After blockage, select one clear opposite arc; caller sends zero now.
+
+        Only PATH/FACE pure turns qualify. Subsequent commands ramp from zero,
+        stay under the same travel budget, and still pass the ordinary guard.
+        SCAN's one reversal remains owned by the planner.
+        """
+        if (not self.alternative_turns or self.turn_goal is None or self.turn_attempted
+                or command[0] != 0 or command[1] == 0 or self.reached
+                or abs(self.turn_error) <= .1 or command[1]*self.turn_error <= 0):
+            return False
+        self.turn_attempted = True
+        opposite = -50 if command[1] > 0 else 50
+        try:
+            check(pose, (0, opposite))
+        except CollisionBlocked:
+            return False
+        self.alternative_target = (pose['yaw_rad']+self.turn_error
+                                   -math.copysign(2*math.pi, self.turn_error))
+        self.alternative_turn_count += 1
+        return True
 
     def validate(self, pose, now):
         validate_pose(pose, now)
@@ -79,6 +132,7 @@ class Follower:
                 or max(self.turn, self.command_turn) > self.turn_limit):
             raise StopProbe('Continuous task travel budget exceeded')
         if route is None:
+            self.reset_turn()
             self.previous_command = (0., 0.)
             return (0, 0)
         if (route['token'] != self.token or route['frame'] != 'world'
@@ -98,6 +152,7 @@ class Follower:
             self.reached = False
         mode = route['mode']
         if mode == 0:
+            self.reset_turn()
             self.previous_command = (0., 0.)
             self.progress_pose, self.progress_time = deepcopy(pose), now
             return (0, 0)
@@ -107,17 +162,19 @@ class Follower:
         if mode == 1:
             target = lookahead(route['points'], pose['xy_m'])
             remaining = math.dist(pose['xy_m'], route['points'][-1])
-            error = wrap(math.atan2(target[1]-pose['xy_m'][1], target[0]-pose['xy_m'][0])-pose['yaw_rad'])
+            heading = math.atan2(target[1]-pose['xy_m'][1], target[0]-pose['xy_m'][0])
+            error = self.heading_error(mode, route['points'][-1], heading, pose['yaw_rad'])
             self.reached = remaining < .08
             if abs(error) < .5 and not self.reached:
                 v = min(.03, max(.008, remaining*.2))*max(0., math.cos(error))
         elif mode == 2:
+            self.reset_turn()
             error = self.scan_target-pose['yaw_rad']
             signed_error = error*(1 if route['rotation'] > 0 else -1)
             if signed_error < -.08: raise StopProbe('Scan overshoot')
             self.reached = signed_error <= .015
         else:
-            error = wrap(route['heading']-pose['yaw_rad'])
+            error = self.heading_error(mode, (0., 0.), route['heading'], pose['yaw_rad'])
             self.reached = abs(error) <= .04
         w = max(-(.06 if v else .1), min(.06 if v else .1, .8*error))
         if self.reached:

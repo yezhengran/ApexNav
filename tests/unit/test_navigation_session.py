@@ -39,6 +39,13 @@ class NavigationSessionTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
             arguments(['--motion-profile','navigation','--collision-source','rgbd-lidar'])
 
+    def test_smaller_clearance_only_for_explicit_continuous_navigation(self):
+        self.assertEqual(arguments([]).continuous_padding,.04)
+        self.assertEqual(arguments(['--motion-profile','navigation']).continuous_padding,.04)
+        flags=['--continuous','--navigation-session']
+        self.assertEqual(arguments(flags).continuous_padding,.04)
+        self.assertEqual(arguments([*flags,'--motion-profile','navigation']).continuous_padding,.02)
+
     def test_expanded_budget_requires_explicit_profile_and_remains_finite(self):
         flags=['--max-actions','64','--max-forward-m','6','--max-turn-deg','720','--seconds','840']
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): arguments(flags)

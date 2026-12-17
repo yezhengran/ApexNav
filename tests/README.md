@@ -401,3 +401,19 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 `test_continuous_navigation`新增短暂积压零速恢复和持续失联退出，
 `test_lidar_mapping_node`新增发布暂停后恢复、真实数据中断仍退出；全为合成输入，无真实设备。
 实测记录与526帧离线注入回放见`docs/experiments/2026-12-17-tracer-laser-transport.zh-CN.md`。
+
+2026-12-17连续导航003近障修正：仅连续导航宽松档采用2cm低速额外余量，
+PATH/FACE短弧受阻时可选一次经检查的另一圆弧；保留安装外廓、未知障碍、限速与预算。
+105项相关unit和10项ROS集成通过；新增完整转向后前进、跨重规划保留方向、双向受阻与HOLD取消检查。
+
+```bash
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:docker /usr/bin/python3 -m unittest \
+  tests.unit.test_continuous_control tests.unit.test_continuous_clearance \
+  tests.unit.test_navigation_session tests.unit.test_action_execution tests.unit.test_action_sensors \
+  tests.unit.test_environment_pose tests.unit.test_laser_sector tests.unit.test_physical_objectnav -q
+# 容器内source tracer-continuous-clearance-20261211 overlay后，隔离ROS域、合成CAN/雷达：
+ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest tests.integration.test_continuous_navigation -v
+```
+
+873帧真实记录的离线几何回放见`docs/experiments/2026-12-17-tracer-turn-clearance.zh-CN.md`。
+以上不启动真实底盘，不将通过测试等同于完成目标导航。

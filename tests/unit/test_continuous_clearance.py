@@ -11,6 +11,7 @@ class ContinuousClearanceTests(unittest.TestCase):
         sensors=object.__new__(ActionSensors)
         sensors.lock=threading.Lock();sensors.error=None
         sensors.collision_source='lidar-plane';sensors.scan_profile='front150'
+        sensors.continuous_padding=.04
         sensors.scene=LaserPlane(padding=.08,left_extent=.435,right_extent=.365)
         sensors.scene.scan_stamp=100.
         sensors.scene.free={(x,y) for x in range(-30,31) for y in range(-30,31)}
@@ -36,3 +37,17 @@ class ContinuousClearanceTests(unittest.TestCase):
         with patch('real_world_test_example.action_sensors.time.time',return_value=100.3):
             with self.assertRaises(StopProbe) as got:s.checked_continuous_command(p,(20,0))
             self.assertNotIsInstance(got.exception,CollisionBlocked)
+
+    def test_two_cm_margin_only_releases_extra_band_at_reduced_speed(self):
+        s,p=self.fixture();p['xy_m'][1]=.03;s.scene.obstacles={(0,10)}
+        with patch('real_world_test_example.action_sensors.time.time',return_value=100.1):
+            with self.assertRaises(CollisionBlocked):s.checked_continuous_command(p,(30,0))
+            s.continuous_padding=.02
+            self.assertEqual(s.checked_continuous_command(p,(30,0)),(15,0))
+            self.assertEqual(s.scene.obstacles,{(0,10)})
+            for cell in ((0,9),(0,8),(4,0)):
+                s.scene.obstacles={cell}
+                with self.subTest(cell=cell),self.assertRaises(CollisionBlocked):
+                    s.checked_continuous_command(p,(30,0))
+            s.scene.obstacles=set();s.scene.free=set()
+            with self.assertRaises(CollisionBlocked):s.checked_continuous_command(p,(30,0))

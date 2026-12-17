@@ -5,7 +5,7 @@ import time
 import unittest
 
 from real_world_test_example.continuous_control import Follower, InferenceSlot, lookahead
-from real_world_test_example.action_execution import StopProbe
+from real_world_test_example.action_execution import StopProbe, CollisionBlocked
 from tests.unit.test_environment_pose import pose
 
 
@@ -15,6 +15,68 @@ def route(mode=1, identifier=1):
 
 
 class ContinuousControlTests(unittest.TestCase):
+    def alternative_fixture(self, mode=1, enabled=True):
+        p=pose();f=Follower(42,p,100.,alternative_turns=enabled)
+        r=route(mode);r.update(heading=-.6,points=[(0.,0.),(2*math.cos(-.6),2*math.sin(-.6))])
+        p.update(sequence=2,receive_monotonic_s=100.02);r['stamp_ns']=100_020_000_000
+        cmd=f.command(r,p,100.02,r['stamp_ns'],r['stamp_ns'])
+        return f,p,r,cmd
+
+    def test_blocked_short_turn_takes_other_arc_across_replans_then_advances(self):
+        for mode in (1,3):
+            f,p,r,cmd=self.alternative_fixture(mode)
+            self.assertLess(cmd[1],0)
+            probes=[]
+            self.assertTrue(f.try_alternative_turn(p,cmd,lambda p,c:probes.append(c)))
+            self.assertEqual(probes,[(0,50)])
+            f.accept_command((0,0),100.02)
+            commands=[]
+            for i in range(2,3501):
+                now=100+i*.02;ns=int(now*1e9)
+                p.update(sequence=i+1,receive_monotonic_s=now);r['stamp_ns']=ns
+                if i%25==0:r['id']+=1
+                c=f.command(r,p,now,ns,ns);f.accept_command(c,now);commands.append(c)
+                p['xy_m'][0]+=c[0]/1000*.02*math.cos(p['yaw_rad'])
+                p['xy_m'][1]+=c[0]/1000*.02*math.sin(p['yaw_rad'])
+                p['yaw_rad']+=c[1]/1000*.02
+            self.assertLessEqual(commands[0][1],4)  # From zero, no abrupt reversal.
+            self.assertGreater(p['yaw_rad'],5.5)
+            self.assertEqual(f.alternative_turn_count,1)
+            self.assertLess(f.command_turn,2*math.pi)
+            if mode==1:self.assertGreater(math.hypot(*p['xy_m']),.1)
+            else:
+                self.assertTrue(f.reached)
+                self.assertEqual(commands[-1],(0,0))
+
+    def test_reverse_probe_preserves_blockages_and_faults(self):
+        for error in (CollisionBlocked('both sides blocked'),StopProbe('stale scan')):
+            f,p,r,cmd=self.alternative_fixture()
+            def check(p,c):raise error
+            if isinstance(error,CollisionBlocked):
+                self.assertFalse(f.try_alternative_turn(p,cmd,check))
+                self.assertFalse(f.try_alternative_turn(p,cmd,lambda *a:None))
+            else:
+                with self.assertRaises(StopProbe):f.try_alternative_turn(p,cmd,check)
+            self.assertIsNone(f.alternative_target)
+
+    def test_scan_default_profile_and_moving_arc_do_not_select_alternate(self):
+        for mode,enabled in ((2,True),(1,False)):
+            f,p,r,cmd=self.alternative_fixture(mode,enabled)
+            self.assertFalse(f.try_alternative_turn(p,cmd,lambda *a:self.fail('unexpected probe')))
+        f,p,r,cmd=self.alternative_fixture()
+        self.assertFalse(f.try_alternative_turn(p,(1,-4),lambda *a:self.fail('moving probe')))
+
+    def test_hold_or_new_destination_releases_latched_turn(self):
+        for hold in (True,False):
+            f,p,r,cmd=self.alternative_fixture()
+            f.try_alternative_turn(p,cmd,lambda *a:None);f.accept_command((0,0),100.02)
+            p['receive_monotonic_s']=100.04;r['stamp_ns']=100_040_000_000;r['id']+=1
+            if hold:r['mode']=0
+            else:r['points']=[(0.,0.),(0.,2.)]
+            f.command(r,p,100.04,r['stamp_ns'],r['stamp_ns'])
+            self.assertIsNone(f.alternative_target)
+            self.assertFalse(f.turn_attempted)
+
     def test_stale_pose_still_accounts_for_preceding_sent_command(self):
         from real_world_test_example.action_execution import PoseTimingError
         p=dict(pose(),scan_profile='front150',registration_profile='front150_navigation')

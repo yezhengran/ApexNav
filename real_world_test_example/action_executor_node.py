@@ -183,6 +183,7 @@ def arguments(argv=None):
     p.add_argument('--max-turn-deg', type=float, default=18.)
     p.add_argument('--seconds', type=float, default=45.)
     args = p.parse_args(argv)
+    args.continuous_padding = .02 if args.continuous and args.motion_profile == 'navigation' else .04
     if args.execute and (not args.task_token or args.task_token <= 0 or any(v is None for v in
                         (args.sensor_directory, args.output))
                         or (args.collision_source == 'rgbd-lidar' and args.calibration is None)):
@@ -209,7 +210,7 @@ def main(argv=None):
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
             requires_observed_floor=args.collision_source=='rgbd-lidar',
             collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
-            scan_profile=args.scan_profile,
+            scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
             motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
             no_can_pose_fallback=True)))
         return 0
@@ -224,7 +225,7 @@ def main(argv=None):
         motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
         pose_source='lidar', can_role='fault_checks_only',
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
-        scan_profile=args.scan_profile,
+        scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
         limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,
                     max_turn_deg=args.max_turn_deg, seconds=args.seconds, padding_m=args.padding),
         source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -243,7 +244,8 @@ def main(argv=None):
         sensors = ActionSensors(args.sensor_directory, args.calibration,
             allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
             self_mask=args.laser_self_mask, collision_source=args.collision_source,
-            initial_clearance=args.initial_clearance_m, scan_profile=args.scan_profile)
+            initial_clearance=args.initial_clearance_m, scan_profile=args.scan_profile,
+            continuous_padding=args.continuous_padding)
         report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
         sensors.start()
         io = ActionCanIO()

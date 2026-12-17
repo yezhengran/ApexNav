@@ -29,7 +29,8 @@ def dense_points(depth, intrinsic, rotation, translation):
 
 class ActionSensors:
     def __init__(self, directory, calibration, *, allow_diagnostic=False, padding=.1, self_mask=None,
-                 collision_source='rgbd-lidar', initial_clearance=0., scan_profile='full'):
+                 collision_source='rgbd-lidar', initial_clearance=0., scan_profile='full',
+                 continuous_padding=.04):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.directory = Path(directory)
@@ -37,6 +38,9 @@ class ActionSensors:
             raise ValueError('Unknown collision source')
         self.collision_source = collision_source
         self.scan_profile = scan_profile
+        if not .02 <= continuous_padding <= padding:
+            raise ValueError('Continuous mounting margin must be at least 2 cm and within normal padding')
+        self.continuous_padding = continuous_padding
         self.mount = (CameraMount.from_dict(json.loads(Path(calibration).read_text()), allow_diagnostic)
                       if collision_source == 'rgbd-lidar' else None)
         # Estimated camera fore/aft placements disagree by ~16 cm. Until a new
@@ -185,7 +189,7 @@ class ActionSensors:
     def checked_continuous_command(self, pose, command):
         # The normal 8 cm margin is a comfort band. The continuous recovery
         # profile still requires all observed cells under the full installed
-        # footprint plus 4 cm mounting margin; unknown space remains blocked.
+        # footprint plus the configured mounting margin; unknown remains blocked.
         from .action_execution import CollisionBlocked
         with self.lock:
             if self.error: raise StopProbe(self.error)
@@ -200,7 +204,7 @@ class ActionSensors:
             # swept arc. A fast proposed command need not force a full stop.
             slow = (min(command[0], 15), max(-50, min(50, command[1])))
             hard = copy.copy(scene)
-            hard.padding = .04
+            hard.padding = self.continuous_padding
             hard.check(pose, slow, time.time())
             return slow
 

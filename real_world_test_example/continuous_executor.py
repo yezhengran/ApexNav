@@ -35,12 +35,14 @@ def run_stream(node, args, io, sensors, cancelled):
     heartbeat_sub = node.create_subscription(String, '/real_world/objectnav/heartbeat', heartbeat, 1)
     pub = node.create_publisher(ContinuousStatus, '/real_world/objectnav/continuous_status', 1)
     follower = Follower(args.task_token, sensors.pose(), time.monotonic(),
-        distance_limit=args.max_forward_m, turn_limit=math.radians(args.max_turn_deg))
+        distance_limit=args.max_forward_m, turn_limit=math.radians(args.max_turn_deg),
+        alternative_turns=args.motion_profile == 'navigation')
     watchdog = CommandWatchdog(io)
     watchdog.start()
     zero_since = time.monotonic(); zero_pose = sensors.pose(); published = 0.
     blocked_since = clear_since = None
     last_block = None
+    last_block_reason = None
     pose_wait = PoseBacklogWait()
     try:
         with (args.output/'continuous.jsonl').open('w') as log:
@@ -71,16 +73,18 @@ def run_stream(node, args, io, sensors, cancelled):
                         if tick-clear_since > .5: blocked_since = None
                         last_block = None
                     except CollisionBlocked as exc:
+                        follower.try_alternative_turn(pose, command, sensors.checked_continuous_command)
                         command = (0, 0)
                         blocked_since = tick if blocked_since is None else blocked_since
                         clear_since = None
                         last_block = str(exc)
+                        last_block_reason = last_block
                     if command != (0, 0): zero_since = None
                 follower.accept_command(command, tick)
                 if command == (0, 0) and zero_since is None:
                     zero_since, zero_pose = tick, dict(pose)
                 if blocked_since is not None and tick-blocked_since > 10.:
-                    raise StopProbe('No collision-free route after 10 s of replanning: '+str(last_block))
+                    raise StopProbe('No collision-free route after 10 s of replanning: '+str(last_block_reason))
                 io.feedback.turning = command[0] == 0 and command[1] != 0
                 if cancelled(): break
                 watchdog.send(*command)
@@ -106,6 +110,7 @@ def run_stream(node, args, io, sensors, cancelled):
                         distance_m=follower.distance, turn_rad=follower.turn,
                         raw_pose_path_length_m=follower.raw_distance,
                         waiting_for_fresh_pose=waiting_for_pose,
+                        alternative_turn_target_rad=follower.alternative_target,
                         blocked=last_block is not None, reason=last_block or ''))+'\n')
                     log.flush()
                 time.sleep(max(0., .02-(time.monotonic()-tick)))
@@ -116,7 +121,8 @@ def run_stream(node, args, io, sensors, cancelled):
             distance_m=follower.distance, turn_deg=math.degrees(follower.turn),
             raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
             command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
-            blocked_reason=last_block), indent=2)+'\n')
+            blocked_reason=last_block, last_collision_reason=last_block_reason,
+            alternative_turn_count=follower.alternative_turn_count), indent=2)+'\n')
         node.destroy_subscription(route_sub); node.destroy_subscription(heartbeat_sub)
     return dict(distance_m=follower.distance, turn_deg=math.degrees(follower.turn),
         command_distance_m=follower.command_distance, command_turn_deg=math.degrees(follower.command_turn))

@@ -41,6 +41,8 @@ STREAM_CHILD=STREAM_CHILD.replace(
 
 STREAM_CHILD=STREAM_CHILD.replace("    def check(self,pose,cmd):", """    def checked_continuous_command(self,pose,cmd):
         from real_world_test_example.action_execution import CollisionBlocked
+        if sys.argv[2] in ('turn-recover','turn-blocked') and cmd[1]:
+            if cmd[1]<0 or sys.argv[2]=='turn-blocked':raise CollisionBlocked('synthetic turn obstruction')
         if sys.argv[2] in ('recover','persistent'):
             if not hasattr(self,'blocked_start'):self.blocked_start=time.monotonic()
             if sys.argv[2]=='persistent' or time.monotonic()-self.blocked_start<.5:
@@ -48,6 +50,16 @@ STREAM_CHILD=STREAM_CHILD.replace("    def check(self,pose,cmd):", """    def ch
         self.check(pose,cmd)
         return cmd
     def check(self,pose,cmd):""")
+STREAM_CHILD=STREAM_CHILD.replace('import sys, time, struct','import sys, time, struct, math')
+STREAM_CHILD=STREAM_CHILD.replace('self.x=0.; self.v=0.;','self.x=0.; self.v=0.; self.yaw=0.; self.w=0.;')
+STREAM_CHILD=STREAM_CHILD.replace("if ident==0x111:self.v=struct.unpack('>hhhh',payload)[0]/1000",
+    "if ident==0x111:self.v=struct.unpack('>hhhh',payload)[0]/1000; self.w=struct.unpack('>hhhh',payload)[1]/1000")
+STREAM_CHILD=STREAM_CHILD.replace('dict(id=ident,v=self.v)','dict(id=ident,v=self.v,w=self.w)')
+STREAM_CHILD=STREAM_CHILD.replace('self.x+=self.v*(now-self.last);',
+    'self.x+=self.v*(now-self.last); self.yaw+=self.w*(now-self.last);')
+STREAM_CHILD=STREAM_CHILD.replace('pose(x=io.x,sequence=int(now*10),mono=now)',
+    'pose(x=io.x,angle=math.degrees(io.yaw),sequence=int(now*10),mono=now)')
+STREAM_CHILD=STREAM_CHILD.replace("sys.argv[2]=='navigation'", "sys.argv[2] in ('navigation','turn-recover','turn-blocked')")
 
 
 class ContinuousNavigationROS(unittest.TestCase):
@@ -161,16 +173,17 @@ class ContinuousNavigationROS(unittest.TestCase):
                         rclpy.spin_once(node,timeout_sec=.02)
                     self.assertTrue((run/'ready.json').exists())
                     start=time.monotonic();last=0.
-                    while child.poll() is None and time.monotonic()-start<(13 if fault=='persistent' else 6):
+                    while child.poll() is None and time.monotonic()-start<(13 if fault in ('persistent','turn-blocked') else 6):
                         elapsed=time.monotonic()-start
                         if elapsed-last>.08:
                             last=elapsed;stamp=node.get_clock().now()
                             if fault!='stale' or elapsed<1.5:
                                 pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
-                                    episode_token=42,route_id=1+int(elapsed/.5),mode=1,
+                                    episode_token=42,route_id=1+int(elapsed/.5),
+                                    mode=3 if fault.startswith('turn-') else 1,heading=-1.,
                                     points=[Point(x=0.,y=0.),Point(x=1.,y=0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
-                        if fault in ('ok','recover','pose-gap') and elapsed>3.:stop.publish(Empty())
+                        if fault in ('ok','recover','pose-gap','turn-recover') and elapsed>3.:stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -178,7 +191,16 @@ class ContinuousNavigationROS(unittest.TestCase):
                     events=json.loads((run/'can-events.json').read_text())
                     self.assertEqual(events[-1]['v'],0.)
                     self.assertTrue(report['final_stop']['stationary_feedback_verified'])
-                    if fault in ('ok','recover','pose-gap'):
+                    if fault=='turn-recover':
+                        self.assertTrue(report['completed'],detail)
+                        self.assertTrue(all(e['v']==0 and e['w']>=0 for e in events))
+                        moving=[i for i,e in enumerate(events) if e['w']>0]
+                        self.assertGreater(len(moving),50)
+                        self.assertTrue(all(e['w']>0 for e in events[moving[0]:moving[-1]+1]))
+                        rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
+                        self.assertTrue(any(r['alternative_turn_target_rad'] is not None for r in rows))
+                        self.assertGreater(report['continuous_metrics']['turn_deg'],5.)
+                    elif fault in ('ok','recover','pose-gap'):
                         self.assertTrue(report['completed'],detail)
                         moving=[i for i,e in enumerate(events) if e['v']>0]
                         self.assertGreater(len(moving),50)
@@ -194,7 +216,10 @@ class ContinuousNavigationROS(unittest.TestCase):
                     else:
                         self.assertIn('error',report,detail)
                         if fault=='obstacle':self.assertTrue(all(e['v']==0 for e in events))
-                        elif fault=='persistent':self.assertIn('10 s of replanning',report['error'])
+                        elif fault in ('persistent','turn-blocked'):
+                            self.assertIn('10 s of replanning',report['error'])
+                            self.assertNotIn(': None',report['error'])
+                            if fault=='turn-blocked':self.assertTrue(all(e['w']==0 for e in events))
                         elif fault=='pose-loss':self.assertIn('expired',report['error'])
                         else:self.assertIn('Stale',report['error'])
         finally:
@@ -203,6 +228,8 @@ class ContinuousNavigationROS(unittest.TestCase):
 
     def test_stream_geometric_block_recovers_without_ending_task(self):self.stream('recover')
     def test_stream_persistent_block_is_bounded(self):self.stream('persistent')
+    def test_blocked_short_turn_uses_other_direction_without_replan_stops(self):self.stream('turn-recover')
+    def test_both_turn_directions_blocked_send_only_zero_and_exit(self):self.stream('turn-blocked')
 
     def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
     def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')
