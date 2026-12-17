@@ -392,3 +392,12 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 `test_laser_tracking`覆盖一次相邻参考替换、相同质量门槛、替代失败锁止以及旧档位、
 过期或其他几何失败不重试；`test_probe_sensors`覆盖首次故障不被退出错误覆盖。
 另回放本轮317帧和上一轮327帧原始扫描；不通过此检查启动真实传感器或底盘。
+
+2026-12-17连续导航002数据交接：位姿/扫描单次原子发布；仅导航档按序消化≤750ms处理积压，
+控制位姿200ms与碰撞扫描250ms保持，积压时发零速，连续等待≤1秒。
+`test_laser_tracking`与`test_environment_pose`覆盖旧数据不成为新鲜位姿、恢复、超限锁止和身份/时钟拒绝；
+`test_action_execution`覆盖等待总时限；`test_laser_sector`检查地图读取同一快照。
+`test_probe_sensors`集成用真实C驱动+PTY检查兼容文件与位姿历史同代；
+`test_continuous_navigation`新增短暂积压零速恢复和持续失联退出，
+`test_lidar_mapping_node`新增发布暂停后恢复、真实数据中断仍退出；全为合成输入，无真实设备。
+实测记录与526帧离线注入回放见`docs/experiments/2026-12-17-tracer-laser-transport.zh-CN.md`。

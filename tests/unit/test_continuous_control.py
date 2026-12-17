@@ -15,6 +15,17 @@ def route(mode=1, identifier=1):
 
 
 class ContinuousControlTests(unittest.TestCase):
+    def test_stale_pose_still_accounts_for_preceding_sent_command(self):
+        from real_world_test_example.action_execution import PoseTimingError
+        p=dict(pose(),scan_profile='front150',registration_profile='front150_navigation')
+        f=Follower(42,p,100.);f.accept_command((30,0),100.)
+        f.previous_tick=100.2
+        with self.assertRaises(PoseTimingError):f.command(None,p,100.22,0,0)
+        self.assertAlmostEqual(f.command_distance,.03*.02)
+        f.accept_command((0,0),100.22)
+        with self.assertRaises(PoseTimingError):f.command(None,p,100.24,0,0)
+        self.assertAlmostEqual(f.command_distance,.03*.02)
+
     def run_motion(self, mode, steps, replan=False, rotation=2*math.pi):
         p=pose(); f=Follower(42,p,100.); r=route(mode); r['rotation']=rotation; commands=[]
         for i in range(1, steps+1):

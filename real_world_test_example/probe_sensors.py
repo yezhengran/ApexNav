@@ -74,6 +74,7 @@ class ProbeSensors:
         self.camera_gaps = []
         self.latest_frame = self.latest_pose = None
         self.laser_summary = None
+        self.scan_snapshot = None
         self.raw = bytearray()
         self.started = time.monotonic()
 
@@ -200,14 +201,17 @@ class ProbeSensors:
                                     converted = self.base_converter.convert(stream.records[-1])
                                     converted['scan_profile'] = self.scan_profile
                                     self.base_poses.append(converted)
-                                    self._publish_state('tracking')
                                     # Only a successfully tracked, timestamp-checked scan
                                     # is exposed to the independent collision consumer.
-                                    scan_file = self.output/'laser-scan.tmp'
-                                    scan_file.write_text(json.dumps(dict(session_id=self.session_id,
+                                    self.scan_snapshot = dict(session_id=self.session_id,
                                         metadata=stream.tracker.metadata, scan=row, pose=converted,
-                                        scan_profile=self.scan_profile))+'\n')
-                                    scan_file.replace(self.output/'laser-scan.json')
+                                        scan_profile=self.scan_profile)
+                                    # One atomic generation for pose history AND scan.
+                                    # Legacy readers keep their filename without a second write.
+                                    scan_file = self.output/'laser-scan.json'
+                                    if not scan_file.is_symlink():
+                                        scan_file.symlink_to('environment-pose.json')
+                                    self._publish_state('tracking')
                                 with self.lock:
                                     self.latest_pose = copy.deepcopy(converted or stream.records[-1])
                     # After tracking failure keep draining the SAME finite
@@ -237,8 +241,10 @@ class ProbeSensors:
     def _publish_state(self, state):
         if self.base_converter is None: return
         temporary = self.output/'environment-pose.tmp'
-        temporary.write_text(json.dumps(dict(state=state, source='lidar', session_id=self.session_id,
-            error=self.laser_error, history=self.base_poses[-30:]))+'\n')
+        data = dict(self.scan_snapshot or {})
+        data.update(state=state, source='lidar', session_id=self.session_id,
+                    error=self.laser_error, history=self.base_poses[-30:])
+        temporary.write_text(json.dumps(data)+'\n')
         temporary.replace(self.output/'environment-pose.json')
 
     def laser_pose(self):

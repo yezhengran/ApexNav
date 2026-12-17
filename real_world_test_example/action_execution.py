@@ -58,9 +58,27 @@ class PoseTimingError(StopProbe):
     def __init__(self, pose, age_s, limit_s):
         self.age_s, self.limit_s = age_s, limit_s
         self.diagnostics = dict(source=pose.get('source'), sequence=pose.get('sequence'),
-                                age_s=age_s, limit_s=limit_s)
+                                age_s=age_s, limit_s=limit_s,
+                                registration_profile=pose.get('registration_profile'))
+        self.transient = (pose.get('source') == 'lidar'
+            and pose.get('scan_profile') == 'front150'
+            and pose.get('registration_profile') == 'front150_navigation'
+            and math.isfinite(age_s) and limit_s < age_s <= .75)
         super().__init__('Environmental pose invalid or expired; no CAN fallback: '
                          f'{self.diagnostics}')
+
+
+class PoseBacklogWait:
+    """A bounded zero-motion wait, only for navigation-profile scheduling age."""
+    def __init__(self): self.since = None
+
+    def clear(self): self.since = None
+
+    def hold(self, error, now):
+        if not error.transient: raise error
+        if self.since is None: self.since = now
+        if not math.isfinite(now) or not 0 <= now-self.since <= 1.:
+            raise StopProbe('Fresh laser pose unavailable for one second')
 
 
 def validate_request(request, token, previous_id, now_ns):

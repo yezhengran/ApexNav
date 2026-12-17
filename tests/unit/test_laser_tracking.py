@@ -62,8 +62,29 @@ class LaserTrackingTests(unittest.TestCase):
                 BidirectionalConsistencyRejected(.05,.01,POLICIES['front150_navigation']))
             with (self.subTest(kind=kind),patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
                   patch('real_world_test_example.laser_tracking.register_pair',side_effect=error) as fit):
-                with self.assertRaises(LocalizationRejected):tracker.update(row,row['receive_monotonic_s']+(.3 if kind=='stale' else 0))
+                with self.assertRaises(LocalizationRejected):tracker.update(row,row['receive_monotonic_s']+(.8 if kind=='stale' else 0))
                 self.assertEqual(fit.call_count,0 if kind=='stale' else 1)
+
+    def test_navigation_integrates_bounded_backlog_but_never_makes_old_pose_fresh(self):
+        from real_world_test_example.action_execution import validate_pose, PoseTimingError
+        from real_world_test_example.environment_pose import BasePose
+        rows=fixture(); now=[100.01]
+        stream=LiveLaserStream(clock=lambda:now[0],keyframes=True,scan_profile='front150',
+            laser_mount=dict(parent_frame='base_link',yaw_rad=0.),registration_profile='front150_navigation')
+        stream.feed(encode(rows[:1]))
+        with patch('real_world_test_example.laser_tracking.register_pair',return_value=(np.eye(3),{})):
+            for row,age in zip(rows[1:5],[.01,.35,.26,.17]):
+                now[0]=row['receive_monotonic_s']+age
+                stream.feed(encode([row]))
+        self.assertEqual(len(stream.records),4)
+        converter=BasePose(dict(translation_m=[.15,0.,.25],yaw_rad=0.))
+        old=converter.convert(stream.records[1])
+        with self.assertRaises(PoseTimingError) as caught:validate_pose(old,100.45)
+        self.assertTrue(caught.exception.transient)
+        validate_pose(converter.convert(stream.records[-1]),100.47)
+        now[0]=rows[5]['receive_monotonic_s']+.751
+        with self.assertRaises(LocalizationRejected):stream.feed(encode([rows[5]]))
+        with self.assertRaises(LocalizationRejected):stream.feed(b'')
 
     def test_keyframe_age_refreshes_only_successful_pose_and_is_opt_in(self):
         rows=fixture()

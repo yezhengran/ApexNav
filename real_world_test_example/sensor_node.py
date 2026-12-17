@@ -54,6 +54,7 @@ def run(args):
     from std_msgs.msg import String, Empty
     from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
     from .can_odometry import ReceiveOnlyOdometry
+    from .action_execution import PoseTimingError, PoseBacklogWait
     from .sensor_geometry import CameraMount, read_snapshot, SnapshotTimingError
     from .target_perception import rectify_rgbd
 
@@ -107,6 +108,7 @@ def run(args):
             self.pending_frame = None
             self.last_camera = self.started
             self.max_age, self.max_skew = 0., 0.
+            self.pose_wait = PoseBacklogWait()
             self.records = []
             self.camera_gaps = []
             self.odom_timer = self.create_timer(.02, self.publish_odometry) if not args.camera_only else None
@@ -234,6 +236,15 @@ def run(args):
                     depth_stamp=frame['depth_stamp'], base_xy_yaw=[x, y, yaw],
                     depth_base_xy_yaw=[dx, dy, dyaw], camera_age_s=age, rgb_depth_skew_s=skew))
                 self.state('streaming')
+                self.pose_wait.clear()
+            except PoseTimingError as exc:
+                if args.camera_only and exc.transient:
+                    try: self.pose_wait.hold(exc, time.monotonic())
+                    except Exception as failure:
+                        self.fail('RGB-D: '+str(failure)); return
+                    self.state('waiting_for_fresh_laser', reason=str(exc))
+                    return
+                self.fail('RGB-D: '+type(exc).__name__+': '+str(exc))
             except (SnapshotTimingError, URLError, TimeoutError) as exc:
                 self.camera_gaps.append(dict(wall_s=time.time(), reason=str(exc),
                     **getattr(exc, 'diagnostics', {})))

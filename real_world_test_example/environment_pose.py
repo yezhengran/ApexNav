@@ -74,6 +74,7 @@ class EnvironmentReceiver:
         self.status = None
         self.source = None
         self.history = []
+        self.snapshot = None
 
     def start(self): pass
     def close(self): pass
@@ -96,14 +97,22 @@ class EnvironmentReceiver:
         mono_key = 'exposure_monotonic_s' if source == 'rgbd' else 'receive_monotonic_s'
         wall_key = 'exposure_wall_s' if source == 'rgbd' else 'receive_wall_s'
         max_age = .5 if source == 'rgbd' else .20
-        if (latest['sequence'] < self.last_sequence
-                or not 0 <= time.monotonic()-latest[mono_key] <= max_age
-                or not 0 <= time.time()-latest[wall_key] <= (.5 if source == 'rgbd' else .25)
-                or any(row.get('source') != source for row in rows)):
+        if (latest['sequence'] < self.last_sequence or any(row.get('source') != source for row in rows)):
             raise ValueError('Environmental pose expired or regressed')
+        from .action_execution import PoseTimingError
+        ages = ((time.monotonic()-latest[mono_key], max_age),
+                (time.time()-latest[wall_key], .5 if source == 'rgbd' else .25))
+        # A late monotonic stamp must not hide a future/invalid wall stamp.
+        for age, limit in ages:
+            if not math.isfinite(age) or age < 0:
+                raise PoseTimingError(latest, age, limit)
+        for age, limit in ages:
+            if age > limit:
+                raise PoseTimingError(latest, age, limit)
         self.last_sequence = latest['sequence']
         self.status = latest
         self.history = rows
+        self.snapshot = data
         requested = latest[wall_key] if stamp is None else stamp
         for a, b in zip(rows, rows[1:]):
             ta, tb = a[wall_key], b[wall_key]

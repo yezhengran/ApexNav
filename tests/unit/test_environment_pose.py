@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from real_world_test_example.environment_pose import BasePose, EnvironmentReceiver, relative_motion
+from real_world_test_example.action_execution import PoseTimingError
 from real_world_test_example.laser_registration import transform, LocalizationRejected
 from real_world_test_example.laser_tracking import LaserTracker, LiveLaserStream
 from real_world_test_example.tracer_environment_scan import EnvironmentScanGuard, EnvironmentDistanceGuard, StopProbe, main
@@ -65,7 +66,26 @@ class EnvironmentPoseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'session'): receiver.sample()
             data['session_id'] = 'a'; path.write_text(json.dumps(data))
             with patch('time.monotonic', return_value=100.21), patch('time.time', return_value=1000.21):
-                with self.assertRaisesRegex(ValueError, 'expired'): receiver.sample()
+                with self.assertRaisesRegex(PoseTimingError, 'expired'): receiver.sample()
+
+    def test_backlog_is_explicit_and_session_or_clock_errors_cannot_recover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'pose.json'
+            history=[dict(pose(sequence=i,mono=100+i*.1,wall=1000+i*.1),
+                scan_profile='front150',registration_profile='front150_navigation') for i in range(2)]
+            data=dict(state='tracking',source='lidar',session_id='a',history=history,scan={'index':1})
+            path.write_text(json.dumps(data));receiver=EnvironmentReceiver(path)
+            for now,recoverable in [(100.4,True),(100.86,False),(100.09,False)]:
+                with patch('time.monotonic',return_value=now),patch('time.time',return_value=now+900):
+                    with self.assertRaises(PoseTimingError) as caught:receiver.sample()
+                    self.assertEqual(caught.exception.transient,recoverable)
+            with patch('time.monotonic',return_value=100.4),patch('time.time',return_value=1000.):
+                with self.assertRaises(PoseTimingError) as caught:receiver.sample()
+                self.assertFalse(caught.exception.transient)
+            with patch('time.monotonic',return_value=100.12),patch('time.time',return_value=1000.12):
+                receiver.sample();self.assertEqual(receiver.snapshot['scan']['index'],receiver.status['sequence'])
+                data['session_id']='b';path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError,'session'):receiver.sample()
 
     def test_default_ros_source_requires_environmental_input(self):
         self.assertEqual(sensor_node.arguments([]).odometry_source, 'environment')

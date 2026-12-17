@@ -29,6 +29,15 @@ ROOT=Path(__file__).resolve().parents[2]
 STREAM_CHILD=DISCRETE_CHILD.replace("return pose(x=io.x,y=.05*deviation,angle=6*deviation,mono=time.monotonic())",
     "return pose(x=io.x,sequence=int(time.monotonic()*10),mono=time.monotonic())")
 STREAM_CHILD=STREAM_CHILD.replace("'--calibration','synthetic','--output'", "'--continuous','--navigation-session','--max-forward-m','1','--max-turn-deg','360','--calibration','synthetic','--output'")
+STREAM_CHILD=STREAM_CHILD.replace(
+    "        return pose(x=io.x,sequence=int(time.monotonic()*10),mono=time.monotonic())", """        now=time.monotonic()
+        p=dict(pose(x=io.x,sequence=int(now*10),mono=now),scan_profile='front150',registration_profile='front150_navigation')
+        if sys.argv[2] in ('pose-gap','pose-loss'):
+            if io.x>.01 and not hasattr(self,'gap_start'):self.gap_start=now
+            if hasattr(self,'gap_start') and (sys.argv[2]=='pose-loss' or now-self.gap_start<.45):
+                return dict(self.held_pose)
+            self.held_pose=dict(p)
+        return p""")
 
 STREAM_CHILD=STREAM_CHILD.replace("    def check(self,pose,cmd):", """    def checked_continuous_command(self,pose,cmd):
         from real_world_test_example.action_execution import CollisionBlocked
@@ -161,7 +170,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     episode_token=42,route_id=1+int(elapsed/.5),mode=1,
                                     points=[Point(x=0.,y=0.),Point(x=1.,y=0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
-                        if fault in ('ok','recover') and elapsed>3.:stop.publish(Empty())
+                        if fault in ('ok','recover','pose-gap') and elapsed>3.:stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -169,17 +178,24 @@ class ContinuousNavigationROS(unittest.TestCase):
                     events=json.loads((run/'can-events.json').read_text())
                     self.assertEqual(events[-1]['v'],0.)
                     self.assertTrue(report['final_stop']['stationary_feedback_verified'])
-                    if fault in ('ok','recover'):
+                    if fault in ('ok','recover','pose-gap'):
                         self.assertTrue(report['completed'],detail)
                         moving=[i for i,e in enumerate(events) if e['v']>0]
                         self.assertGreater(len(moving),50)
-                        self.assertTrue(all(e['v']>0 for e in events[moving[0]:moving[-1]+1]))
+                        if fault!='pose-gap':self.assertTrue(all(e['v']>0 for e in events[moving[0]:moving[-1]+1]))
                         self.assertGreater(report['continuous_metrics']['distance_m'],.03)
                         if fault=='recover':self.assertTrue(any(s.blocked for s in statuses))
+                        if fault=='pose-gap':
+                            rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
+                            waiting=[i for i,r in enumerate(rows) if r['waiting_for_fresh_pose']]
+                            self.assertTrue(waiting,detail)
+                            self.assertTrue(all(rows[i]['command_mm_mrad_s']==[0,0] for i in waiting))
+                            self.assertTrue(any(r['command_mm_mrad_s'][0]>0 for r in rows[waiting[-1]+1:]))
                     else:
                         self.assertIn('error',report,detail)
                         if fault=='obstacle':self.assertTrue(all(e['v']==0 for e in events))
                         elif fault=='persistent':self.assertIn('10 s of replanning',report['error'])
+                        elif fault=='pose-loss':self.assertIn('expired',report['error'])
                         else:self.assertIn('Stale',report['error'])
         finally:
             if child is not None and child.poll() is None:child.terminate();child.wait(timeout=4)
@@ -191,3 +207,5 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
     def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')
     def test_stream_stale_route_stops_even_with_live_semantics(self):self.stream('stale')
+    def test_pose_backlog_sends_zero_then_resumes_only_with_fresh_pose(self):self.stream('pose-gap')
+    def test_pose_loss_exits_after_bounded_zero_hold(self):self.stream('pose-loss')

@@ -184,6 +184,14 @@ class FrontSectorTests(unittest.TestCase):
         self.assertEqual(refreshes[0]['sequence'],1)
         self.assertGreater(refreshes[0]['age_s'],.2)
 
+    def test_map_uses_single_atomic_generation_instead_of_second_file(self):
+        data=self.packet()
+        receiver=Mock(session='laser',source='lidar',status=data['pose'],snapshot=data)
+        with patch.object(Path,'read_text',side_effect=AssertionError('second generation read')), \
+             patch('time.monotonic',return_value=100.12),patch('time.time',return_value=1000.12):
+            result=lidar_mapping_node.latest_geometry(Path('/unused'),MOUNT,receiver,[])
+        self.assertEqual(result['pose']['sequence'],data['scan']['index'])
+
     def test_map_refresh_is_bounded_and_never_retries_identity_or_future_errors(self):
         old=self.packet();receiver=Mock(session='laser',source='lidar',status=old['pose'])
         cases=[(old,100.31,2)]
@@ -216,6 +224,35 @@ class FrontSectorTests(unittest.TestCase):
             data['pose']['scan_profile']='full';(path/'laser-scan.json').write_text(json.dumps(data))
             sensors.quit.is_set.side_effect=[False,True];sensors._run()
             self.assertIn('profile',sensors.error)
+
+    def test_collision_worker_keeps_old_timestamp_during_backlog_then_installs_fresh_scan(self):
+        from real_world_test_example.action_execution import PoseTimingError
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp);(path/'laser-mount.json').write_text(json.dumps(MOUNT))
+            first=self.packet();first['pose'].update(registration_profile='front150_navigation')
+            second=copy.deepcopy(first)
+            second['pose'].update(sequence=2,receive_monotonic_s=100.5,receive_wall_s=1000.5)
+            second['scan'].update(index=2,receive_monotonic_s=100.5,receive_wall_s=1000.5)
+            receiver=Mock(session='laser',source='lidar',snapshot=first,status=first['pose'])
+            with patch('real_world_test_example.action_sensors.EnvironmentReceiver',return_value=receiver):
+                sensors=ActionSensors(path,None,collision_source='lidar-plane',scan_profile='front150',padding=.08)
+            clock=[100.12];calls=[0]
+            def sample():
+                calls[0]+=1
+                if calls[0]==2:
+                    clock[0]=100.4
+                    raise PoseTimingError(first['pose'],.3,.2)
+                if calls[0]==3:
+                    self.assertEqual(sensors.latest['sequence'],1)
+                    clock[0]=100.52;receiver.snapshot=second;receiver.status=second['pose']
+            receiver.sample.side_effect=sample
+            sensors.quit=Mock();sensors.quit.is_set.side_effect=[False,False,False,True]
+            with patch('time.monotonic',side_effect=lambda:clock[0]),patch('time.time',side_effect=lambda:clock[0]+900):
+                sensors._run()
+            self.assertIsNone(sensors.error)
+            self.assertEqual(sensors.pose()['sequence'],2)
+            self.assertEqual(sensors.scene.scan_stamp,1000.5)
+            sensors.quit.wait.assert_called_once_with(.01)
 
     def test_new_defaults_are_offline_and_laser_only(self):
         for module in (lidar_navigation,lidar_mapping_node):

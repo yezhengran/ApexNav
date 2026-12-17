@@ -60,6 +60,10 @@ class Follower:
         dt = now-self.previous_tick
         if not 0 <= dt <= .1: raise StopProbe('Continuous control loop delayed')
         self.previous_tick = now
+        # Count the last sent command even when this tick detects stale pose
+        # and the executor switches to zero instead of accepting a new pose.
+        self.command_distance += abs(self.previous_command[0])*dt
+        self.command_turn += abs(self.previous_command[1])*dt
         self.validate(pose, now)
         if pose['sequence'] != self.previous_pose['sequence']:
             delta = relative_motion(self.previous_pose, pose)
@@ -71,8 +75,6 @@ class Follower:
                 self.distance += delta['drive_axle_displacement_m']
                 self.turn += abs(delta['yaw_rad'])
             self.previous_pose = deepcopy(pose)
-        self.command_distance += abs(self.previous_command[0])*dt
-        self.command_turn += abs(self.previous_command[1])*dt
         if (max(self.distance, self.command_distance) > self.distance_limit
                 or max(self.turn, self.command_turn) > self.turn_limit):
             raise StopProbe('Continuous task travel budget exceeded')

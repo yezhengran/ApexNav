@@ -3,7 +3,7 @@ import json
 import math
 import time
 
-from .action_execution import StopProbe, CollisionBlocked
+from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, PoseBacklogWait
 from .action_executor_node import CommandWatchdog
 from .continuous_control import Follower
 from .environment_pose import relative_motion
@@ -41,6 +41,7 @@ def run_stream(node, args, io, sensors, cancelled):
     zero_since = time.monotonic(); zero_pose = sensors.pose(); published = 0.
     blocked_since = clear_since = None
     last_block = None
+    pose_wait = PoseBacklogWait()
     try:
         with (args.output/'continuous.jsonl').open('w') as log:
             while not cancelled():
@@ -49,7 +50,14 @@ def run_stream(node, args, io, sensors, cancelled):
                 io.receive(0)
                 io.feedback.check(time.monotonic(), commanded=True)
                 pose = sensors.pose()
-                command = follower.command(state['route'], pose, time.monotonic(), time.time_ns(), state['heartbeat'])
+                waiting_for_pose = False
+                try:
+                    command = follower.command(state['route'], pose, time.monotonic(), time.time_ns(), state['heartbeat'])
+                    pose_wait.clear()
+                except PoseTimingError as exc:
+                    pose_wait.hold(exc, tick)
+                    waiting_for_pose = True
+                    command = (0, 0)
                 if state['route'] is not None and state['route']['mode'] == 0:
                     blocked_since = clear_since = last_block = None
                 if command != (0, 0):
@@ -77,7 +85,7 @@ def run_stream(node, args, io, sensors, cancelled):
                 if cancelled(): break
                 watchdog.send(*command)
                 stopped = False
-                if zero_since is not None and tick-zero_since >= .5:
+                if not waiting_for_pose and zero_since is not None and tick-zero_since >= .5:
                     delta = relative_motion(zero_pose, pose)
                     if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
                         zero_since, zero_pose = tick, dict(pose)
@@ -97,6 +105,7 @@ def run_stream(node, args, io, sensors, cancelled):
                         command_mm_mrad_s=command, stopped=stopped,
                         distance_m=follower.distance, turn_rad=follower.turn,
                         raw_pose_path_length_m=follower.raw_distance,
+                        waiting_for_fresh_pose=waiting_for_pose,
                         blocked=last_block is not None, reason=last_block or ''))+'\n')
                     log.flush()
                 time.sleep(max(0., .02-(time.monotonic()-tick)))

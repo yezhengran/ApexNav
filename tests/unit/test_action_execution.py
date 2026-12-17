@@ -19,6 +19,20 @@ from real_world_test_example.objectnav_node import budget_ledger
 from tests.unit.test_environment_pose import pose
 
 
+class PoseBacklogTests(unittest.TestCase):
+    def test_only_bounded_navigation_age_can_wait_and_rolling_delay_is_bounded(self):
+        from real_world_test_example.action_execution import PoseTimingError, PoseBacklogWait
+        p=dict(pose(),scan_profile='front150',registration_profile='front150_navigation')
+        wait=PoseBacklogWait()
+        for age in (.3,.6):wait.hold(PoseTimingError(p,age,.2),100+age)
+        with self.assertRaisesRegex(StopProbe,'one second'):
+            wait.hold(PoseTimingError(p,.3,.2),101.31)
+        wait.clear();wait.hold(PoseTimingError(p,.3,.2),102.)
+        for row,age in [(p,-.01),(p,.751),(pose(),.3),(dict(p,source='rgbd'),.6)]:
+            with self.subTest(row=row,age=age),self.assertRaises(PoseTimingError):
+                PoseBacklogWait().hold(PoseTimingError(row,age,.2),100.)
+
+
 def request(action=1):
     return dict(task_token=42, request_id=1, action=action, issued_ns=100_000_000_000,
         forward_m=.25 if action == 1 else 0., yaw_rad=0. if action == 1 else math.pi/10*(1 if action==2 else -1),

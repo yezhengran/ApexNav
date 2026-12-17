@@ -46,6 +46,9 @@ class LaserTracker:
         if self.registration_profile not in POLICIES: raise ValueError('Unknown registration profile')
         if self.registration_profile == 'front150_navigation' and scan_profile != 'front150':
             raise ValueError('Navigation registration requires front150 beams')
+        # A bounded scheduling backlog can be integrated in order. This is
+        # NOT the age allowed for motion: public sample() still requires 200 ms.
+        self.processing_age_s = .75 if self.registration_profile == 'front150_navigation' else self.MAX_AGE_S
         self.beams = beam_mask(metadata, laser_mount, scan_profile)
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
@@ -73,7 +76,7 @@ class LaserTracker:
                 or row['index'] != self.sequence+1 or not 0 <= row['index'] < self.scan_count
                 or type(tick) is not int or not 0 <= tick < 2**24
                 or type(mono) not in (int, float) or not math.isfinite(mono)
-                or not math.isfinite(now) or not 0 <= now-mono <= self.MAX_AGE_S
+                or not math.isfinite(now) or not 0 <= now-mono <= self.processing_age_s
                 or len(row.get('ranges_mm', [])) != 682):
             age = now-mono if type(mono) in (int, float) else None
             raise LocalizationRejected('Missing, stale or invalid live laser frame: '
@@ -156,13 +159,19 @@ class LaserTracker:
             scan_profile=self.scan_profile, selected_beams=int(self.beams.sum()),
             registration_profile=self.registration_profile,
             keyframe_index=self.key_index if self.keyframes else None)
-        return self.sample(now)
+        return self.processing_sample(now)
 
     def sample(self, now_monotonic):
+        return self._sample(now_monotonic, self.MAX_AGE_S)
+
+    def processing_sample(self, now_monotonic):
+        return self._sample(now_monotonic, self.processing_age_s)
+
+    def _sample(self, now_monotonic, max_age):
         if self.error is not None or self.last_result is None:
             raise LocalizationRejected('No valid tracked laser pose')
         if (not math.isfinite(now_monotonic)
-                or not 0 <= now_monotonic-self.last_result['receive_monotonic_s'] <= self.MAX_AGE_S):
+                or not 0 <= now_monotonic-self.last_result['receive_monotonic_s'] <= max_age):
             self.error = 'Laser pose expired or clock changed'
             self.last_result = None
             raise LocalizationRejected(self.error)
@@ -219,7 +228,7 @@ class LiveLaserStream:
                     end = self.clock()
                     if end < start:
                         raise LocalizationRejected('Monotonic clock regressed during registration')
-                    result = self.tracker.sample(end)  # Includes computation latency.
+                    result = self.tracker.processing_sample(end)  # Includes computation latency.
                     result.update(processing_seconds=end-start,
                                   receipt_to_result_seconds=end-row['receive_monotonic_s'])
                     self.records.append(result)

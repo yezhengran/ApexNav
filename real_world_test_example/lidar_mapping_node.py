@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 import numpy as np
 
-from .action_execution import validate_pose, PoseTimingError
+from .action_execution import validate_pose, PoseTimingError, PoseBacklogWait
 from .laser_sector import mapping_ranges
 from .laser_tracking import LaserTracker
 from .environment_pose import BasePose
@@ -48,7 +48,9 @@ def latest_geometry(directory, mount, receiver, refreshes):
     """
     for attempt in range(2):
         receiver.sample()
-        data = json.loads((directory/'laser-scan.json').read_text())
+        snapshot = getattr(receiver, 'snapshot', None)
+        data = (snapshot if isinstance(snapshot, dict) and 'scan' in snapshot
+                else json.loads((directory/'laser-scan.json').read_text()))
         if data['session_id'] != receiver.session: raise ValueError('Laser session changed')
         if receiver.source != 'lidar' or receiver.status.get('scan_profile') != 'front150':
             raise ValueError('Expected front150 laser pose history')
@@ -80,10 +82,16 @@ def run(args):
     stop_pub = node.create_publisher(Empty, '/real_world/objectnav/stop', 10)
     tf = TransformBroadcaster(node)
     start = time.monotonic(); last = -1; count = 0; failure = None; refreshes = []
+    pose_wait = PoseBacklogWait()
     try:
         while rclpy.ok() and time.monotonic()-start < args.seconds:
             try:
                 g = latest_geometry(directory, mount, receiver, refreshes)
+            except PoseTimingError as exc:
+                pose_wait.hold(exc, time.monotonic())
+                # Publish no stale odometry or scan. The existing planner HOLD
+                # and the motor's 200 ms gate cover this bounded transport gap.
+                time.sleep(.01); continue
             except (LookupError, FileNotFoundError):
                 if time.monotonic()-start > 3: raise RuntimeError('Laser startup expired')
                 time.sleep(.01); continue
@@ -106,7 +114,12 @@ def run(args):
             odom.pose.pose.position.x, odom.pose.pose.position.y = map(float, g['pose']['xy_m'])
             odom.pose.pose.orientation = lp.pose.pose.orientation
             # Velocity, too, comes from the observed laser pose history.
-            sample = receiver.sample(g['stamp'])
+            try:
+                sample = receiver.sample(g['stamp'])
+            except PoseTimingError as exc:
+                pose_wait.hold(exc, time.monotonic())
+                time.sleep(.01); continue
+            pose_wait.clear()
             odom.twist.twist.linear.x, odom.twist.twist.angular.z = float(sample[4]), float(sample[5])
             for i in (0,7,35): odom.pose.covariance[i] = .01
             odom_pub.publish(odom)

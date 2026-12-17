@@ -62,6 +62,9 @@ class TestProbeSensorPipeline(unittest.TestCase):
                 self.assertIsNone(emulator.error)
                 if scan_profile == 'front150':
                     packet=json.loads((Path(directory)/'laser-scan.json').read_text())
+                    self.assertTrue((Path(directory)/'laser-scan.json').is_symlink())
+                    self.assertEqual(packet,json.loads((Path(directory)/'environment-pose.json').read_text()))
+                    self.assertEqual(packet['scan']['index'],packet['history'][-1]['sequence'])
                     self.assertEqual(packet['scan_profile'],'front150')
                     self.assertEqual(packet['pose']['source'],'lidar')
                     self.assertEqual(packet['pose']['coordinate_frame'],'world')

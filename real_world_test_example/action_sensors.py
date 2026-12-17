@@ -9,7 +9,7 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from .action_execution import ObservedFloor, LaserPlane, StopProbe, validate_pose
+from .action_execution import ObservedFloor, LaserPlane, StopProbe, PoseTimingError, PoseBacklogWait, validate_pose
 from .environment_pose import EnvironmentReceiver
 from .laser_tracking import LaserTracker
 from .laser_sector import mapping_ranges
@@ -62,15 +62,25 @@ class ActionSensors:
 
     def _run(self):
         pending = None
+        pose_wait = PoseBacklogWait()
         try:
             while not self.quit.is_set():
-                self.receiver.sample()
+                try:
+                    self.receiver.sample()
+                except PoseTimingError as exc:
+                    if self.collision_source != 'lidar-plane': raise
+                    pose_wait.hold(exc, time.monotonic())
+                    # Keep the old timestamp; the controller sends zero until
+                    # a fresh matched scan arrives, never dead-reckons the gap.
+                    self.quit.wait(.01)
+                    continue
                 if self.scan_profile == 'front150' and (
                         self.receiver.status.get('source') != 'lidar'
                         or self.receiver.status.get('scan_profile') != 'front150'):
                     raise StopProbe('Front150 requires matching laser pose history profile/source')
-                with self.lock: self.latest = copy.deepcopy(self.receiver.status)
-                data = json.loads((self.directory/'laser-scan.json').read_text())
+                snapshot = getattr(self.receiver, 'snapshot', None)
+                data = (snapshot if isinstance(snapshot, dict) and 'scan' in snapshot
+                        else json.loads((self.directory/'laser-scan.json').read_text()))
                 if data['session_id'] != self.receiver.session:
                     raise StopProbe('Laser collision/localization sessions differ')
                 scan, pose, meta = data['scan'], data['pose'], data['metadata']
@@ -80,13 +90,20 @@ class ActionSensors:
                 if self.scan_profile == 'front150' and pose.get('source') != 'lidar':
                     raise StopProbe('Front150 control requires laser localization')
                 LaserTracker(meta)  # Recheck the physical scanner/angular contract.
-                validate_pose(pose, time.monotonic())
+                try:
+                    validate_pose(pose, time.monotonic())
+                except PoseTimingError as exc:
+                    if self.collision_source != 'lidar-plane': raise
+                    pose_wait.hold(exc, time.monotonic())
+                    self.quit.wait(.01)
+                    continue
                 if (scan['index'] != pose['sequence']
                         or scan['receive_wall_s'] != pose['receive_wall_s']
                         or scan['receive_monotonic_s'] != pose['receive_monotonic_s']):
                     raise StopProbe('Collision scan/pose identity mismatch')
                 if not 0 <= time.time()-scan['receive_wall_s'] <= .25:
                     raise StopProbe('Collision scan expired')
+                pose_wait.clear()
                 if scan['index'] < self.last_scan:
                     raise StopProbe('Collision scan sequence regressed')
                 if scan['index'] > self.last_scan:
@@ -101,7 +118,9 @@ class ActionSensors:
                     if self.collision_source == 'lidar-plane':
                         scene = copy.copy(self.scene)
                         scene.update_scan(ranges, angles, valid, self.laser_mount, pose, scan['receive_wall_s'])
-                        with self.lock: self.scene = scene
+                        with self.lock:
+                            self.scene = scene
+                            self.latest = copy.deepcopy(pose)
                         self.last_scan = scan['index']
                         continue
                     points = np.column_stack((ranges[valid]*np.cos(angles[valid]), ranges[valid]*np.sin(angles[valid])))
@@ -113,6 +132,8 @@ class ActionSensors:
                     scene.update_laser(points, scan['receive_wall_s'])
                     with self.lock: self.scene = scene
                     self.last_scan = scan['index']
+                if self.collision_source != 'lidar-plane':
+                    with self.lock: self.latest = copy.deepcopy(self.receiver.status)
                 if self.collision_source == 'lidar-plane':
                     self.quit.wait(.01)
                     continue

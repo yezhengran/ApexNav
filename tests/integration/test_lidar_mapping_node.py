@@ -17,7 +17,7 @@ from tests.unit.test_environment_pose import pose
 
 
 class LidarMappingBridgeROS(unittest.TestCase):
-    def exercise(self, delay=False):
+    def exercise(self, delay=False, gap=False):
         rclpy.init();node=rclpy.create_node('test_lidar_bridge');scans=[];odoms=[];statuses=[];stops=[]
         node.create_subscription(LaserScan,'/real_world/front_scan',scans.append,10)
         node.create_subscription(Odometry,'/localization/odom',odoms.append,10)
@@ -56,10 +56,14 @@ raise SystemExit(node.main(sys.argv[1:]))
                         if now-begin<3 and now-last>.05:
                             last=now;wall=time.time()
                             p=dict(pose(x=.02*(now-begin),sequence=sequence,mono=now,wall=wall),scan_profile='front150')
+                            if gap:p['registration_profile']='front150_navigation'
                             history.append(p);history=history[-30:]
-                            atomic('environment-pose',dict(state='tracking',source='lidar',session_id='fixture',history=history))
                             scan=dict(index=sequence,receive_wall_s=wall,receive_monotonic_s=now,ranges_mm=room_scan(meta))
-                            atomic('laser-scan',dict(metadata=meta,scan=scan,pose=p,scan_profile='front150',session_id='fixture'))
+                            # Delay publication, not acquisition; real missing
+                            # sensor timestamps must still be rejected.
+                            if not (gap and 1.<now-begin<1.45):
+                                atomic('environment-pose',dict(state='tracking',source='lidar',session_id='fixture',history=history))
+                                atomic('laser-scan',dict(metadata=meta,scan=scan,pose=p,scan_profile='front150',session_id='fixture'))
                             sequence+=1
                         rclpy.spin_once(node,timeout_sec=.01)
                     for _ in range(5):rclpy.spin_once(node,timeout_sec=.02)
@@ -71,6 +75,8 @@ raise SystemExit(node.main(sys.argv[1:]))
                     self.assertTrue(all(s['source']=='lidar' for s in statuses))
                     self.assertEqual(statuses[-1]['state'],'stopped');self.assertTrue(stops)
                     self.assertIn('expired',detail)
+                    if gap:
+                        self.assertGreater(odoms[-1].pose.pose.position.x,.05,detail)
                     if delay:
                         report=json.loads(detail.strip().splitlines()[-1])
                         self.assertTrue(report['snapshot_refreshes'],detail)
@@ -82,6 +88,7 @@ raise SystemExit(node.main(sys.argv[1:]))
 
     def test_laser_pose_scan_and_freshness_without_camera(self):self.exercise()
     def test_delayed_map_read_refreshes_but_real_stream_loss_still_stops(self):self.exercise(delay=True)
+    def test_navigation_transport_gap_resumes_but_persistent_loss_stops(self):self.exercise(gap=True)
 
 
 if __name__=='__main__':unittest.main()
