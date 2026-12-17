@@ -19,7 +19,7 @@ class LaserTracker:
 
     def __init__(self, metadata, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
                  allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None,
-                 registration_profile=None):
+                 registration_profile=None, adaptive_keyframes=False):
         if scan_count not in (50, 600, 9000):
             raise ValueError('Only bounded 50/600/9000-frame sessions are supported')
         self.scan_count = scan_count
@@ -47,6 +47,10 @@ class LaserTracker:
         if self.registration_profile not in POLICIES: raise ValueError('Unknown registration profile')
         if self.registration_profile == 'front150_navigation' and scan_profile != 'front150':
             raise ValueError('Navigation registration requires front150 beams')
+        if adaptive_keyframes and (self.registration_profile != 'front150_navigation' or not max_keyframe_scans):
+            raise ValueError('Adaptive references require bounded front150 navigation keyframes')
+        self.adaptive_keyframes = adaptive_keyframes
+        self.sparse = False
         # A bounded scheduling backlog can be integrated in order. This is
         # NOT the age allowed for motion: public sample() still requires 200 ms.
         self.processing_age_s = .75 if self.registration_profile == 'front150_navigation' else self.MAX_AGE_S
@@ -93,6 +97,11 @@ class LaserTracker:
         current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'],
                              beam_mask=self.beams, min_samples=policy.min_samples,
                              sparse_surface_support=policy.sparse_surface_support, stats=samples)
+        # Count independent five-beam patches before the sparse supplement.
+        # Hysteresis avoids changing the cadence at every noisy crossing.
+        if self.adaptive_keyframes:
+            self.sparse = samples['five_beam'] < (56 if self.sparse else 48)
+        age_limit = 4 if self.sparse else self.max_keyframe_scans
         if self.first_cloud is None:
             self.first_cloud = self.key_cloud = current
         quality = None
@@ -131,7 +140,7 @@ class LaserTracker:
                 self.pose, self.yaw = next_pose, next_yaw
                 # Refresh only AFTER a successful fit. This bounds reference age
                 # at low speed without accepting a rejected pose or a CAN prior.
-                aged = self.max_keyframe_scans and row['index']-self.key_index >= self.max_keyframe_scans
+                aged = age_limit and row['index']-self.key_index >= age_limit
                 if reanchored or aged or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(5) or np.linalg.norm(delta[:2, 2]) > .04:
                     self.key_cloud, self.key_pose = current, self.pose.copy()
                     self.key_yaw, self.key_index = self.yaw, row['index']
@@ -168,6 +177,8 @@ class LaserTracker:
             scan_profile=self.scan_profile, selected_beams=int(self.beams.sum()), surface_samples=samples,
             registration_profile=self.registration_profile,
             keyframe_index=self.key_index if self.keyframes else None)
+        if self.adaptive_keyframes:
+            self.last_result['keyframe_age_limit'] = age_limit
         return self.processing_sample(now)
 
     def sample(self, now_monotonic):
@@ -193,13 +204,14 @@ class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
     def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
                  allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None,
-                 registration_profile=None):
+                 registration_profile=None, adaptive_keyframes=False):
         if scan_count not in (50, 600, 9000): raise ValueError('Invalid finite scan count')
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
         self.max_keyframe_scans = max_keyframe_scans
         self.scan_profile, self.laser_mount = scan_profile, laser_mount
         self.registration_profile = registration_profile
+        self.adaptive_keyframes = adaptive_keyframes
         self.clock = clock
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
@@ -230,7 +242,7 @@ class LiveLaserStream:
                         allow_resolution_fallback=self.allow_resolution_fallback,
                         max_keyframe_scans=self.max_keyframe_scans,
                         scan_profile=self.scan_profile, laser_mount=self.laser_mount,
-                        registration_profile=self.registration_profile)
+                        registration_profile=self.registration_profile, adaptive_keyframes=self.adaptive_keyframes)
                 elif row.get('type') == 'scan':
                     start = self.clock()
                     self.tracker.update(row, start)

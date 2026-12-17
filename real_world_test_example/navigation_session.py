@@ -34,6 +34,8 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
+    p.add_argument('--navigation-style', choices=('smooth','classic'),
+                   help='Smooth references, confirmed approaches and steering in continuous navigation')
     p.add_argument('--rgbd-assist', action='store_true',
                    help='Aid sparse lidar body motion with independently matched RGB-D frames')
     p.add_argument('--occupancy-source', choices=('laser_front150','rgbd'), default='laser_front150',
@@ -52,6 +54,11 @@ def arguments(argv=None):
     p.add_argument('--tolerance-profile', choices=tuple(MOTION_TOLERANCES), default='navigation',
                    help='Navigation precision by default; strict restores the prior session tolerances')
     args = p.parse_args(argv)
+    supports_smooth = args.control_mode == 'continuous' and args.tolerance_profile == 'navigation'
+    if args.navigation_style is None:
+        args.navigation_style = 'smooth' if supports_smooth else 'classic'
+    if args.navigation_style == 'smooth' and not supports_smooth:
+        p.error('Smooth style requires continuous mode and navigation tolerances')
     if args.execute and (not args.cloud_review or any(getattr(args, k) is None for k in
             ('output','calibration','laser_self_mask','budget_ledger','overlay'))):
         p.error('Execution needs new output, calibration, self-mask, existing task ledger, overlay and cloud-review consent')
@@ -131,6 +138,7 @@ def ros_run(args):
         # Check idle command processes before starting our own planner.
         children.launch('executor', module('action_executor_node','--execute','--navigation-session',
             *(['--continuous','--defer-can-until-hold'] if args.control_mode == 'continuous' else []),
+            *(['--smooth-tracking'] if args.navigation_style == 'smooth' else []),
             '--motion-profile',args.tolerance_profile,
             '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
             '--collision-source','lidar-plane','--scan-profile','front150',
@@ -143,10 +151,12 @@ def ros_run(args):
         mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
         inflation=max(mask.left_extent_m,mask.right_extent_m)+.08 if args.control_mode=='continuous' else .35
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+            f'stabilize_approach:={str(args.navigation_style == "smooth").lower()}',
             f'occupancy_source:={args.occupancy_source}',
             f'planning_inflation:={inflation}',f'continuous:={str(args.control_mode == "continuous").lower()}',f'fx_:={k[0,0]}',f'fy_:={k[1,1]}',f'cx_:={k[0,2]}',f'cy_:={k[1,2]}'])
         task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
             *(['--continuous'] if args.control_mode == 'continuous' else []),
+            *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
             '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
             '--task-token',args.task_token,'--budget-ledger',args.budget_ledger,'--budget-cny',1,
             '--task-timeout',LIMITS['task_seconds'],'--output',root/'objectnav'))
@@ -172,6 +182,7 @@ def ros_run(args):
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
+            navigation_style=args.navigation_style,
             planning_inflation_m=inflation, occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
             **tolerance_config(args.tolerance_profile))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
@@ -198,6 +209,7 @@ def host_run(args):
     files = [*list((ROOT/'real_world_test_example').glob('*.py')),
         ROOT/'real_world_test_example/urg_capture.c',
         ROOT/'src/planner/exploration_manager/src/exploration_fsm.cpp',
+        ROOT/'src/planner/exploration_manager/include/exploration_manager/approach_stability.h',
         ROOT/'src/planner/plan_env/src/map_ros.cpp',
         ROOT/'src/planner/plan_env/src/sdf_map2d.cpp',
         ROOT/'src/planner/plan_env/msg/ContinuousRoute.msg',
@@ -207,6 +219,7 @@ def host_run(args):
         args.overlay.parent/'exploration_manager/lib/exploration_manager/exploration_node',
         ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture_navigation.json']
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
+        navigation_style=args.navigation_style,
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
         limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target, scan_profile='front150',
         occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
@@ -218,12 +231,14 @@ def host_run(args):
     try:
         for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,interrupted)
         sensors = children.launch('sensors', module('lidar_navigation','--record','--scans',9000,
+            *(['--adaptive-keyframes'] if args.navigation_style == 'smooth' else []),
             *(['--assist-calibration',args.calibration,'--allow-diagnostic-calibration'] if args.rgbd_assist else []),
             '--registration-profile',tolerance_config(args.tolerance_profile)['registration_profile'],
             '--with-camera','--output',args.output/'sensors'))
         wait_file(args.output/'sensors/frames/0000.npz',children,['sensors'],8)
         wait_file(args.output/'sensors/laser-scan.json',children,['sensors'],5)
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            '--navigation-style',args.navigation_style,
             '--occupancy-source',args.occupancy_source, *(['--rgbd-assist'] if args.rgbd_assist else []),
             '--tolerance-profile',args.tolerance_profile,'--control-mode',args.control_mode,
             '--target',args.target,'--detector-text',args.detector_text]
@@ -279,6 +294,7 @@ def main(argv=None):
     args = arguments(argv)
     if not args.execute:
         print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=LIMITS,control_mode=args.control_mode,
+            navigation_style=args.navigation_style,
             **tolerance_config(args.tolerance_profile),
             workflow='shared ObjectNav FSM, front150 laser localization, RGB-D target perception',
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist, collision_source='lidar-plane',

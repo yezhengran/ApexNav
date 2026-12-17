@@ -462,3 +462,9 @@ ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest \
   tests.integration.test_real_sensors.TestRealSensors.test_camera_only_has_no_occupancy_odometry_or_localization_publisher \
   tests.integration.test_observation_barrier -v
 ```
+
+2026-12-17 [连续导航关键帧与转向调整](../docs/experiments/2026-12-17-tracer-smooth-navigation.zh-CN.md)。
+将上方测试的 overlay 改为 `outputs/build/tracer-smooth-navigation-20261217/install/setup.bash`，
+使用相同的单元与 ROS 集成命令，并运行 `/opt/apexnav_venv/bin/python tests/run.py cpp`。
+新增稀疏关键帧周期、路线有效性、目标撤换、暂停恢复、直角弯和模拟 CAN 转向测试。
+原版对照用 `--navigation-style classic`，平滑版用 `--navigation-style smooth`。

@@ -8,7 +8,7 @@
 两个开关可独立使用。以下命令只打印计划，不启动设备。
 
 ```bash
-/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-assist --occupancy-source rgbd
+/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-assist --occupancy-source rgbd --navigation-style smooth
 ```
 
 | 选项 | 对导航的影响 |
@@ -65,10 +65,25 @@
 
 ## 连续控制（整轮默认）
 
+实机整轮入口在 `continuous` 和 `navigation` 同时启用时默认选择 `--navigation-style smooth`。
+`--navigation-style classic` 恢复第 006 轮后的固定关键帧周期、旧路线切换和跟踪方式。
+离散模式和严格档沿用 `classic`。此开关独立于传感器选择，仿真配置保持原样。
+
+| 部分 | 平滑模式 |
+| --- | --- |
+| 雷达定位 | 五束表面点少于 48 个时，关键帧更新间隔从 10 帧缩短到 4 帧。回升到 56 个时恢复。运动量触发的提前更新仍生效，配准通过后才提交新关键帧。 |
+| 接近已确认目标 | 同一目标的落点偏移不超过 20 cm 或临时转去探索时，最多两次重规划可保留原路线。每次复查整条路径，未知、占据和膨胀格均不可用。 |
+| 路线失效 | 优先检查最近 0.5 秒内生成的同目标备选路径，复查通过才切换。临时找不到路径时可先零速等待。目标变更、复查、暂停、受阻或定位过期会清除缓存。 |
+| 跟踪 | 直路前视 50 cm，折线弯曲、横向偏差超过 5 cm 或距终点不足 55 cm 时恢复 30 cm。前进时 1.5° 以内不追加纠偏，超出部分的角速度增益为 0.35。原地转向和补图行为不变。 |
+
+实机启动前检查规划器的 `navigation.stabilize_approach` 参数，避免误用旧构建。
+每次执行器接收新路线时在 `executor/routes.jsonl` 留下路线 ID、类型和完整折线。
+`executor/continuous.jsonl` 中的 `tracking_point_xy_m` 记录当时的前视点，可按路线 ID 关联。
+
 `--control-mode continuous`启用同一Q8-C2 FSM的连续分支；`discrete`保留原18°/25cm动作。
 雷达约10Hz持续定位，占据地图随所选传感器更新，
 同一前沿/候选/环带规划器每0.5秒重规划，发布10Hz路线心跳；独立CAN执行器50Hz
-按当前雷达位姿跟随完整A*折线，0.3m前视、限加速度，路线更新不强制停车。
+按当前车身位姿跟随 A* 折线并限制加速度，路线更新不强制停车。
 默认按雷达累计角度连续左转补图。连续实机规划器默认启用 `prefer_confirmed_target`。
 首帧已有可用候选但尚未触发核验时，在原地取一次新观测用于融合。原有核验和路径检查通过后，
 可提前结束补图，直接进入共享目标选择和接近流程。没有可达的已确认目标时继续补图。
@@ -122,14 +137,15 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
 以主机普通账号运行；容器`apexnav-jazzy-egl`使用现有host网络。
 `--output`、安装参数、账本、overlay都必须位于同一仓库bind mount，输出目录不能已存在。
 预先构建`urg_capture_navigation`及其源码/二进制SHA清单，不在启动时临时改代码。
-当前 C++ 独立 overlay 为 `outputs/build/tracer-rgbd-assist-20261217/install/setup.bash`，
-继承 `tracer-plant-priority-20261217` 及其下层构建。下面示例保留默认雷达配置。
+当前 C++ 独立 overlay 为 `outputs/build/tracer-smooth-navigation-20261217/install/setup.bash`，
+继承 `tracer-rgbd-assist-20261217` 及其下层构建。下面示例沿用第 006 轮的传感器分工。
 
 ```bash
 /usr/bin/python3 -m real_world_test_example.navigation_session --execute --cloud-review \
+  --navigation-style smooth --rgbd-assist --occupancy-source rgbd \
   --output <新的任务目录> --calibration <相机外参.json> \
   --laser-self-mask <支架掩膜.json> --budget-ledger <原任务账本.json> \
-  --overlay outputs/build/tracer-rgbd-assist-20261217/install/setup.bash \
+  --overlay outputs/build/tracer-smooth-navigation-20261217/install/setup.bash \
   --ffmpeg /home/yezhengran/miniconda3/envs/unigoal/bin/ffmpeg
 ```
 

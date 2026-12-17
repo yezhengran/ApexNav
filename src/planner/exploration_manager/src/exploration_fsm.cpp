@@ -19,6 +19,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (first_init) {
     node_->declare_parameter("navigation.step_sync", false);
     node_->declare_parameter("navigation.continuous", false);
+    node_->declare_parameter("navigation.stabilize_approach", false);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
     node_->declare_parameter("review.late_step", 350);
@@ -37,6 +38,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   node_->get_parameter("navigation.step_sync", step_sync_);
   node_->get_parameter("navigation.continuous", continuous_);
   if (continuous_ && !physical_review_) throw std::invalid_argument("Continuous mode is physical-only");
+  stabilize_approach_ = continuous_ && node_->get_parameter("navigation.stabilize_approach").as_bool();
+  approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
   continuous_scan_started_ = continuous_sample_pending_ = false;
   continuous_scan_yaw_ = 0;
@@ -301,6 +304,9 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
             age < 0 || age > 300000000) return;
         continuous_blocked_route_=msg->route_id;
         review_replan_=true; fd_->replan_flag_=true;
+        // The motor guard already commands zero when blocked. Invalidate
+        // the cached route without resetting its ten-second blockage timer.
+        approach_.reset();
         if (continuous_route_.mode == 2) {
           if (continuous_scan_direction_ > 0) {
             // Only one reverse panorama attempt, still checked by the same
@@ -385,6 +391,7 @@ void ExplorationFSM::acceptReviewResult(int candidate, int decision) {
 // execution cadence change. All live odometry comes from the laser bridge.
 void ExplorationFSM::continuousHold(const string& reason)
 {
+  if (reason != "target_path_recheck") approach_.reset();
   if (continuous_route_.mode != 0 || continuous_route_.reason != reason) {
     ++continuous_route_.route_id;
     continuous_route_.mode = 0;
@@ -393,8 +400,42 @@ void ExplorationFSM::continuousHold(const string& reason)
   }
 }
 
+bool ExplorationFSM::confirmedTarget(int id) const
+{
+  const auto& objects = expl_manager_->object_map2d_;
+  return id >= 0 && objects->reviewState(id) == ObjectMap2D::CONFIRMED &&
+      objects->reviewEligible(id, false);
+}
+
+bool ExplorationFSM::approachStillClear(const vector<Vector2d>& path) const
+{
+  const auto& map = expl_manager_->sdf_map_;
+  return approachClear(fd_->odom_pos_.head<2>(), path, map->getResolution(),
+      [&](const Vector2d& p) { Eigen::Vector2i cell; map->posToIndex(p,cell); return cell; },
+      [&](const Eigen::Vector2i& cell) {
+        return map->getOccupancy(cell) == SDFMap2D::FREE && map->getInflateOccupancy(cell) == 0;
+      });
+}
+
 void ExplorationFSM::continuousMotion(int mode, const string& reason)
 {
+  if (stabilize_approach_ && mode == 1 && reason == "navigation") {
+    if (!confirmedTarget(approach_.target)) approach_.reset();
+    const auto& ed = expl_manager_->ed_;
+    const int id = ed->selected_object_id_;
+    const int confirmed = selected_mode_ == EXPL_RESULT::SEARCH_BEST_OBJECT && confirmedTarget(id) ? id : -1;
+    const double now = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto decision = approach_.select(confirmed, selected_mode_ == EXPL_RESULT::EXPLORATION,
+        ed->next_best_path_, now, [this](const auto& path) { return approachStillClear(path); });
+    if (decision == ApproachStability::KEEP) return;  // Same immutable route ID, fresh heartbeat.
+    if (decision == ApproachStability::WAIT) {
+      continuousHold("target_path_recheck");
+      return;
+    }
+  } else {
+    approach_.reset();
+  }
   ++continuous_route_.route_id;
   continuous_route_.mode = mode;
   continuous_route_.reason = reason;
@@ -411,6 +452,23 @@ void ExplorationFSM::continuousPublish()
 {
   const auto now = node_->get_clock()->now();
   if ((now-rclcpp::Time(continuous_route_.header.stamp)).seconds() < .1) return;
+  if (approach_.retained && (!confirmedTarget(approach_.target) ||
+      !approachStillClear(approach_.path))) {
+    // A new grid can invalidate the retained path between planning ticks.
+    // The latest same-object proposal is usable only after a fresh check.
+    const auto& ed = expl_manager_->ed_;
+    const double age = std::chrono::duration<double>(
+        std::chrono::steady_clock::now()-continuous_plan_time_).count();
+    if (age >= 0. && age < .5 && selected_mode_ == EXPL_RESULT::SEARCH_BEST_OBJECT &&
+        ed->selected_object_id_ == approach_.target && confirmedTarget(approach_.target) &&
+        approachStillClear(ed->next_best_path_)) {
+      approach_.reset();
+      continuousMotion(1, "navigation");
+    } else {
+      continuousHold("approach_invalidated");
+      review_replan_ = true;
+    }
+  }
   continuous_route_.header.frame_id = "world";
   continuous_route_.header.stamp = now;
   continuous_route_.episode_token = expl_manager_->object_map2d_->evidence_episode_token_;
@@ -739,7 +797,8 @@ int ExplorationFSM::callActionPlanner()
     fd_->replan_flag_ = true;
     fd_->dormant_frontier_flag_ = false;
   }
-  else if (fd_->final_result_ == FINAL_RESULT::EXPLORE && !frontier_change_flag && !review_replan_)
+  else if (approach_.target < 0 && fd_->final_result_ == FINAL_RESULT::EXPLORE &&
+           !frontier_change_flag && !review_replan_)
     fd_->replan_flag_ = false;
 
   expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, fd_->start_yaw_(0));

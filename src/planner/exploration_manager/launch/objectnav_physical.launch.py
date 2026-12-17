@@ -30,6 +30,7 @@ def generate_launch_description():
         choices=['laser_front150', 'rgbd', 'depth'])
     inflation_arg = DeclareLaunchArgument('planning_inflation', default_value='0.35')
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
+    stable_arg = DeclareLaunchArgument('stabilize_approach', default_value='false', choices=['true','false'])
     confirmed_arg = DeclareLaunchArgument('prefer_confirmed_target', default_value='true', choices=['true','false'])
     cx_arg = DeclareLaunchArgument('cx_')
     cy_arg = DeclareLaunchArgument('cy_')
@@ -59,6 +60,7 @@ def generate_launch_description():
                 'navigation.shared_review': True,
                 'navigation.step_sync': True,
                 'navigation.continuous': ParameterValue(LaunchConfiguration('continuous'), value_type=bool),
+                'navigation.stabilize_approach': ParameterValue(LaunchConfiguration('stabilize_approach'), value_type=bool),
                 'navigation.prefer_confirmed_target': ParameterValue(LaunchConfiguration('prefer_confirmed_target'), value_type=bool),
                 'review.enabled': True,
                 'review.automatic': True,
@@ -172,6 +174,7 @@ def generate_launch_description():
     return LaunchDescription([
         # Arguments
         continuous_arg,
+        stable_arg,
         confirmed_arg,
         inflation_arg,
         map_size_x_arg,

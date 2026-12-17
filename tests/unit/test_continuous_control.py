@@ -15,6 +15,71 @@ def route(mode=1, identifier=1):
 
 
 class ContinuousControlTests(unittest.TestCase):
+    def test_longer_lookahead_on_straight_paths_only(self):
+        straight = [(0.,0.),(.25,0.),(1.,0.)]
+        self.assertEqual(lookahead(straight,(0.,0.),extend=True),(.5,0.))
+        for points,xy in [(straight,(.53,0.)), (straight,(0.,.08)),
+                          ([(0,0),(.25,0),(.25,.8)],(0.,0.)),
+                          ([(0,0),(.12,.08),(.25,0),(1.,0.)],(0.,0.))]:
+            self.assertEqual(lookahead(points,xy,extend=True),lookahead(points,xy))
+        with self.assertRaises(StopProbe): lookahead(straight,(0.,.26),extend=True)
+
+    def test_smooth_path_limits_small_corrections_without_changing_pivots_or_hold(self):
+        def step(smooth,mode,angle):
+            p = pose()
+            f = Follower(42,p,100.,smooth_tracking=smooth)
+            r = route(mode)
+            r.update(points=[(0.,0.),(1.,math.tan(angle))],heading=angle)
+            for i in range(1,26):
+                now = 100.+.02*i
+                ns = int(now*1e9)
+                p.update(sequence=i+1,receive_monotonic_s=now)
+                r['stamp_ns'] = ns
+                cmd = f.command(r,p,now,ns,ns)
+                f.accept_command(cmd,now)
+            h = dict(route(0,2), stamp_ns=ns)
+            self.assertEqual(f.command(h,p,now,ns,ns),(0,0))
+            self.assertIsNone(f.tracking_point)
+            return cmd
+        for sign in (-1,1):
+            self.assertEqual(step(True,1,sign*.02)[1],0)
+            self.assertLess(abs(step(True,1,sign*.10)[1]),abs(step(False,1,sign*.10)[1]))
+            for mode in (1,2,3):
+                self.assertEqual(step(True,mode,sign*.8),step(False,mode,sign*.8))
+
+    def test_oscillating_route_and_right_angle_corner(self):
+        def drive(smooth, corner):
+            p = pose()
+            f = Follower(42,p,100.,smooth_tracking=smooth)
+            total = worst = 0.
+            for i in range(1,3501):
+                now = 100.+.02*i
+                ns = int(now*1e9)
+                p.update(sequence=i+1,receive_monotonic_s=now)
+                r = route(identifier=1+i//25)
+                y = .018*(-1)**r['id']
+                r['points'] = ([(0.,0.),(.75,0.),(.75,.75)] if corner else
+                               [(0.,0.),(.25,y),(.50,-y),(.75,y),(1.,0.)])
+                r['stamp_ns'] = ns
+                v,w = f.command(r,p,now,ns,ns)
+                f.accept_command((v,w),now)
+                self.assertLessEqual(v,30)
+                self.assertLessEqual(abs(w),60 if v else 100)
+                p['xy_m'][0] += v*.00002*math.cos(p['yaw_rad'])
+                p['xy_m'][1] += v*.00002*math.sin(p['yaw_rad'])
+                p['yaw_rad'] += w*.00002
+                total += abs(w)*.00002
+                x,lat = p['xy_m']
+                worst = max(worst,min(abs(lat),abs(.75-x)) if corner else abs(lat))
+                if f.reached: break
+            self.assertTrue(f.reached)
+            self.assertLess(math.dist(p['xy_m'],r['points'][-1]),.08)
+            return total, worst
+        normal, smooth = drive(False,False), drive(True,False)
+        self.assertLess(smooth[0],normal[0]*.5)
+        self.assertLess(smooth[1],.01)
+        self.assertLessEqual(drive(True,True)[1],drive(False,True)[1]+.005)
+
     def alternative_fixture(self, mode=1, enabled=True):
         p=pose();f=Follower(42,p,100.,alternative_turns=enabled)
         r=route(mode);r.update(heading=-.6,points=[(0.,0.),(2*math.cos(-.6),2*math.sin(-.6))])

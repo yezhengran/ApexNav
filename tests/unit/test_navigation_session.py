@@ -13,6 +13,18 @@ from real_world_test_example.probe_sensors import ProbeSensors
 
 
 class NavigationSessionTests(unittest.TestCase):
+    def test_smoothing_only_defaults_to_continuous_navigation(self):
+        self.assertEqual(session.arguments([]).navigation_style,'smooth')
+        self.assertEqual(session.arguments(['--navigation-style','classic']).navigation_style,'classic')
+        for flags in (['--control-mode','discrete'], ['--tolerance-profile','strict']):
+            self.assertEqual(session.arguments(flags).navigation_style,'classic')
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                session.arguments(flags+['--navigation-style','smooth'])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            arguments(['--smooth-tracking'])
+        self.assertTrue(arguments(['--continuous','--navigation-session','--motion-profile','navigation',
+                                   '--smooth-tracking']).smooth_tracking)
+
     def test_preview_never_starts_children(self):
         with patch.object(session.subprocess,'Popen') as launch, redirect_stdout(io.StringIO()) as out:
             self.assertEqual(session.main([]),0)

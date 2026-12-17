@@ -25,6 +25,7 @@
 #include <std_msgs/msg/int32_multi_array.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <exploration_manager/active_view.h>
+#include <exploration_manager/approach_stability.h>
 #include <plan_env/msg/review_evidence.hpp>
 #include <plan_env/msg/continuous_route.hpp>
 #include <plan_env/msg/continuous_status.hpp>
@@ -144,6 +145,10 @@ private:
   int review_late_step_ = 350, review_step_ = 0, review_pending_id_ = -1, review_episode_ = 0;
   bool physical_review_ = false;
   bool continuous_ = false, continuous_scan_started_ = false;
+  bool stabilize_approach_ = false;
+  ApproachStability approach_;
+  bool approachStillClear(const vector<Vector2d>& path) const;
+  bool confirmedTarget(int id) const;
   bool continuous_paused_ = false, continuous_scan_done_ = false;
   int continuous_scan_direction_ = 1;
   uint64_t continuous_blocked_route_ = 0;

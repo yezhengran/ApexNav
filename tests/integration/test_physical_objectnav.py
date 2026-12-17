@@ -102,7 +102,9 @@ class PhysicalObjectNavROS(unittest.TestCase):
                     if not real:
                         for name in ('is_real_world','navigation.shared_review','navigation.step_sync','review.choice','review.annular','review.choice_no_frontier'):
                             node.declare_parameter(name,True)
-                        if continuous: node.declare_parameter('navigation.continuous',True)
+                        if continuous:
+                            node.declare_parameter('navigation.continuous',True)
+                            node.declare_parameter('navigation.stabilize_approach',True)
                         for name in ('fx','fy','cx','cy'): node.declare_parameter('map_ros/'+name,64.)
                         assoc=node.create_publisher(DetectionAssociation,'/detector/associations',10)
                         action=node.create_publisher(Int32,PREFIX+'plan_action',10)
@@ -187,7 +189,7 @@ class PhysicalObjectNavROS(unittest.TestCase):
                             value=json.loads(msg.data);requests.append(value)
                             refused.publish(String(data=json.dumps(value|dict(status='failed',stopped=True))))
                         node.create_subscription(String,PREFIX+'action_request',first_request,10)
-                    child=subprocess.Popen([sys.executable,'-c',child_code,str(output)]+([] if real and not initial_motion else ['--navigate'])+(['--continuous'] if continuous else []),
+                    child=subprocess.Popen([sys.executable,'-c',child_code,str(output)]+([] if real and not initial_motion else ['--navigate'])+(['--continuous','--require-stable-approach'] if continuous else []),
                         cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
                     deadline=time.monotonic()+40
                     while child.poll() is None and time.monotonic()<deadline:

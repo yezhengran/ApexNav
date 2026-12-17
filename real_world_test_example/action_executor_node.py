@@ -164,6 +164,7 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
     p.add_argument('--continuous', action='store_true')
+    p.add_argument('--smooth-tracking', action='store_true')
     p.add_argument('--defer-can-until-hold', action='store_true',
                    help='Wait for the task planner to accept observation zero before opening CAN')
     p.add_argument('--navigation-session', action='store_true',
@@ -198,6 +199,8 @@ def arguments(argv=None):
         p.error('Continuous execution requires the bounded front150 navigation session')
     if args.defer_can_until_hold and not args.continuous:
         p.error('Deferred CAN startup needs a continuous planner')
+    if args.smooth_tracking and (not args.continuous or args.motion_profile != 'navigation'):
+        p.error('Smooth tracking requires continuous navigation')
     limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
     if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
             and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
@@ -250,6 +253,7 @@ def main(argv=None):
     args = arguments(argv)
     if not args.execute:
         print(json.dumps(dict(mode='offline-plan', continuous=args.continuous, opens_device=False, starts_motion=False,
+            smooth_tracking=args.smooth_tracking,
             action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
             requires_observed_floor=args.collision_source=='rgbd-lidar',
@@ -266,6 +270,7 @@ def main(argv=None):
     from .tracer_turn_10deg import require_idle_commands
     args.output.mkdir(parents=True, exist_ok=False)
     report = dict(task_token=args.task_token, continuous=args.continuous, receipts=[], completed=False,
+        smooth_tracking=args.smooth_tracking,
         motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
         pose_source='lidar', can_role='fault_checks_only',
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,

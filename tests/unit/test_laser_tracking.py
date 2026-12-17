@@ -18,6 +18,22 @@ from tests.unit.test_record_static_sensors import fixture, encode
 
 
 class LaserTrackingTests(unittest.TestCase):
+    def test_adaptive_age_uses_five_beam_support_and_hysteresis(self):
+        t = LaserTracker(self.rows[0], keyframes=True, max_keyframe_scans=10, adaptive_keyframes=True,
+            scan_profile='front150', laser_mount=dict(parent_frame='base_link',yaw_rad=0.),
+            registration_profile='front150_navigation')
+        counts = iter([70,48,47,48,55,56,50,50,50,50,50,50,50,50,50])
+        def cloud(*args,stats,**kwargs):
+            stats.update(five_beam=next(counts),three_beam=30)
+            return object()
+        with (patch('real_world_test_example.laser_tracking.scan_cloud',side_effect=cloud),
+              patch('real_world_test_example.laser_tracking.register_pair',return_value=(np.eye(3),{}))):
+            results = [t.update(r,r['receive_monotonic_s']) for r in self.rows[1:16]]
+        self.assertEqual([r['keyframe_age_limit'] for r in results], [10,10,4,4,4]+[10]*10)
+        self.assertEqual([r['keyframe_index'] for r in results], [0]*4+[4]*10+[14])
+        with self.assertRaises(ValueError):
+            LaserTracker(self.rows[0],adaptive_keyframes=True,keyframes=True,max_keyframe_scans=10)
+
     def reference_tracker(self, profile='front150_navigation', frames=2, resolution=False):
         tracker=LaserTracker(fixture()[0],keyframes=True,max_keyframe_scans=10,
             scan_profile='front150',laser_mount=dict(parent_frame='base_link',yaw_rad=0.),

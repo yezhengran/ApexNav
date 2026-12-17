@@ -33,7 +33,7 @@ class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
                  max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None,
-                 assist_mount=None):
+                 assist_mount=None, adaptive_keyframes=False):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
@@ -71,6 +71,7 @@ class ProbeSensors:
         self.resolve_small_cycles = resolve_small_cycles
         self.allow_resolution_fallback = allow_resolution_fallback
         self.max_keyframe_scans = max_keyframe_scans
+        self.adaptive_keyframes = adaptive_keyframes
         self.lock = threading.Lock()
         self.quit_camera = threading.Event()
         self.camera = self.laser = None
@@ -193,7 +194,7 @@ class ProbeSensors:
             scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution,
             allow_resolution_fallback=self.allow_resolution_fallback,
             max_keyframe_scans=self.max_keyframe_scans, scan_profile=self.scan_profile, laser_mount=self.laser_mount,
-            registration_profile=self.registration_profile)
+            registration_profile=self.registration_profile, adaptive_keyframes=self.adaptive_keyframes)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -325,6 +326,7 @@ class ProbeSensors:
                     resolve_small_cycles=self.resolve_small_cycles,
                     allow_resolution_fallback=self.allow_resolution_fallback,
                     max_keyframe_scans=self.max_keyframe_scans,
+                    adaptive_keyframes=self.adaptive_keyframes,
                     scan_profile=self.scan_profile,
                     rgbd_assist_enabled=self.pose_assist is not None,
                     rgbd_corrections=sum(bool(p.get('rgbd_assist')) for p in self.base_poses),

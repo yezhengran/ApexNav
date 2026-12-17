@@ -12,7 +12,7 @@ from .environment_pose import relative_motion
 def route_data(msg):
     return dict(token=msg.episode_token, id=msg.route_id, mode=msg.mode,
         stamp_ns=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec,
-        frame=msg.header.frame_id, points=[(p.x, p.y) for p in msg.points],
+        frame=msg.header.frame_id, reason=msg.reason, points=[(p.x, p.y) for p in msg.points],
         heading=msg.heading, rotation=msg.rotation)
 
 
@@ -36,7 +36,7 @@ def run_stream(node, args, io, sensors, cancelled):
     pub = node.create_publisher(ContinuousStatus, '/real_world/objectnav/continuous_status', 1)
     follower = Follower(args.task_token, sensors.pose(), time.monotonic(),
         distance_limit=args.max_forward_m, turn_limit=math.radians(args.max_turn_deg),
-        alternative_turns=args.motion_profile == 'navigation')
+        alternative_turns=args.motion_profile == 'navigation', smooth_tracking=args.smooth_tracking)
     watchdog = CommandWatchdog(io)
     watchdog.start()
     zero_since = time.monotonic(); zero_pose = sensors.pose(); published = 0.
@@ -45,22 +45,25 @@ def run_stream(node, args, io, sensors, cancelled):
     last_block_reason = None
     pose_wait = PoseBacklogWait()
     try:
-        with (args.output/'continuous.jsonl').open('w') as log:
+        logged_route = -1
+        with ((args.output/'continuous.jsonl').open('w') as log,
+              (args.output/'routes.jsonl').open('w') as routes):
             while not cancelled():
                 tick = time.monotonic()
                 if state['error']: raise StopProbe(state['error'])
                 io.receive(0)
                 io.feedback.check(time.monotonic(), commanded=True)
                 pose = sensors.pose()
+                current_route = state['route']
                 waiting_for_pose = False
                 try:
-                    command = follower.command(state['route'], pose, time.monotonic(), time.time_ns(), state['heartbeat'])
+                    command = follower.command(current_route, pose, time.monotonic(), time.time_ns(), state['heartbeat'])
                     pose_wait.clear()
                 except PoseTimingError as exc:
                     pose_wait.hold(exc, tick)
                     waiting_for_pose = True
                     command = (0, 0)
-                if state['route'] is not None and state['route']['mode'] == 0:
+                if current_route is not None and current_route['mode'] == 0:
                     blocked_since = clear_since = last_block = None
                 if command != (0, 0):
                     if node.count_publishers('/real_world/objectnav/route') != 1:
@@ -88,6 +91,11 @@ def run_stream(node, args, io, sensors, cancelled):
                 io.feedback.turning = command[0] == 0 and command[1] != 0
                 if cancelled(): break
                 watchdog.send(*command)
+                # Archive the exact accepted polyline once per revision.
+                if not waiting_for_pose and follower.route_id != logged_route:
+                    routes.write(json.dumps(current_route)+'\n')
+                    routes.flush()
+                    logged_route = follower.route_id
                 stopped = False
                 if not waiting_for_pose and zero_since is not None and tick-zero_since >= .5:
                     delta = relative_motion(zero_pose, pose)
@@ -107,6 +115,7 @@ def run_stream(node, args, io, sensors, cancelled):
                     log.write(json.dumps(dict(stamp_ns=time.time_ns(), route_id=follower.route_id,
                         xy_m=pose['xy_m'], yaw_rad=pose['yaw_rad'], source='lidar',
                         command_mm_mrad_s=command, stopped=stopped,
+                        tracking_point_xy_m=follower.tracking_point,
                         distance_m=follower.distance, turn_rad=follower.turn,
                         raw_pose_path_length_m=follower.raw_distance,
                         waiting_for_fresh_pose=waiting_for_pose,
@@ -118,7 +127,7 @@ def run_stream(node, args, io, sensors, cancelled):
         watchdog.trip('Continuous stream ended')
         watchdog.close()
         (args.output/'continuous-metrics.json').write_text(json.dumps(dict(
-            distance_m=follower.distance, turn_deg=math.degrees(follower.turn),
+            distance_m=follower.distance, turn_deg=math.degrees(follower.turn), smooth_tracking=args.smooth_tracking,
             raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
             command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
             blocked_reason=last_block, last_collision_reason=last_block_reason,

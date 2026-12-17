@@ -12,7 +12,7 @@ def wrap(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def lookahead(points, xy, distance=.30):
+def lookahead(points, xy, distance=.30, *, extend=False):
     """Project onto the nearest segment, then walk along the polyline."""
     if len(points) < 2:
         raise StopProbe('Path needs at least two points')
@@ -26,19 +26,42 @@ def lookahead(points, xy, distance=.30):
         if best is None or error < best[0]: best = (error, i, q)
     error, i, q = best
     if error > .25: raise StopProbe('Robot left the planned path corridor')
-    for b in points[i+1:]:
-        length = math.dist(q, b)
-        if length >= distance:
-            return tuple(q[j]+distance/length*(b[j]-q[j]) for j in range(2))
-        distance -= length
-        q = b
-    return points[-1]
+    def along(length):
+        start = q
+        vertices = []
+        for b in points[i+1:]:
+            segment = math.dist(start, b)
+            if segment >= length and segment > 0:
+                return tuple(start[j]+length/segment*(b[j]-start[j]) for j in range(2)), vertices
+            length -= segment
+            vertices.append(b)
+            start = b
+        return points[-1], vertices
+
+    near, _ = along(distance)
+    if not extend or error > .05 or math.dist(xy, points[-1]) < .55:
+        return near
+    far, vertices = along(.50)
+    # Only extend on a nearly straight section. Check every intermediate
+    # vertex against the chord, including turns hidden between its endpoints.
+    dx, dy = far[0]-xy[0], far[1]-xy[1]
+    span = math.hypot(dx, dy)
+    if span < .40:
+        return near
+    previous = 0.
+    for x, y in vertices:
+        progress = ((x-xy[0])*dx+(y-xy[1])*dy)/span
+        offset = abs((x-xy[0])*dy-(y-xy[1])*dx)/span
+        if progress < previous or progress > span+1e-9 or offset > .025:
+            return near
+        previous = progress
+    return far
 
 
 class Follower:
     """50 Hz streaming controller, independent of semantic observation cadence."""
     def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=4*math.pi,
-                 alternative_turns=False):
+                 alternative_turns=False, smooth_tracking=False):
         self.token, self.origin, self.previous_pose = token, deepcopy(pose), deepcopy(pose)
         self.previous_tick = self.progress_time = now
         self.progress_pose = deepcopy(pose)
@@ -50,6 +73,8 @@ class Follower:
         self.route_id, self.route_signature, self.scan_target = -1, None, None
         self.reached = False
         self.alternative_turns = alternative_turns
+        self.smooth_tracking = smooth_tracking
+        self.tracking_point = None
         self.turn_goal = self.turn_heading = self.turn_error = None
         self.alternative_target = None
         self.turn_attempted = False
@@ -110,6 +135,7 @@ class Follower:
             raise StopProbe('Continuous navigation requires the same live laser session')
 
     def command(self, route, pose, now, wall_ns, heartbeat_ns):
+        self.tracking_point = None
         dt = now-self.previous_tick
         if not 0 <= dt <= .1: raise StopProbe('Continuous control loop delayed')
         self.previous_tick = now
@@ -160,7 +186,8 @@ class Follower:
             raise StopProbe('Semantic transport heartbeat expired')
         v = 0.
         if mode == 1:
-            target = lookahead(route['points'], pose['xy_m'])
+            target = lookahead(route['points'], pose['xy_m'], extend=self.smooth_tracking)
+            self.tracking_point = target
             remaining = math.dist(pose['xy_m'], route['points'][-1])
             heading = math.atan2(target[1]-pose['xy_m'][1], target[0]-pose['xy_m'][0])
             error = self.heading_error(mode, route['points'][-1], heading, pose['yaw_rad'])
@@ -176,7 +203,13 @@ class Follower:
         else:
             error = self.heading_error(mode, (0., 0.), route['heading'], pose['yaw_rad'])
             self.reached = abs(error) <= .04
-        w = max(-(.06 if v else .1), min(.06 if v else .1, .8*error))
+        # Keep deliberate SCAN/FACE and pivot turns unchanged. A small
+        # deadband suppresses steering noise when following a path.
+        if self.smooth_tracking and v:
+            steering = math.copysign(max(0., abs(error)-math.radians(1.5)), error)
+            w = max(-.06, min(.06, .35*steering))
+        else:
+            w = max(-(.06 if v else .1), min(.06 if v else .1, .8*error))
         if self.reached:
             v = w = 0.
         else:

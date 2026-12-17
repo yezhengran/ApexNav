@@ -61,7 +61,7 @@ STREAM_CHILD=STREAM_CHILD.replace('self.x+=self.v*(now-self.last);',
     'self.x+=self.v*(now-self.last); self.yaw+=self.w*(now-self.last);')
 STREAM_CHILD=STREAM_CHILD.replace('pose(x=io.x,sequence=int(now*10),mono=now)',
     'pose(x=io.x,angle=math.degrees(io.yaw),sequence=int(now*10),mono=now)')
-STREAM_CHILD=STREAM_CHILD.replace("sys.argv[2]=='navigation'", "sys.argv[2] in ('navigation','turn-recover','turn-blocked')")
+STREAM_CHILD=STREAM_CHILD.replace("sys.argv[2]=='navigation'", "sys.argv[2] in ('navigation','turn-recover','turn-blocked','smooth')")
 DEFERRED_CHILD=STREAM_CHILD.replace("'--continuous',", "'--continuous','--defer-can-until-hold',").replace(
     'IO.instance=self;', "open(sys.argv[1]+'/opened','x').close(); IO.instance=self;")
 
@@ -73,9 +73,13 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_visible_confirmed_reachable_object_takes_priority_over_panorama(self):
         self.shared_planner(visible=True)
 
-    def shared_planner(self, visible=False):
+    def test_stable_approach_keeps_revision_and_clears_it_on_pause(self):
+        self.shared_planner(visible=True, stable=True)
+
+    def shared_planner(self, visible=False, stable=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                f'stabilize_approach:={str(stable).lower()}',
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
                 stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             rclpy.init();node=rclpy.create_node('continuous_fsm_test')
@@ -160,6 +164,20 @@ class ContinuousNavigationROS(unittest.TestCase):
                     self.assertEqual(routes[-1].mode,1,[(r.mode,r.reason) for r in routes[-5:]])
                     self.assertGreater(len(routes[-1].points),1)
                     self.assertGreater(routes[-1].points[-1].x,.4)
+                    if stable:
+                        spin(2.)
+                        paths = [r for r in routes if r.mode == 1]
+                        def stamp(r):
+                            return r.header.stamp.sec + r.header.stamp.nanosec / 1e9
+                        # A route survives a 0.5 s planning cycle with fresh heartbeats.
+                        self.assertTrue(any(stamp(b)-stamp(a)>.65 and a.route_id==b.route_id
+                                            for a in paths for b in paths))
+                        last = paths[-1].route_id
+                        pause.publish(Bool(data=True));spin(.4)
+                        self.assertEqual(routes[-1].mode,0)
+                        pause.publish(Bool(data=False));spin(.8)
+                        self.assertEqual(routes[-1].mode,1)
+                        self.assertGreater(routes[-1].route_id,last)
                     return
                 trigger.publish(PoseStamped());spin(.8)
                 scan_routes=[r for r in routes if r.mode==2]
@@ -275,7 +293,10 @@ class ContinuousNavigationROS(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);run=root/'run'
                 with (root/'log').open('w+') as log:
-                    child=subprocess.Popen([sys.executable,'-c',STREAM_CHILD,str(run),fault],cwd=ROOT,stdout=log,stderr=log)
+                    script = STREAM_CHILD
+                    if fault == 'smooth':
+                        script = script.replace("'--continuous',", "'--continuous','--smooth-tracking',")
+                    child=subprocess.Popen([sys.executable,'-c',script,str(run),fault],cwd=ROOT,stdout=log,stderr=log)
                     until=time.monotonic()+8
                     while not (run/'ready.json').exists() and child.poll() is None and time.monotonic()<until:
                         rclpy.spin_once(node,timeout_sec=.02)
@@ -289,9 +310,9 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
                                     episode_token=42,route_id=1+int(elapsed/.5),
                                     mode=3 if fault.startswith('turn-') else 1,heading=-1.,
-                                    points=[Point(x=0.,y=0.),Point(x=1.,y=0.)]))
+                                    points=[Point(x=0.,y=0.),Point(x=1.,y=.12 if fault=='smooth' else 0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
-                        if fault in ('ok','recover','pose-gap','turn-recover') and elapsed>3.:stop.publish(Empty())
+                        if fault in ('ok','recover','pose-gap','turn-recover','smooth') and elapsed>3.:stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -299,7 +320,20 @@ class ContinuousNavigationROS(unittest.TestCase):
                     events=json.loads((run/'can-events.json').read_text())
                     self.assertEqual(events[-1]['v'],0.)
                     self.assertTrue(report['final_stop']['stationary_feedback_verified'])
-                    if fault=='turn-recover':
+                    if fault=='smooth':
+                        self.assertTrue(report['completed'],detail)
+                        self.assertTrue(report['smooth_tracking'])
+                        moving = [e for e in events if e['v']>0]
+                        self.assertGreater(len(moving),50)
+                        self.assertTrue(any(e['w']>0 for e in moving))
+                        self.assertTrue(all(abs(e['w'])<=.045 for e in moving))
+                        revisions = [json.loads(s) for s in (run/'routes.jsonl').read_text().splitlines()]
+                        self.assertGreater(len(revisions),2)
+                        self.assertEqual(len(revisions),len({r['id'] for r in revisions}))
+                        self.assertTrue(all(r['points'][-1]==[1.,.12] for r in revisions))
+                        rows = [json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
+                        self.assertTrue(any(r['tracking_point_xy_m'] and r['tracking_point_xy_m'][0]>.45 for r in rows))
+                    elif fault=='turn-recover':
                         self.assertTrue(report['completed'],detail)
                         self.assertTrue(all(e['v']==0 and e['w']>=0 for e in events))
                         moving=[i for i,e in enumerate(events) if e['w']>0]
@@ -340,6 +374,7 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_both_turn_directions_blocked_send_only_zero_and_exit(self):self.stream('turn-blocked')
 
     def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
+    def test_smooth_tracking_records_routes_and_limits_forward_steering(self):self.stream('smooth')
     def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')
     def test_stream_stale_route_stops_even_with_live_semantics(self):self.stream('stale')
     def test_pose_backlog_sends_zero_then_resumes_only_with_fresh_pose(self):self.stream('pose-gap')
