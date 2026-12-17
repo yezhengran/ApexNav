@@ -12,6 +12,10 @@ RGB-D用于目标检测、深度与复查。保持原融合、条件Qwen、Top5�
 实际结果如实写入回执，不把容差范围内的结果改成理想值。
 雷达配准采用`front150_navigation`，允许25%重叠、5cm中位残差、10cm的80分位残差、
 正反配准差最多4cm/2°；这些是接受界限，不是精度保证。
+仅导航档在旧关键帧双向一致性失败时，允许同一新鲜扫描改与紧邻上一成功扫描匹配一次；
+全部质量门槛保持，成功才更新参考。替代失败仍锁止，不能恢复过期或已失效定位。
+每帧保存参考替换证据，首次及退出故障另存`sensors/laser-errors.json`，见
+[参考帧修正记录](../docs/experiments/2026-12-17-tracer-laser-reference.zh-CN.md)。
 `--tolerance-profile strict`恢复先前整轮的运动界限和`front150_relaxed`雷达配置。
 每轮`source.json`及执行器报告保存实际档位和数值，详见
 [宽松档验证记录](../docs/experiments/2026-12-11-tracer-navigation-tolerance.zh-CN.md)。

@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from .laser_registration import LocalizationRejected, register_pair, scan_cloud, POLICIES
+from .laser_registration import LocalizationRejected, BidirectionalConsistencyRejected, register_pair, scan_cloud, POLICIES
 from .laser_sector import beam_mask
 
 
@@ -91,16 +91,36 @@ class LaserTracker:
         quality = None
         if self.previous is not None:
             if self.keyframes:
-                delta, quality = register_pair(current, self.key_cloud,
-                    initial=np.linalg.inv(self.key_pose)@self.pose,
-                    resolve_small_cycles=self.resolve_small_cycles,
+                reanchored = False
+                options = dict(resolve_small_cycles=self.resolve_small_cycles,
                     allow_resolution_fallback=self.allow_resolution_fallback, quality_profile=self.registration_profile)
-                self.pose = self.key_pose@delta
-                self.yaw = self.key_yaw+math.atan2(delta[1, 0], delta[0, 0])
+                try:
+                    delta, quality = register_pair(current, self.key_cloud,
+                        initial=np.linalg.inv(self.key_pose)@self.pose, **options)
+                except BidirectionalConsistencyRejected as exc:
+                    if self.registration_profile != 'front150_navigation' or self.key_index >= self.sequence:
+                        raise
+                    # One alternative reference within this fresh frame, before
+                    # invalidation. No failed transform, CAN prior, looser gate
+                    # or restored stale pose is used. A second failure latches.
+                    try:
+                        delta, quality = register_pair(current, self.previous, **options)
+                    except LocalizationRejected as adjacent_error:
+                        raise LocalizationRejected(f'{exc}; adjacent reference also rejected: {adjacent_error}') from adjacent_error
+                    quality = dict(quality, reference_fallback=dict(
+                        reason=str(exc), rejected_keyframe_index=self.key_index,
+                        accepted_reference_index=self.sequence, **exc.diagnostics))
+                    next_pose = self.pose@delta
+                    next_yaw = self.yaw+math.atan2(delta[1, 0], delta[0, 0])
+                    reanchored = True
+                else:
+                    next_pose = self.key_pose@delta
+                    next_yaw = self.key_yaw+math.atan2(delta[1, 0], delta[0, 0])
+                self.pose, self.yaw = next_pose, next_yaw
                 # Refresh only AFTER a successful fit. This bounds reference age
                 # at low speed without accepting a rejected pose or a CAN prior.
                 aged = self.max_keyframe_scans and row['index']-self.key_index >= self.max_keyframe_scans
-                if aged or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(5) or np.linalg.norm(delta[:2, 2]) > .04:
+                if reanchored or aged or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(5) or np.linalg.norm(delta[:2, 2]) > .04:
                     self.key_cloud, self.key_pose = current, self.pose.copy()
                     self.key_yaw, self.key_index = self.yaw, row['index']
             else:

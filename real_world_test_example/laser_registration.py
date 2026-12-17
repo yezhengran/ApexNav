@@ -18,6 +18,15 @@ class NumericalConvergenceRejected(LocalizationRejected):
     """Iteration cap only; geometric failures must never enter a retry path."""
 
 
+class BidirectionalConsistencyRejected(LocalizationRejected):
+    """Both fits completed but disagree; retain measurements for diagnostics."""
+    def __init__(self, translation, angle, policy):
+        self.diagnostics = dict(translation_m=translation, angle_deg=math.degrees(angle),
+            translation_limit_m=policy.closure_translation_m, angle_limit_deg=policy.closure_angle_deg)
+        super().__init__('Bidirectional registration inconsistent: '
+            f'{translation:.6f} m / {math.degrees(angle):.6f} deg')
+
+
 @dataclass(frozen=True)
 class Cloud:
     points: np.ndarray
@@ -263,7 +272,7 @@ def register_pair(current, previous, initial=None, *, resolve_small_cycles=False
     translation = float(np.linalg.norm(closure[:2, 2]))
     angle = abs(math.atan2(closure[1, 0], closure[0, 0]))
     if translation > policy.closure_translation_m or angle > math.radians(policy.closure_angle_deg):
-        raise LocalizationRejected('Bidirectional registration inconsistent')
+        raise BidirectionalConsistencyRejected(translation, angle, policy)
     quality.update(reverse=reverse_quality, quality_profile=quality_profile, closure_translation_m=translation,
                    closure_yaw_deg=math.degrees(angle), coordinate_frame='laser_unaligned',
                    diagnostic_only=True, navigation_ready=False)

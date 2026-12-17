@@ -133,6 +133,26 @@ class ProbeSensorTests(unittest.TestCase):
             self.assertIsNone(session.laser_summary)
             self.assertIn('verification failed', session.laser_error)
 
+    def test_finalization_failure_keeps_original_tracking_error_and_both_records(self):
+        rows=fixture();rows[-1]['sensor_idle']=False
+        stream=Mock(error=None,records=[])
+        def reject(_):
+            stream.error='bad geometry'
+            raise ValueError('bad geometry')
+        stream.feed.side_effect=reject
+        with tempfile.TemporaryDirectory() as directory:
+            session=sensors.ProbeSensors(Path(directory),scan_profile='front150')
+            session.laser_started_wall=999.;session.laser=Mock(stdout=io.BytesIO(encode(rows)))
+            with patch.object(sensors,'LiveLaserStream',return_value=stream),patch.object(sensors.time,'time',return_value=1006.):
+                session._record_laser()
+            self.assertEqual(session.laser_error,'ValueError: bad geometry')
+            errors=json.loads((Path(directory)/'laser-errors.json').read_text())
+            self.assertEqual([v['stage'] for v in errors],['tracking','capture_finalize'])
+            self.assertIn('verification failed',errors[1]['error'])
+            state=json.loads((Path(directory)/'environment-pose.json').read_text())
+            self.assertEqual(state['error'],session.laser_error)
+            self.assertEqual(state['state'],'stopped')
+
 
 if __name__ == '__main__': unittest.main()
 

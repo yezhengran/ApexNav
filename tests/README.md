@@ -387,3 +387,8 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest \
 `test_continuous_control`新增反向全景与静止抖动记账；`test_continuous_navigation`
 新增短暂阻挡恢复、10秒持续阻挡结束、实际C++反向全景及暂停恢复检查。
 以上使用合成CAN/雷达，另以已保存实测数据离线回放，不启动新实机实验。
+
+2026-12-17前150°导航参考帧修正：99项相关unit、3项PTY驱动/采集集成检查通过。
+`test_laser_tracking`覆盖一次相邻参考替换、相同质量门槛、替代失败锁止以及旧档位、
+过期或其他几何失败不重试；`test_probe_sensors`覆盖首次故障不被退出错误覆盖。
+另回放本轮317帧和上一轮327帧原始扫描；不通过此检查启动真实传感器或底盘。

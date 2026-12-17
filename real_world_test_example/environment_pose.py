@@ -82,7 +82,7 @@ class EnvironmentReceiver:
         data = json.loads(self.path.read_text())
         source = data.get('source')
         if data.get('state') != 'tracking' or source not in ('lidar', 'rgbd'):
-            raise ValueError('Environmental localization is not tracking')
+            raise ValueError('Environmental localization is not tracking: '+str(data.get('error') or data.get('state')))
         if self.source is not None and source != self.source:
             raise ValueError('Environmental localization source changed')
         self.source = source

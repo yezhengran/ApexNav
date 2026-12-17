@@ -70,6 +70,7 @@ class ProbeSensors:
         self.camera_log = self.laser_log = None
         self.frames, self.poses = [], []
         self.camera_error = self.laser_error = None
+        self.laser_failures = []
         self.camera_gaps = []
         self.latest_frame = self.latest_pose = None
         self.laser_summary = None
@@ -189,9 +190,7 @@ class ProbeSensors:
                         try:
                             stream.feed(line)
                         except Exception as exc:
-                            with self.lock:
-                                self.laser_error = type(exc).__name__+': '+str(exc)
-                                self.latest_pose = None
+                            self._laser_failure(exc, 'tracking', stream.records[-1]['sequence'] if stream.records else None)
                             self._publish_state('error')
                         else:
                             if stream.records:
@@ -221,18 +220,25 @@ class ProbeSensors:
             _, summary = validate_laser(self.raw, self.laser_started_wall, time.time(), scan_count=self.scan_count)
             with self.lock: self.laser_summary = summary
         except Exception as exc:
-            with self.lock:
-                self.laser_error = type(exc).__name__+': '+str(exc)
-                self.latest_pose = None
+            self._laser_failure(exc, 'capture_finalize', stream.records[-1]['sequence'] if stream.records else None)
         finally:
             with self.lock: self.poses = list(stream.records)
             self._publish_state('stopped')
+
+    def _laser_failure(self, exc, stage, last_sequence):
+        event = dict(error=type(exc).__name__+': '+str(exc), stage=stage,
+            last_valid_sequence=last_sequence, wall_s=time.time())
+        with self.lock:
+            self.laser_error = self.laser_error or event['error']
+            self.latest_pose = None
+            self.laser_failures.append(event)
+        (self.output/'laser-errors.json').write_text(json.dumps(self.laser_failures, indent=2)+'\n')
 
     def _publish_state(self, state):
         if self.base_converter is None: return
         temporary = self.output/'environment-pose.tmp'
         temporary.write_text(json.dumps(dict(state=state, source='lidar', session_id=self.session_id,
-            history=self.base_poses[-30:]))+'\n')
+            error=self.laser_error, history=self.base_poses[-30:]))+'\n')
         temporary.replace(self.output/'environment-pose.json')
 
     def laser_pose(self):
@@ -279,7 +285,8 @@ class ProbeSensors:
             if log is not None: log.close()
         with self.lock:
             if self.camera_error: errors.append(self.camera_error)
-            if self.laser_error: errors.append(self.laser_error)
+            if self.laser_failures: errors.extend(v['error'] for v in self.laser_failures)
+            elif self.laser_error: errors.append(self.laser_error)
             frames, poses = list(self.frames), list(self.poses)
             summary = self.laser_summary
         (self.output/'frames.json').write_text(json.dumps(frames, indent=2)+'\n')

@@ -10,13 +10,61 @@ from unittest.mock import patch
 
 import numpy as np
 
-from real_world_test_example.laser_registration import Cloud, LocalizationRejected, transform
+from real_world_test_example.laser_registration import Cloud, LocalizationRejected, BidirectionalConsistencyRejected, POLICIES, transform
 from real_world_test_example.laser_tracking import LaserTracker, LiveLaserStream
 from real_world_test_example import replay_laser_pose
 from tests.unit.test_record_static_sensors import fixture, encode
 
 
 class LaserTrackingTests(unittest.TestCase):
+    def reference_tracker(self, profile='front150_navigation', frames=2):
+        tracker=LaserTracker(fixture()[0],keyframes=True,max_keyframe_scans=10,
+            scan_profile='front150',laser_mount=dict(parent_frame='base_link',yaw_rad=0.),
+            registration_profile=profile)
+        with (patch('real_world_test_example.laser_tracking.scan_cloud',side_effect=lambda *a,**k:object()),
+              patch('real_world_test_example.laser_tracking.register_pair',return_value=(transform(.01,0,.01),{}))):
+            for row in fixture()[1:1+frames]:tracker.update(row,row['receive_monotonic_s'])
+        return tracker
+
+    def test_navigation_references_previous_fresh_scan_with_same_quality_gates(self):
+        tracker=self.reference_tracker(); previous=tracker.previous; before=tracker.pose.copy()
+        rejected=BidirectionalConsistencyRejected(.05,.01,POLICIES['front150_navigation'])
+        delta=transform(.01,.002,.01);row=fixture()[3]
+        with (patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
+              patch('real_world_test_example.laser_tracking.register_pair',side_effect=[rejected,(delta,{})]) as fit):
+            result=tracker.update(row,row['receive_monotonic_s'])
+        np.testing.assert_allclose(tracker.pose,before@delta)
+        self.assertIs(fit.call_args.args[1],previous)
+        self.assertEqual(fit.call_args.kwargs['quality_profile'],'front150_navigation')
+        self.assertEqual(result['keyframe_index'],2)
+        self.assertEqual(result['quality']['reference_fallback']['accepted_reference_index'],1)
+
+    def test_failed_alternative_does_not_change_reference_pose_or_unlatch(self):
+        tracker=self.reference_tracker();before=tracker.pose.copy();reference=tracker.key_cloud
+        row=fixture()[3]
+        with (patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
+              patch('real_world_test_example.laser_tracking.register_pair',side_effect=[
+                  BidirectionalConsistencyRejected(.05,.01,POLICIES['front150_navigation']),
+                  LocalizationRejected('Degenerate adjacent scan')]) as fit):
+            with self.assertRaisesRegex(LocalizationRejected,'Bidirectional.*Degenerate'):tracker.update(row,row['receive_monotonic_s'])
+        self.assertEqual(fit.call_count,2)
+        np.testing.assert_array_equal(tracker.pose,before)
+        self.assertIs(tracker.key_cloud,reference)
+        self.assertEqual(tracker.sequence,1)
+        with self.assertRaises(LocalizationRejected):tracker.sample(row['receive_monotonic_s'])
+
+    def test_reference_alternative_never_bypasses_profile_clock_or_other_rejections(self):
+        for kind in ('legacy','same_reference','stale','geometry'):
+            tracker=self.reference_tracker('front150_relaxed' if kind=='legacy' else 'front150_navigation',
+                frames=1 if kind=='same_reference' else 2)
+            row=fixture()[tracker.sequence+2]
+            error=(LocalizationRejected('bad geometry') if kind=='geometry' else
+                BidirectionalConsistencyRejected(.05,.01,POLICIES['front150_navigation']))
+            with (self.subTest(kind=kind),patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
+                  patch('real_world_test_example.laser_tracking.register_pair',side_effect=error) as fit):
+                with self.assertRaises(LocalizationRejected):tracker.update(row,row['receive_monotonic_s']+(.3 if kind=='stale' else 0))
+                self.assertEqual(fit.call_count,0 if kind=='stale' else 1)
+
     def test_keyframe_age_refreshes_only_successful_pose_and_is_opt_in(self):
         rows=fixture()
         for maximum in (0,10):
