@@ -14,6 +14,46 @@ from real_world_test_example.can_odometry import ReceiveOnlyOdometry, WIRE, inte
 from real_world_test_example import sensor_node
 
 
+class TestVisualPairs(unittest.TestCase):
+    def frame(self, i):
+        return dict(session_id='a', frame_number=i, stamp=10.+i*.1, depth_stamp=10.+i*.1+.004)
+
+    def test_pipeline_retains_newer_pairs_while_waiting_for_depth_pose(self):
+        q = sensor_node.VisualPairs()
+        q.push(self.frame(0))
+        with self.assertRaises(LookupError):
+            q.take(9., 10.002, 10.10)
+        for i in range(1, 12):
+            q.push(self.frame(i))
+            q.push(self.frame(i))
+            p = q.take(9., self.frame(i)['stamp'], 10.06+i*.1)
+            self.assertEqual(p['frame_number'], i-1)
+            self.assertEqual(len(q.pending), 1)
+        self.assertEqual(q.take(10.8, 11.11, 11.2)['frame_number'], 11)
+        with self.assertRaises(LookupError):
+            q.take(10.8, 11.11, 11.2)
+
+    def test_freshest_complete_pair_only_and_no_extrapolation(self):
+        q = sensor_node.VisualPairs()
+        for i in range(10):
+            q.push(self.frame(i))
+        self.assertLessEqual(len(q.pending), 6)
+        self.assertEqual(q.take(10.55, 10.85, 11.)['frame_number'], 8)
+        with self.assertRaises(LookupError):
+            q.take(10., 11., 11.41)  # the remaining pair has expired
+        q.push(self.frame(14))
+        with self.assertRaises(LookupError):
+            q.take(11.402, 11.45, 11.47)  # RGB predates pose history
+
+    def test_session_and_clock_changes_rejected(self):
+        q = sensor_node.VisualPairs()
+        q.push(self.frame(1))
+        for bad in (self.frame(0), dict(self.frame(2),session_id='b'),
+                    dict(self.frame(1),stamp=10.12), dict(self.frame(2),depth_stamp=10.1)):
+            with self.assertRaises(ValueError):
+                q.push(bad)
+
+
 class TestSensorGeometry(unittest.TestCase):
     def mount(self, **extra):
         return dict(parent_frame='base_link', child_frame='camera_color_optical_frame',

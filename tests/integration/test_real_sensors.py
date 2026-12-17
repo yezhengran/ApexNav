@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHILD = r'''
 import sys, time
 from real_world_test_example import environment_pose, sensor_node
+delayed_visual = '--dynamic-depth' in sys.argv[5:]
 class Receiver:
     def __init__(self, path):
         self.source='rgbd' if sys.argv[4]=='rgbd' else 'lidar'
@@ -32,6 +33,13 @@ class Receiver:
     def camera_at(self, stamp):
         return [.05*(stamp-self.origin)-.15, .012, .78], [-.5,.5,-.5,.5]
     def sample(self, stamp=None):
+        if delayed_visual:
+            latest = time.time()-.18
+            self.status['exposure_wall_s'] = latest
+            self.history = [dict(exposure_wall_s=latest-.8), self.status]
+            if stamp is not None and not latest-.8 <= stamp <= latest:
+                raise LookupError('synthetic visual pose not ready')
+            if stamp is None: stamp = latest
         if sys.argv[4].startswith('camera-only-laser'):
             elapsed=time.time()-self.origin
             if 1.2<elapsed<1.65 or (sys.argv[4]=='camera-only-laser-expired' and elapsed>1.2):
@@ -56,12 +64,12 @@ raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
     '--allow-diagnostic-calibration','--camera-url',sys.argv[2],
     '--output',sys.argv[3],'--seconds','4']+(['--camera-only'] if sys.argv[4].startswith('camera-only') else [])
     +(['--publish-map-depth'] if sys.argv[4]=='camera-only-map' else [])
-    +(['--direct-visual'] if sys.argv[4]=='rgbd' else [])))
+    +(['--direct-visual'] if sys.argv[4]=='rgbd' else []) + sys.argv[5:]))
 '''
 
 
 class TestRealSensors(unittest.TestCase):
-    def check_stream(self, fault):
+    def check_stream(self, fault, *options):
         observed, stops = {'rgb': [], 'depth': [], 'map': [], 'pose': [], 'odom': []}, []
         statuses = []
         state = dict(count=0, started=None)
@@ -106,7 +114,7 @@ class TestRealSensors(unittest.TestCase):
                 node.create_subscription(String, '/real_world/localization_status',
                     lambda msg: statuses.append(json.loads(msg.data)), 10)
                 child = subprocess.Popen([sys.executable, '-c', CHILD, str(mount),
-                    f'http://127.0.0.1:{server.server_port}/snapshot.npz', str(root/'run'), fault],
+                    f'http://127.0.0.1:{server.server_port}/snapshot.npz', str(root/'run'), fault, *options],
                     cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
                 motion_topics = set()
                 try:
@@ -177,6 +185,10 @@ class TestRealSensors(unittest.TestCase):
                     self.assertTrue(all(min(abs(t-r) for r in messages['rgb'])>10_000_000
                                         for t in common))  # Depth keeps its own acquisition timestamp.
                     records = json.loads((root/'run/frames.json').read_text())
+                    if '--dynamic-depth' in options:
+                        self.assertGreater(len(records), 24)  # serial waiting yields ~13 in 4 s
+                        self.assertTrue(all(a['frame_number']<b['frame_number'] for a,b in zip(records,records[1:])))
+                        self.assertTrue(all(.18 <= r['camera_age_s'] <= .5 for r in records))
                     self.assertTrue(all(abs((r['depth_base_xy_yaw'][0]-r['base_xy_yaw'][0])-.001)<1e-6
                                         for r in records))
                 finally:
@@ -192,6 +204,7 @@ class TestRealSensors(unittest.TestCase):
     def test_exposure_ahead_of_laser_waits_without_replacing_pending_frame(self): self.check_stream('phase')
     def test_pending_frame_expiry_stops_stream(self): self.check_stream('phase-stall')
     def test_rgbd_source_and_observed_camera_pose_reach_ros(self): self.check_stream('rgbd')
+    def test_delayed_visual_poses_keep_the_map_streaming(self): self.check_stream('rgbd','--dynamic-depth')
     def test_camera_only_transient_stale_pair_is_dropped_then_resumes(self): self.check_stream('camera-only-gap')
     def test_camera_only_persistent_gap_still_stops(self): self.check_stream('camera-only-expired')
     def test_camera_only_has_no_occupancy_odometry_or_localization_publisher(self): self.check_stream('camera-only')

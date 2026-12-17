@@ -7,13 +7,50 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 from real_world_test_example.objectnav_review import WorldFrame, WorldTargetReviewer, target_policy, proposals
-from real_world_test_example.objectnav_node import main, arguments, validate_action_receipt, localization_ready
+from real_world_test_example.objectnav_node import main, arguments, validate_action_receipt, localization_ready, apply_observation
 from vlm.real_world_target import description_prompt
 from tests.unit.test_annular_review import Backend
+
+
+class ObservationBarrierTests(unittest.TestCase):
+    def setUp(self):
+        self.req = SimpleNamespace(observation=SimpleNamespace(episode_token=42, observation_id=6))
+        self.reject = dict(episode_token=42, observation_id=6, accepted=False,
+                           reason='waiting for fresh RGB-D occupancy')
+
+    def test_only_explicit_matching_map_rejection_allows_resubmission(self):
+        wait = Mock()
+        send = Mock(side_effect=[SimpleNamespace(**self.reject),
+                                 SimpleNamespace(**dict(self.reject, accepted=True, reason='applied'))])
+        self.assertEqual(apply_observation(self.req, send, wait), 1)
+        wait.assert_called_once()
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(c.args[0] is self.req for c in send.call_args_list))
+        self.assertLessEqual(send.call_args.args[1], 1.)
+
+    def test_no_retry_for_unknown_delivery_wrong_task_or_other_rejection(self):
+        for change in (dict(episode_token=43), dict(observation_id=7, accepted=True),
+                       dict(reason='inconsistent observation packet'), dict(reason='waiting for fresh laser occupancy')):
+            send, wait = Mock(return_value=SimpleNamespace(**(self.reject | change))), Mock()
+            with self.assertRaises(RuntimeError):
+                apply_observation(self.req,send,wait)
+            wait.assert_not_called()
+            send.assert_called_once()
+        for send in (Mock(side_effect=TimeoutError()), Mock(return_value=SimpleNamespace(**self.reject))):
+            with self.assertRaises((TimeoutError, RuntimeError)):
+                apply_observation(self.req,send)
+            send.assert_called_once()
+
+    def test_no_resubmission_past_recovery_deadline(self):
+        send = Mock(return_value=SimpleNamespace(**self.reject))
+        with patch('real_world_test_example.objectnav_node.time.monotonic', side_effect=[10., 10.01, 11.01]):
+            with self.assertRaisesRegex(RuntimeError, 'within 1 s'):
+                apply_observation(self.req, send, Mock())
+        send.assert_called_once()
 
 
 class PhysicalReviewTests(unittest.TestCase):

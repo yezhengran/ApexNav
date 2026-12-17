@@ -5,6 +5,7 @@ Default prints a plan. --run reads environmental history and loopback RGB-D.
 CAN dead reckoning is an explicit diagnostic mode on separate topics.
 """
 import argparse
+from collections import deque
 import json
 from pathlib import Path
 import time
@@ -21,6 +22,37 @@ def mapping_depth(depth, dynamic=False):
     if dynamic:
         normalized[(depth > 4.9) & (depth <= 8.)] = 65535
     return normalized
+
+
+class VisualPairs:
+    """Pipeline exposures while the independent RGB-D pose solver catches up."""
+    def __init__(self):
+        self.pending = deque(maxlen=6)  # 10 Hz, at most 0.5 s of usable exposures
+
+    def push(self, frame):
+        if self.pending:
+            previous = self.pending[-1]
+            if frame['session_id'] != previous['session_id']:
+                raise ValueError('Camera session changed')
+            if frame['frame_number'] == previous['frame_number']:
+                if (frame['stamp'], frame['depth_stamp']) != (previous['stamp'], previous['depth_stamp']):
+                    raise ValueError('Repeated camera frame changed timestamps')
+                return
+            if any(frame[k] <= previous[k] for k in ('frame_number', 'stamp', 'depth_stamp')):
+                raise ValueError('Camera exposure regressed')
+        self.pending.append(frame)
+
+    def take(self, oldest, newest, now):
+        # Leave pairs newer than the pose history queued. Both exposure
+        # timestamps must be bracketed, even if only one is used for mapping.
+        while self.pending and min(self.pending[0]['stamp'], self.pending[0]['depth_stamp']) < max(oldest, now-.5):
+            self.pending.popleft()
+        selected = None
+        while self.pending and max(self.pending[0]['stamp'], self.pending[0]['depth_stamp']) <= min(newest, now):
+            selected = self.pending.popleft()
+        if selected is None:
+            raise LookupError('Waiting for visual poses bracketing both exposures')
+        return selected
 
 
 def arguments(argv=None):
@@ -128,6 +160,7 @@ def run(args):
             self.frames, self.odom_samples, self.failure = 0, 0, None
             self.session, self.last_frame, self.last_odom, self.last_stamp = None, -1, 0., 0.
             self.pending_frame = None
+            self.visual_pairs = VisualPairs() if args.direct_visual and args.dynamic_depth else None
             self.map_calibration = None
             self.last_camera = self.started
             self.max_age, self.max_skew = 0., 0.
@@ -209,21 +242,23 @@ def run(args):
                     return
                 if frame['stamp']<=self.last_stamp:
                     raise ValueError('Camera timestamp regressed')
-                # The newest exposure can be ahead of the latest 10 Hz laser
-                # pose. Keep this exact RGB-D pair until a real later pose
-                # arrives; replacing it with a newer exposure on every poll
-                # can starve interpolation forever. Still fetch and validate
-                # the live camera above, including session and age checks.
-                if self.pending_frame is None:
-                    self.pending_frame = frame
-                if not 0 <= time.time()-min(self.pending_frame['stamp'], self.pending_frame['depth_stamp']) <= .5:
-                    if not (args.camera_only or args.direct_visual):
-                        raise ValueError('Pending RGB-D exposure expired while waiting for pose')
-                    # Discard the expired pending pair, retain the independently
-                    # validated fresh pair fetched above. No old pose is reused.
-                    self.pending_frame = frame
-                frame = self.pending_frame
                 try:
+                    if self.visual_pairs is not None:
+                        self.visual_pairs.push(frame)
+                        receiver.sample()
+                        if receiver.source != 'rgbd' or receiver.status.get('session_id') != self.session:
+                            raise ValueError('RGB-D odometry and camera sessions differ')
+                        frame = self.visual_pairs.take(receiver.history[0]['exposure_wall_s'],
+                                                       receiver.status['exposure_wall_s'], time.time())
+                    else:
+                        # Keep the original single pending pair for laser poses and classic mode.
+                        if self.pending_frame is None:
+                            self.pending_frame = frame
+                        if not 0 <= time.time()-min(self.pending_frame['stamp'], self.pending_frame['depth_stamp']) <= .5:
+                            if not (args.camera_only or args.direct_visual):
+                                raise ValueError('Pending RGB-D exposure expired while waiting for pose')
+                            self.pending_frame = frame
+                        frame = self.pending_frame
                     _, x, y, yaw, _, _ = receiver.sample(frame['stamp'])
                     _, dx, dy, dyaw, _, _ = receiver.sample(frame['depth_stamp'])
                     if args.direct_visual and (receiver.source != 'rgbd'

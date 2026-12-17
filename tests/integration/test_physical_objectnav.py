@@ -20,7 +20,7 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Empty, Float64MultiArray, Int32, String
+from std_msgs.msg import Bool, Empty, Float64MultiArray, Int32, String
 from tf2_ros import TransformBroadcaster
 from plan_env.msg import DetectionAssociation, ReviewEvidence, ScoredReviewResult, ContinuousRoute, ContinuousStatus
 from plan_env.srv import ApplyObservation
@@ -80,7 +80,10 @@ class PhysicalObjectNavROS(unittest.TestCase):
     def test_continuous_async_inference_keeps_ros_live_and_retains_review_inspection(self):
         self.exercise(real=False,continuous=True)
 
-    def exercise(self,real,initial_motion=False,continuous=False):
+    def test_map_delay_pauses_and_reuses_exact_observation_once(self):
+        self.exercise(real=False,continuous=True,map_delay=True)
+
+    def exercise(self,real,initial_motion=False,continuous=False,map_delay=False):
         with tempfile.TemporaryDirectory(prefix='apexnav-shared-') as directory:
             root=Path(directory); output=root/'run'
             with (root/'planner.log').open('w+') as planner_log, (root/'child.log').open('w+') as log:
@@ -105,6 +108,7 @@ class PhysicalObjectNavROS(unittest.TestCase):
                         if continuous:
                             node.declare_parameter('navigation.continuous',True)
                             node.declare_parameter('navigation.stabilize_approach',True)
+                            node.declare_parameter('map_ros/dynamic_depth',map_delay)
                         for name in ('fx','fy','cx','cy'): node.declare_parameter('map_ros/'+name,64.)
                         assoc=node.create_publisher(DetectionAssociation,'/detector/associations',10)
                         action=node.create_publisher(Int32,PREFIX+'plan_action',10)
@@ -118,9 +122,13 @@ class PhysicalObjectNavROS(unittest.TestCase):
                             routes=node.create_publisher(ContinuousRoute,PREFIX+'route',1)
                             statuses=node.create_publisher(ContinuousStatus,PREFIX+'continuous_status',1)
                             node.create_subscription(String,PREFIX+'heartbeat',heartbeats.append,100)
+                            pauses=[]
+                            node.create_subscription(Bool,PREFIX+'perception_pause',lambda msg: pauses.append(msg.data),10)
                             def held():
                                 if state['token'] is None:return
                                 route=ContinuousRoute(episode_token=state['token'],route_id=1,mode=0)
+                                if pauses and pauses[-1]:
+                                    route.reason='perception_checkpoint'
                                 route.header.frame_id='world';route.header.stamp=node.get_clock().now().to_msg()
                                 routes.publish(route)
                                 # Hold back stationary acknowledgement even after the first
@@ -129,8 +137,17 @@ class PhysicalObjectNavROS(unittest.TestCase):
                                 statuses.publish(ContinuousStatus(header=route.header,episode_token=state['token'],route_id=1,stopped=ready))
                             node.create_timer(.05,held)
                         def apply(request,response):
-                            f=request.observation; observations.append(f); state['token']=f.episode_token
+                            f=request.observation; state['token']=f.episode_token
                             response.episode_token=f.episode_token;response.observation_id=f.observation_id
+                            if map_delay and f.observation_id==1:
+                                if 'rejected' not in state:
+                                    state['rejected']=f
+                                    response.reason='waiting for fresh RGB-D occupancy'
+                                    return response
+                                self.assertTrue(pauses[-1])
+                                self.assertEqual(state['rejected'].depth.header.stamp,f.depth.header.stamp)
+                                self.assertEqual(state['rejected'].detections.confidence_scores,f.detections.confidence_scores)
+                            observations.append(f)
                             response.accepted=True;response.reason='applied'
                             assoc.publish(DetectionAssociation(episode_token=f.episode_token,observation_id=f.observation_id,
                                 candidate_ids=[1],reasons=['assigned'],bounds=[1.5,-.5,2.5,.5]))
@@ -189,7 +206,7 @@ class PhysicalObjectNavROS(unittest.TestCase):
                             value=json.loads(msg.data);requests.append(value)
                             refused.publish(String(data=json.dumps(value|dict(status='failed',stopped=True))))
                         node.create_subscription(String,PREFIX+'action_request',first_request,10)
-                    child=subprocess.Popen([sys.executable,'-c',child_code,str(output)]+([] if real and not initial_motion else ['--navigate'])+(['--continuous','--require-stable-approach'] if continuous else []),
+                    child=subprocess.Popen([sys.executable,'-c',child_code,str(output)]+([] if real and not initial_motion else ['--navigate'])+(['--continuous','--require-stable-approach'] if continuous else [])+(['--require-dynamic-depth'] if map_delay else []),
                         cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
                     deadline=time.monotonic()+40
                     while child.poll() is None and time.monotonic()<deadline:
@@ -221,6 +238,10 @@ class PhysicalObjectNavROS(unittest.TestCase):
                     self.assertFalse(result['step_budget_fallback'])
                     self.assertTrue(readiness)
                     if continuous:
+                        if map_delay:
+                            self.assertEqual(json.loads((output/'observation-000001.json').read_text())['map_retries'],1)
+                            self.assertEqual(sum(f.observation_id==1 for f in observations),1)
+                            self.assertFalse(pauses[-1])
                         self.assertGreater(len(heartbeats),10)
                         self.assertGreaterEqual(len(observations),2)
                         self.assertGreater(observations[-1].robot_pose.pose.pose.position.x,.2)

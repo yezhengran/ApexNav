@@ -94,6 +94,31 @@ def localization_ready(status, capture_ns, now_ns):
         and abs(capture_ns-status['stamp_ns']) <= 250_000_000)
 
 
+def apply_observation(request, send, wait_for_map=None):
+    """Only a matching, explicitly uncommitted RGB-D observation can be resubmitted."""
+    packet = request.observation
+    expected = packet.episode_token, packet.observation_id
+    response = send(request, 10.)
+    deadline = time.monotonic()+1.
+    retries = 0
+    while True:
+        if (response.episode_token, response.observation_id) != expected:
+            raise RuntimeError('Observation response token or sequence mismatch')
+        if response.accepted:
+            return retries
+        if wait_for_map is None or response.reason != 'waiting for fresh RGB-D occupancy':
+            raise RuntimeError('Rejected observation: '+response.reason)
+        remaining = deadline-time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('RGB-D occupancy did not recover within 1 s')
+        wait_for_map(remaining)
+        remaining = deadline-time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('RGB-D occupancy did not recover within 1 s')
+        retries += 1
+        response = send(request, remaining)
+
+
 def run(args):
     import numpy as np
     import rclpy
@@ -304,7 +329,7 @@ def run(args):
             if not math.isfinite(scene_score): raise ValueError('Invalid ITM')
             return captured, masks, scores, labels, scene_score
 
-        def observe(self, step, action=None, after_ns=0, prepared=None):
+        def observe(self, step, action=None, after_ns=0, prepared=None, paused=False):
             captured, masks, scores, labels, scene_score = prepared or self.infer(self.capture(after_ns))
             frame, stamp, camera, base = captured
             result = view.observe_frame(frame, masks, scores, labels, step, action)
@@ -328,24 +353,46 @@ def run(args):
                 itm_score=scene_score, confidence_threshold=policy['threshold'], depth=image,
                 camera_pose=camera_pose, robot_pose=robot_pose, detections=detections)
             if not self.apply.wait_for_service(timeout_sec=5.): raise RuntimeError('Missing observation barrier')
-            future = self.apply.call_async(ApplyObservation.Request(observation=packet))
-            self.wait(future.done)
-            response = future.result()
-            if not response.accepted or (response.episode_token, response.observation_id) != (token, step):
-                raise RuntimeError('Rejected observation: '+response.reason)
+
+            def send(request, timeout):
+                future = self.apply.call_async(request)
+                self.wait(future.done, timeout)
+                return future.result()
+
+            def wait_for_map(timeout):
+                # Before step 0 is committed the executor has not opened CAN.
+                # Later, require the planner's fresh-map pause AND stopped feedback.
+                if step:
+                    since = self.get_clock().now().nanoseconds
+                    self.pause.publish(Bool(data=True))
+                    self.wait_stopped(timeout, checkpoint_since=since)
+                else:
+                    until = time.monotonic()+.05
+                    self.wait(lambda: time.monotonic() >= until, timeout)
+                if not 0 <= time.time()-frame.stamp <= 30.:
+                    raise RuntimeError('Expired perception while waiting for RGB-D occupancy')
+
+            retries = apply_observation(ApplyObservation.Request(observation=packet), send,
+                wait_for_map if args.continuous and args.require_dynamic_depth else None)
             self.wait(lambda: view.last_association == step)
             (args.output/f'observation-{step:06d}.json').write_text(json.dumps(dict(
                 task_token=token, observation_id=step, capture_stamp=frame.stamp,
-                base_pose=frame.base_pose.tolist(), detector_scores=scores,
+                base_pose=frame.base_pose.tolist(), detector_scores=scores, map_retries=retries,
                 candidate_ids=[e['candidate'] for e in view.latest_rows]), indent=2)+'\n')
             if result is not None:
                 self.inspection_request([]); self.submit(result)
+            if retries and step and not paused:
+                self.pause.publish(Bool(data=False))
 
-        def wait_stopped(self, timeout=4.):
+        def wait_stopped(self, timeout=4., checkpoint_since=None):
             def stopped():
                 route, status = self.continuous_route, self.continuous_status
                 if route is None or status is None: return False
                 stamp = Time.from_msg(status.header.stamp).nanoseconds
+                if checkpoint_since is not None:
+                    if (route.reason != 'perception_checkpoint' or stamp <= checkpoint_since
+                            or Time.from_msg(route.header.stamp).nanoseconds <= checkpoint_since):
+                        return False
                 return (route.episode_token == status.episode_token == token and route.mode == 0
                     and route.route_id == status.route_id and status.stopped
                     and 0 <= self.get_clock().now().nanoseconds-stamp <= 300_000_000)
@@ -389,7 +436,7 @@ def run(args):
                     if paused:
                         self.pause.publish(Bool(data=True)); self.wait_stopped()
                     step += 1
-                    self.observe(step, prepared=prepared)
+                    self.observe(step, prepared=prepared, paused=paused)
                     if paused: self.pause.publish(Bool(data=False))
                 elif time.monotonic()-slot.started > 30.:
                     raise RuntimeError('Local inference timed out during navigation')
