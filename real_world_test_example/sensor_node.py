@@ -24,8 +24,12 @@ def arguments(argv=None):
     parser.add_argument('--odometry-source', choices=('environment', 'can-diagnostic'), default='environment')
     parser.add_argument('--environment-pose', type=Path)
     parser.add_argument('--camera-only', action='store_true',
-        help='Object images only; an independent lidar bridge owns odometry and localization status')
+        help='An independent lidar bridge owns odometry and localization status')
+    parser.add_argument('--publish-map-depth', action='store_true',
+        help='Also send rectified map depth and the exposure-time optical pose in camera-only mode')
     args = parser.parse_args(argv)
+    if args.publish_map_depth and not args.camera_only:
+        parser.error('--publish-map-depth is an option for --camera-only')
     if args.camera_only and args.odometry_source != 'environment':
         parser.error('--camera-only requires environmental pose for object projection')
     url = urlsplit(args.camera_url)
@@ -88,8 +92,9 @@ def run(args):
             self.info = self.create_publisher(CameraInfo, '/camera/camera/color/camera_info', qos_profile_sensor_data)
             self.odom = self.create_publisher(Odometry,
                 '/localization/odom' if environmental else '/diagnostics/chassis/odom', 10) if not args.camera_only else None
-            self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10) if not args.camera_only else None
-            self.sensor_pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10) if not args.camera_only else None
+            mapping = not args.camera_only or args.publish_map_depth
+            self.map_depth = self.create_publisher(Image, '/real_world/normalized_depth', 10) if mapping else None
+            self.sensor_pose = self.create_publisher(Odometry, '/real_world/sensor_pose', 10) if mapping else None
             self.stop = self.create_publisher(Empty, '/traj_server/stop', 10)
             self.status = self.create_publisher(String, '/real_world/sensor_status',
                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -106,6 +111,7 @@ def run(args):
             self.frames, self.odom_samples, self.failure = 0, 0, None
             self.session, self.last_frame, self.last_odom, self.last_stamp = None, -1, 0., 0.
             self.pending_frame = None
+            self.map_calibration = None
             self.last_camera = self.started
             self.max_age, self.max_skew = 0., 0.
             self.pose_wait = PoseBacklogWait()
@@ -175,6 +181,11 @@ def run(args):
                 if self.session is not None and self.session!=frame['session_id']:
                     raise ValueError('Camera session changed; restart mapper and sensors')
                 self.session = frame['session_id']
+                if args.publish_map_depth:
+                    calibration = (frame['depth'].shape, tuple(frame['intrinsic'].flat), tuple(frame['distortion']))
+                    if self.map_calibration is not None and calibration != self.map_calibration:
+                        raise ValueError('Camera calibration changed during RGB-D mapping')
+                    self.map_calibration = calibration
                 if frame['frame_number']<=self.last_frame:
                     if time.monotonic()-self.last_camera > (2. if args.camera_only else .5):
                         raise ValueError('Camera stopped advancing')
@@ -224,7 +235,7 @@ def run(args):
                 camera.header.stamp, camera.header.frame_id = depth_msg.header.stamp, 'world'
                 camera.child_frame_id = rgb_msg.header.frame_id
                 pose(camera.pose.pose, translation, quaternion)
-                if environmental and not args.camera_only:
+                if environmental and self.map_depth is not None:
                     self.sensor_pose.publish(camera); self.map_depth.publish(mapped)
                 self.last_frame, self.last_stamp = frame['frame_number'], frame['stamp']
                 self.pending_frame = None
@@ -290,7 +301,7 @@ def main(argv=None):
     args = arguments(argv)
     if not args.run:
         print(json.dumps(dict(mode='preview', starts_motion=False, opens_can=False,
-            pose_source=args.odometry_source, camera_only=args.camera_only,
+            pose_source=args.odometry_source, camera_only=args.camera_only, publish_map_depth=args.publish_map_depth,
             needs='schema-v2 RGB-D preview + camera mount + fresh environmental pose history')))
         return 0
     return run(args)

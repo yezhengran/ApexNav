@@ -446,3 +446,19 @@ ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest \
   tests.integration.test_continuous_navigation.ContinuousNavigationROS.test_real_shared_fsm_accepts_moving_observation_without_rewinding_laser_pose \
   tests.integration.test_physical_objectnav tests.integration.test_lidar_mapping_node -v
 ```
+
+2026-12-17 [雷达主定位、视觉增量辅助及独立深度地图](../docs/experiments/2026-12-17-tracer-rgbd-assist.zh-CN.md)。
+在容器内加载 Jazzy 与 `outputs/build/tracer-rgbd-assist-20261217/install/setup.bash` 后运行。
+集成测试使用隔离域和合成输入，无需真实设备。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+/opt/apexnav_venv/bin/python tests/run.py unit
+ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest \
+  tests.integration.test_rgbd_mapping \
+  tests.integration.test_real_sensors.TestRealSensors.test_camera_map_publishes_depth_and_pose_but_no_odometry \
+  tests.integration.test_front150_mapping tests.integration.test_continuous_navigation \
+  tests.integration.test_lidar_mapping_node tests.integration.test_physical_objectnav \
+  tests.integration.test_real_sensors.TestRealSensors.test_camera_only_has_no_occupancy_odometry_or_localization_publisher \
+  tests.integration.test_observation_barrier -v
+```

@@ -76,6 +76,7 @@ public:
   // Map processing functions
   void updateESDFMap();
   bool applyObservation(const plan_env::msg::NavigationObservation& observation);
+  bool streamsOccupancy() const;
   bool usesLaserOccupancy() const;
   bool observationReady() const;
 

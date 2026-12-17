@@ -32,7 +32,8 @@ URG_SOURCE = Path(__file__).with_name('urg_capture.c')
 class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
-                 max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None):
+                 max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None,
+                 assist_mount=None):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
@@ -54,6 +55,13 @@ class ProbeSensors:
         self.base_converter = None
         self.scan_profile = scan_profile
         self.laser_mount = None
+        self.camera_motion = self.pose_assist = self.latest_motion = None
+        if assist_mount is not None:
+            if scan_profile != 'front150':
+                raise ValueError('RGB-D assistance requires front150 tracking')
+            from .rgbd_assist import CameraMotion, SparsePoseAssist
+            self.camera_motion = CameraMotion(assist_mount)
+            self.pose_assist = SparsePoseAssist()
         if self.revolution or scan_profile != 'full':
             from .environment_pose import BasePose
             mount = json.loads((Path(__file__).parent/'config/tracer_mini_laser_estimated.json').read_text())
@@ -94,6 +102,7 @@ class ProbeSensors:
         last_good = time.monotonic()
         try:
             while not self.quit_camera.is_set() and time.monotonic()-self.started < self.camera_seconds:
+                processing_start = None
                 if self.camera.poll() is not None:
                     raise RuntimeError('Camera process exited')
                 try:
@@ -129,7 +138,15 @@ class ProbeSensors:
                     with self.lock:
                         self.frames.append(record)
                         self.latest_frame = record
-                self.quit_camera.wait(.2)
+                    if self.camera_motion is not None:
+                        # Work off the laser thread. Never queue images or block
+                        # publication of a new tracked scan on a PnP solve.
+                        processing_start = time.monotonic()
+                        motion = self.camera_motion.update(frame)
+                        with self.lock:
+                            self.latest_motion = motion
+                elapsed = time.monotonic()-processing_start if processing_start is not None else 0.
+                self.quit_camera.wait(max(0., .2-elapsed))
         except Exception as exc:
             with self.lock: self.camera_error = type(exc).__name__+': '+str(exc)
 
@@ -200,6 +217,10 @@ class ProbeSensors:
                                 if self.base_converter is not None and row_is_scan(line):
                                     converted = self.base_converter.convert(stream.records[-1])
                                     converted['scan_profile'] = self.scan_profile
+                                    if self.pose_assist is not None:
+                                        with self.lock:
+                                            motion = self.latest_motion
+                                        converted = self.pose_assist.update(converted, motion)
                                     self.base_poses.append(converted)
                                     # Only a successfully tracked, timestamp-checked scan
                                     # is exposed to the independent collision consumer.
@@ -305,6 +326,8 @@ class ProbeSensors:
                     allow_resolution_fallback=self.allow_resolution_fallback,
                     max_keyframe_scans=self.max_keyframe_scans,
                     scan_profile=self.scan_profile,
+                    rgbd_assist_enabled=self.pose_assist is not None,
+                    rgbd_corrections=sum(bool(p.get('rgbd_assist')) for p in self.base_poses),
                     registration_profile=self.registration_profile,
                     errors=errors, camera_frames=len(frames), laser_poses=len(poses), laser_summary=summary,
                     laser_sha256=hashlib.sha256(self.raw).hexdigest(), cloud_api_calls=0)

@@ -97,8 +97,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   /* Initialize main modules */
   expl_manager_.reset(new ExplorationManager);
   expl_manager_->initialize(node_);
-  if (continuous_ && !expl_manager_->sdf_map_->usesLaserOccupancy())
-    throw std::invalid_argument("Continuous physical mode requires front150 laser occupancy");
+  if (continuous_ && !expl_manager_->sdf_map_->streamsOccupancy())
+    throw std::invalid_argument("Continuous physical mode requires streaming occupancy");
   expl_manager_->object_map2d_->stop_review_gating_ = review_stop_;
   expl_manager_->object_map2d_->fused_review_gating_ = review_fused_;
   expl_manager_->object_map2d_->confidence_review_ = review_confidence_;
@@ -139,14 +139,16 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
           return;
         }
         if (!expl_manager_->sdf_map_->observationReady()) {
-          response->reason = "waiting for fresh laser occupancy";
+          response->reason = expl_manager_->sdf_map_->usesLaserOccupancy() ?
+              "waiting for fresh laser occupancy" : "waiting for fresh RGB-D occupancy";
           return;
         }
         auto threshold = std::make_shared<std_msgs::msg::Float64>();
         threshold->data = frame.confidence_threshold;
         confidenceThresholdCallback(threshold);
         if (!expl_manager_->sdf_map_->applyObservation(frame)) {
-          response->reason = "waiting for fresh laser occupancy";
+          response->reason = expl_manager_->sdf_map_->usesLaserOccupancy() ?
+              "waiting for fresh laser occupancy" : "waiting for fresh RGB-D occupancy";
           return;
         }
         // A rejected observation must not advance INIT via have_odom_.
@@ -421,7 +423,8 @@ void ExplorationFSM::continuousTick()
   const auto age = node_->get_clock()->now().nanoseconds()-continuous_odom_ns_;
   if (!continuous_odom_ns_ || age < 0 || age > 250000000 ||
       !expl_manager_->sdf_map_->observationReady()) {
-    continuousHold("waiting_for_fresh_laser"); continuousPublish(); return;
+    continuousHold(!continuous_odom_ns_ || age < 0 || age > 250000000 ?
+        "waiting_for_fresh_laser" : "waiting_for_fresh_occupancy"); continuousPublish(); return;
   }
   if (continuous_paused_) { continuousHold("perception_checkpoint"); continuousPublish(); return; }
   if (state_ == ROS_STATE::INIT) {

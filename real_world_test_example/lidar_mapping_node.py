@@ -1,7 +1,7 @@
-"""Publish matched front-150 scans, laser-only odometry and TF to ROS.
+"""Publish matched front-150 scans, laser-primary odometry and TF to ROS.
 
-Reads an existing finite capture; never opens a device or sends CAN. RGB-D is
-not a dependency of occupancy or localization. Receipt timing remains estimated.
+Reads an existing finite capture; never opens a device or sends CAN. Optional
+body-motion corrections are upstream. Receipt timing remains estimated.
 """
 import argparse
 import json
@@ -133,6 +133,8 @@ def run(args):
             tf.sendTransform([t, lt])
             pose_pub.publish(lp); scan_pub.publish(scan)
             status_pub.publish(String(data=json.dumps(dict(state='tracking', source='lidar', stamp_ns=ns,
+                localization_mode=g['pose'].get('localization_mode', 'lidar'),
+                rgbd_corrected=bool(g['pose'].get('rgbd_assist')),
                 scan_profile='front150', time_is_synchronized=False, time_uncertainty_s=.1))))
             count += 1
     except KeyboardInterrupt:

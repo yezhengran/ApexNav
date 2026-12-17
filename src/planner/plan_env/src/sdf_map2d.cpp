@@ -25,6 +25,7 @@ bool SDFMap2D::applyObservation(const plan_env::msg::NavigationObservation& obse
   return map_ros_->applyObservation(observation);
 }
 
+bool SDFMap2D::streamsOccupancy() const { return map_ros_->streamsOccupancy(); }
 bool SDFMap2D::usesLaserOccupancy() const { return map_ros_->usesLaserOccupancy(); }
 bool SDFMap2D::observationReady() const { return map_ros_->observationReady(); }
 

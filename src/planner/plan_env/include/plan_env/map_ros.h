@@ -2,6 +2,7 @@
 #define _MAP_ROS_H
 
 // ROS2 core and message handling
+#include <map>
 #include <rclcpp/rclcpp.hpp>
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -67,9 +68,14 @@ public:
   void init();
   bool applyObservation(const plan_env::msg::NavigationObservation& observation);
   bool usesLaserOccupancy() const { return laser_occupancy_; }
+  bool streamsOccupancy() const { return laser_occupancy_ || rgbd_occupancy_; }
   bool observationReady() const;
 
 private:
+  void rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img,
+      const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
+  bool projectDepth(const sensor_msgs::msg::Image::ConstSharedPtr& img,
+      const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
   void laserPoseCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr& scan,
       const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
   // ROS2 callback functions
@@ -127,8 +133,14 @@ private:
   std::shared_ptr<message_filters::Subscriber<sensor_msgs::msg::LaserScan>> laser_sub_;
   std::shared_ptr<message_filters::Subscriber<nav_msgs::msg::Odometry>> laser_pose_sub_;
   std::shared_ptr<message_filters::Synchronizer<SyncPolicyLaserPose>> sync_laser_pose_;
+  using SyncPolicyRgbdPose = message_filters::sync_policies::ExactTime<
+      sensor_msgs::msg::Image, nav_msgs::msg::Odometry>;
+  std::shared_ptr<message_filters::Synchronizer<SyncPolicyRgbdPose>> sync_rgbd_pose_;
+  bool rgbd_occupancy_ = false;
+  // Delayed ITM scores belong to the cells visible at exposure time.
+  std::map<int64_t, std::vector<Eigen::Vector2i>> rgbd_free_grids_;
   bool laser_occupancy_ = false;
-  int64_t last_laser_stamp_ns_ = 0;
+  int64_t last_map_stamp_ns_ = 0;
   std::vector<Eigen::Vector2i> laser_free_grids_;
   int64_t last_grid_stamp_ns_ = 0;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_, inflated_grid_pub_;

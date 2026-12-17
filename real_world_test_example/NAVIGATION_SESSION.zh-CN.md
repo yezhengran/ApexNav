@@ -1,12 +1,46 @@
 # 一次完整实机目标导航
 
-`navigation_session`直接运行已有`objectnav_node --navigate`与共享Q8-C2状态机，
-不是静止检查或旧目标坐标的直线靠近。前方150°雷达负责地图/定位/动作完成，
-RGB-D用于目标检测、深度与复查。保持原融合、条件Qwen、Top5和主动再观测；
-实机无400步后退化规则，失败不自动重启。
+`navigation_session`运行已有的 `objectnav_node --navigate` 与共享 Q8-C2 状态机。
+保留原融合、条件 Qwen、Top5 和主动再观测。实机取消 400 步后退化规则，失败不自动重启。
+
+## 雷达主定位、视觉辅助和规划地图
+
+两个开关可独立使用。以下命令只打印计划，不启动设备。
+
+```bash
+/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-assist --occupancy-source rgbd
+```
+
+| 选项 | 对导航的影响 |
+| --- | --- |
+| 默认 | 前方 150° 雷达定位和建图，RGB-D 找物 |
+| `--rgbd-assist` | 雷达点少时，加入 RGB-D 相邻帧测得的车身运动增量 |
+| `--occupancy-source rgbd` | 规划、前沿搜索和地图导出使用相机深度，近场碰撞检查仍读取雷达 |
+| `--occupancy-source laser_front150` | 使用原雷达规划地图，可以同时启用视觉辅助 |
+
+**数据只从定位流向地图。** 雷达扫描面约高 25 cm，相机约高 76 cm。雷达配准只读取
+前方扫描与雷达关键帧，不读取相机点云、RGB-D 占据栅格或修正后的轨迹。
+相机独立用 ORB、双向 PnP 与深度一致性检查估计运动，再按安装外参换算到车身中心。
+时间对齐仅在真实雷达位姿之间插值。两种传感器的安装偏移分别处理，不匹配不同高度的轮廓。
+
+视觉辅助只修正已通过雷达质量检查的车身位姿。曝光间隔内有五束表面点少于 48 个的
+扫描，且平移差不超过 3 cm、角差不超过 1.5° 时，采用 30% 的视觉增量差。
+单次修正限 4 mm 和 0.2°，相对原雷达轨迹的总偏移限 4 cm 和 2°。
+视觉匹配失败、重复、过期或不一致时，继续使用雷达增量。雷达失效时仍停止运动。
+`sensors/laser-poses.json` 保存原雷达结果，`sensors/base-poses.json` 在辅助模式下同时记录
+`lidar_xy_yaw`、`rgbd_assist` 和供里程、规划、控制、录像轨迹共用的车身位姿。
+
+选择 RGB-D 地图时，相机桥额外发布同一曝光时刻的校正深度和相机光学位姿。
+雷达桥仍独占车身里程和定位状态。实机 `rgbd` 模式复用原深度投影、高度过滤、
+二维射线更新、膨胀和 ESDF，随新帧更新。语义推理完成后按原曝光时间更新价值图，
+同一深度不重复写入。无效深度不清空栅格，连续 0.5 秒没有有效地图更新时等待。
+规划图和膨胀图仍保存在 `maps/`。原 `depth` 逐观测模式继续供仿真和旧接口使用。
+见[第 005 轮回放及限制](../docs/experiments/2026-12-17-tracer-rgbd-assist.zh-CN.md)。
+
+## 配准与运行界限
 
 2026-12-11按用户要求，整轮入口默认`--tolerance-profile navigation`：
-动作完成/纠偏/发布指标使用前方150°雷达，RGB-D只用于找物。
+动作完成、纠偏和发布指标使用同一份以雷达为主的车身位姿。
 兼容模式`--control-mode discrete`下，25cm前进的终点允许20–30cm、横向偏差最多8cm、终点朝向偏差最多8°；
 18°转向终点允许14–22°、轮轴中点偏移最多12cm。运行中仍瞄准25cm和18°，
 实际结果如实写入回执，不把容差范围内的结果改成理想值。
@@ -30,7 +64,7 @@ RGB-D用于目标检测、深度与复查。保持原融合、条件Qwen、Top5�
 ## 连续控制（整轮默认）
 
 `--control-mode continuous`启用同一Q8-C2 FSM的连续分支；`discrete`保留原18°/25cm动作。
-这不是旧`ExplorationFSM_traj`的简化目标逻辑。雷达约10Hz持续定位/占据建图，
+雷达约10Hz持续定位，占据地图随所选传感器更新，
 同一前沿/候选/环带规划器每0.5秒重规划，发布10Hz路线心跳；独立CAN执行器50Hz
 按当前雷达位姿跟随完整A*折线，0.3m前视、限加速度，路线更新不强制停车。
 默认按雷达累计角度连续左转补图。连续实机规划器默认启用 `prefer_confirmed_target`。
@@ -67,7 +101,7 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
 笔记本支架可能扫到的障碍；执行器仍用矩形完整外廓逐条检查，而非以规划成功代替检查。
 
 累计行程/绝对转角仅计实际非零命令期间及停车后0.5秒，排除长时间静止定位抖动；
-仍完全来自雷达。`continuous-metrics.json`另存未过滤的原始位姿累计量和命令积分，
+使用发布的车身位姿。`continuous-metrics.json`另存未过滤的原始位姿累计量和命令积分，
 便于区分抖动与任务运动，不将这些测量值写成理想值。
 
 ## 固定有限预算
@@ -86,14 +120,14 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
 以主机普通账号运行；容器`apexnav-jazzy-egl`使用现有host网络。
 `--output`、安装参数、账本、overlay都必须位于同一仓库bind mount，输出目录不能已存在。
 预先构建`urg_capture_navigation`及其源码/二进制SHA清单，不在启动时临时改代码。
-当前C++独立overlay为`outputs/build/tracer-plant-priority-20261217/install/setup.bash`，
-继承`tracer-continuous-clearance-20261211`及其下层构建。
+当前 C++ 独立 overlay 为 `outputs/build/tracer-rgbd-assist-20261217/install/setup.bash`，
+继承 `tracer-plant-priority-20261217` 及其下层构建。下面示例保留默认雷达配置。
 
 ```bash
 /usr/bin/python3 -m real_world_test_example.navigation_session --execute --cloud-review \
   --output <新的任务目录> --calibration <相机外参.json> \
   --laser-self-mask <支架掩膜.json> --budget-ledger <原任务账本.json> \
-  --overlay outputs/build/tracer-plant-priority-20261217/install/setup.bash \
+  --overlay outputs/build/tracer-rgbd-assist-20261217/install/setup.bash \
   --ffmpeg /home/yezhengran/miniconda3/envs/unigoal/bin/ffmpeg
 ```
 

@@ -52,7 +52,8 @@ environment_pose.EnvironmentReceiver=Receiver
 raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
     '--environment-pose','synthetic-pose.json',
     '--allow-diagnostic-calibration','--camera-url',sys.argv[2],
-    '--output',sys.argv[3],'--seconds','4']+(['--camera-only'] if sys.argv[4].startswith('camera-only') else [])))
+    '--output',sys.argv[3],'--seconds','4']+(['--camera-only'] if sys.argv[4].startswith('camera-only') else [])
+    +(['--publish-map-depth'] if sys.argv[4]=='camera-only-map' else [])))
 '''
 
 
@@ -117,7 +118,7 @@ class TestRealSensors(unittest.TestCase):
                     while time.monotonic()<drain: rclpy.spin_once(node, timeout_sec=.02)
                     summary = json.loads((root/'run/summary.json').read_text())
                     log.seek(0); detail = log.read()[-4000:]
-                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase', 'rgbd','camera-only','camera-only-gap','camera-only-laser') else 1, detail)
+                    self.assertEqual(child.returncode, 0 if fault in ('none', 'phase', 'rgbd','camera-only','camera-only-gap','camera-only-laser','camera-only-map') else 1, detail)
                     self.assertFalse(summary['starts_motion'])
                     self.assertFalse(motion_topics)
                     if fault=='startup':
@@ -142,10 +143,12 @@ class TestRealSensors(unittest.TestCase):
                             self.assertLess(max(r['camera_age_s'] for r in records),.5)
                         self.assertGreater(len(observed['rgb']),3);self.assertGreater(len(observed['depth']),3)
                         self.assertFalse(statuses)
-                        for name in ('map','pose','odom'):self.assertFalse(observed[name],name)
+                        self.assertFalse(observed['odom'])
                         self.assertEqual(summary['odometry_samples'],0)
-                        return
-                    if fault in ('none', 'phase', 'rgbd'): self.assertIsNone(summary['error'])
+                        if fault!='camera-only-map':
+                            for name in ('map','pose'):self.assertFalse(observed[name],name)
+                            return
+                    if fault in ('none', 'phase', 'rgbd', 'camera-only-map'): self.assertIsNone(summary['error'])
                     elif fault=='session': self.assertIn('Camera session changed', summary['error'])
                     elif fault=='phase-stall':
                         self.assertIn('expired while waiting for pose', summary['error'])
@@ -189,6 +192,7 @@ class TestRealSensors(unittest.TestCase):
     def test_camera_only_transient_stale_pair_is_dropped_then_resumes(self): self.check_stream('camera-only-gap')
     def test_camera_only_persistent_gap_still_stops(self): self.check_stream('camera-only-expired')
     def test_camera_only_has_no_occupancy_odometry_or_localization_publisher(self): self.check_stream('camera-only')
+    def test_camera_map_publishes_depth_and_pose_but_no_odometry(self): self.check_stream('camera-only-map')
     def test_camera_only_laser_delay_skips_old_projection_then_resumes(self):self.check_stream('camera-only-laser')
     def test_camera_only_laser_loss_still_stops(self):self.check_stream('camera-only-laser-expired')
 

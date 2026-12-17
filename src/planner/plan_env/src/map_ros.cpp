@@ -109,14 +109,19 @@ void MapROS::init()
   if (!node_->has_parameter("map_ros/occupancy_source"))
     node_->declare_parameter("map_ros/occupancy_source", "depth");
   const auto source = node_->get_parameter("map_ros/occupancy_source").as_string();
-  if (source != "depth" && source != "laser_front150")
+  if (source != "depth" && source != "laser_front150" && source != "rgbd")
     throw std::invalid_argument("Unknown occupancy source");
   laser_occupancy_ = source == "laser_front150";
-  if (laser_occupancy_ && !is_real_world)
-    throw std::invalid_argument("Front laser occupancy is a physical-only profile");
+  rgbd_occupancy_ = source == "rgbd";
+  if (streamsOccupancy() && !is_real_world)
+    throw std::invalid_argument("Streaming occupancy is a physical-only profile");
+  if (rgbd_occupancy_ && (skip_pixel_ < 1 || depth_filter_margin_ < 0 ||
+      !std::isfinite(cx_) || !std::isfinite(cy_) || !std::isfinite(fx_) || !std::isfinite(fy_) ||
+      fx_ <= 0 || fy_ <= 0))
+    throw std::invalid_argument("Invalid RGB-D projection parameters");
   if (!node_->has_parameter("map_ros/publish_occupancy_grid"))
     node_->declare_parameter("map_ros/publish_occupancy_grid", false);
-  if (laser_occupancy_ && node_->get_parameter("map_ros/publish_occupancy_grid").as_bool()) {
+  if (streamsOccupancy() && node_->get_parameter("map_ros/publish_occupancy_grid").as_bool()) {
     // Optional, read-only export. Baseline simulation and mapping updates are unchanged.
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     grid_pub_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>(
@@ -204,6 +209,18 @@ void MapROS::init()
   // subscriptions remain exactly as before when navigation.step_sync is off.
   const bool step_sync = node_->has_parameter("navigation.step_sync") &&
       node_->get_parameter("navigation.step_sync").as_bool();
+  if (rgbd_occupancy_) {
+    if (!step_sync)
+      throw std::invalid_argument("RGB-D streaming needs the physical observation service");
+    depth_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>(
+        node_, "/map_ros/depth", rmw_qos_profile_default);
+    pose_sub_ = std::make_shared<message_filters::Subscriber<nav_msgs::msg::Odometry>>(
+        node_, "/map_ros/pose", rmw_qos_profile_default);
+    sync_rgbd_pose_ = std::make_shared<message_filters::Synchronizer<SyncPolicyRgbdPose>>(
+        SyncPolicyRgbdPose(5), *depth_sub_, *pose_sub_);
+    sync_rgbd_pose_->registerCallback(std::bind(&MapROS::rgbdPoseCallback, this,
+        std::placeholders::_1, std::placeholders::_2));
+  }
   if (!step_sync) {
     detected_object_cloud_sub_ = node_->create_subscription<plan_env::msg::MultipleMasksWithConfidence>(
         "/detector/clouds_with_scores", 10,
@@ -247,12 +264,12 @@ void MapROS::visCallback()
 
 void MapROS::publishOccupancyGrids()
 {
-  if (!grid_pub_ || last_laser_stamp_ns_ <= last_grid_stamp_ns_)
+  if (!grid_pub_ || last_map_stamp_ns_ <= last_grid_stamp_ns_)
     return;
   nav_msgs::msg::OccupancyGrid grid;
   grid.header.frame_id = frame_id_;
-  // Preserve the contributing scan time: a stopped mapper must not look fresh.
-  grid.header.stamp = rclcpp::Time(last_laser_stamp_ns_);
+  // Preserve the source measurement time even if the mapper has stopped.
+  grid.header.stamp = rclcpp::Time(last_map_stamp_ns_);
   grid.info.map_load_time = map_start_time_;
   grid.info.resolution = map_->mp_->resolution_;
   grid.info.width = map_->mp_->map_voxel_num_.x();
@@ -274,7 +291,7 @@ void MapROS::publishOccupancyGrids()
     }
   grid_pub_->publish(grid);
   inflated_grid_pub_->publish(inflated);
-  last_grid_stamp_ns_ = last_laser_stamp_ns_;
+  last_grid_stamp_ns_ = last_map_stamp_ns_;
 }
 
 void MapROS::itmScoreCallback(const std_msgs::msg::Float64::SharedPtr msg)
@@ -455,9 +472,9 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
 
 bool MapROS::observationReady() const
 {
-  if (laser_occupancy_) {
-    const auto age = node_->get_clock()->now().nanoseconds() - last_laser_stamp_ns_;
-    if (!last_laser_stamp_ns_ || age < 0 || age > 500000000) return false;
+  if (streamsOccupancy()) {
+    const auto age = node_->get_clock()->now().nanoseconds() - last_map_stamp_ns_;
+    if (!last_map_stamp_ns_ || age < 0 || age > 500000000) return false;
   }
   return true;
 }
@@ -491,7 +508,7 @@ void MapROS::laserPoseCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr
   const auto& q = pose->pose.pose.orientation;
   if (scan->header.frame_id != "laser_front" || pose->header.frame_id != "world" ||
       pose->child_frame_id != "laser_front" || scan->header.stamp != pose->header.stamp ||
-      stamp <= last_laser_stamp_ns_ || age < 0 || age > 250000000 || scan->ranges.size() != 682 ||
+      stamp <= last_map_stamp_ns_ || age < 0 || age > 250000000 || scan->ranges.size() != 682 ||
       !std::isfinite(scan->angle_min) || !std::isfinite(scan->angle_increment) ||
       std::abs(scan->angle_increment-2*M_PI/1024) > 1e-6 ||
       !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
@@ -516,7 +533,7 @@ void MapROS::laserPoseCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr
     map_->clearAndInflateLocalMap(); esdf_need_update_=true; local_updated_=false;
   }
   updateESDFCallback();
-  last_laser_stamp_ns_=stamp;
+  last_map_stamp_ns_=stamp;
 }
 
 void MapROS::updateESDFCallback()
@@ -532,7 +549,38 @@ void MapROS::updateESDFCallback()
       "[Calculating Time] ESDF Map process time = %.3f s", esdf_time);
 }
 
-void MapROS::depthPoseCallback(
+void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img,
+    const nav_msgs::msg::Odometry::ConstSharedPtr& pose)
+{
+  const auto stamp = rclcpp::Time(img->header.stamp).nanoseconds();
+  const auto age = node_->get_clock()->now().nanoseconds() - stamp;
+  const auto& p = pose->pose.pose.position;
+  const auto& q = pose->pose.pose.orientation;
+  const double norm2 = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+  if (img->header.frame_id != "camera_color_optical_frame" || pose->header.frame_id != "world" ||
+      pose->child_frame_id != img->header.frame_id || img->header.stamp != pose->header.stamp ||
+      stamp <= last_map_stamp_ns_ || age < 0 || age > 500000000 ||
+      img->encoding != "16UC1" || img->width > 1920 || img->height > 1080 ||
+      img->width <= 2ULL*depth_filter_margin_ || img->height <= 2ULL*depth_filter_margin_ ||
+      img->step != img->width*2 || img->data.size() != img->step*img->height ||
+      !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+      !std::isfinite(norm2) || std::abs(norm2-1) > 1e-4) return;
+  if (!projectDepth(img, pose) || !proj_points_cnt_) return;
+  filterPointCloudToXY();
+  if (filtered_depth_cloud2d_->empty()) return;
+  map_->inputDepthCloud2D(filtered_depth_cloud2d_, camera_pos_, rgbd_free_grids_[stamp]);
+  // Cover the 30 s inference deadline at the camera bridge's 10 Hz maximum.
+  while (rgbd_free_grids_.size() > 320) rgbd_free_grids_.erase(rgbd_free_grids_.begin());
+  if (local_updated_) {
+    map_->clearAndInflateLocalMap();
+    esdf_need_update_ = true;
+    local_updated_ = false;
+  }
+  updateESDFCallback();
+  last_map_stamp_ns_ = stamp;
+}
+
+bool MapROS::projectDepth(
     const sensor_msgs::msg::Image::ConstSharedPtr& img,
     const nav_msgs::msg::Odometry::ConstSharedPtr& pose)
 {
@@ -543,15 +591,10 @@ void MapROS::depthPoseCallback(
   camera_q_ = Eigen::Quaterniond(pose->pose.pose.orientation.w, pose->pose.pose.orientation.x,
       pose->pose.pose.orientation.y, pose->pose.pose.orientation.z);
 
-  // Calculate camera yaw angle for value map updates
-  const bool physical = node_->has_parameter("is_real_world") &&
-      node_->get_parameter("is_real_world").as_bool();
-  const double camera_yaw = cameraMapHeading(camera_q_.toRotationMatrix(), physical);
-  Eigen::Vector2d camera_pos = Eigen::Vector2d(camera_pos_(0), camera_pos_(1));
-
+  Eigen::Vector2d camera_pos = camera_pos_.head<2>();
   // Skip processing if camera is outside map bounds
   if (!map_->isInMap(camera_pos))
-    return;
+    return false;
 
   // Convert depth image format (Habitat publishes Float32, some sensors use 8UC1)
   cv_bridge::CvImagePtr cv_ptr = cv_bridge::toCvCopy(img, img->encoding);
@@ -561,15 +604,31 @@ void MapROS::depthPoseCallback(
     (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, 255.0);
   cv_ptr->image.copyTo(*depth_image_);
 
-  auto t1 = node_->get_clock()->now();
-
-  // Process depth image into 3D point cloud and filter to 2D representation
   processDepthImage();
+  return true;
+}
 
-  // Update occupancy grid with filtered depth data
-  vector<Eigen::Vector2i> free_grids = laser_occupancy_ ? laser_free_grids_ : vector<Eigen::Vector2i>();
-  // Dilate free_grids to ensure more complete coverage
-  if (!laser_occupancy_) {
+void MapROS::depthPoseCallback(
+    const sensor_msgs::msg::Image::ConstSharedPtr& img,
+    const nav_msgs::msg::Odometry::ConstSharedPtr& pose)
+{
+  auto t1 = node_->get_clock()->now();
+  if (!projectDepth(img, pose)) return;
+  // Calculate camera yaw angle for value map updates
+  const bool physical = node_->has_parameter("is_real_world") &&
+      node_->get_parameter("is_real_world").as_bool();
+  const double camera_yaw = cameraMapHeading(camera_q_.toRotationMatrix(), physical);
+  Eigen::Vector2d camera_pos = Eigen::Vector2d(camera_pos_(0), camera_pos_(1));
+
+  // The streaming mapper has already integrated the exposure, possibly
+  // seconds before detection finished. Never vote twice or rewind the map.
+  vector<Eigen::Vector2i> free_grids;
+  if (rgbd_occupancy_) {
+    const auto it = rgbd_free_grids_.find(rclcpp::Time(img->header.stamp).nanoseconds());
+    if (it != rgbd_free_grids_.end()) free_grids = it->second;
+  } else if (laser_occupancy_) {
+    free_grids = laser_free_grids_;
+  } else {
     filterPointCloudToXY();
     dilateGrids(free_grids, 1);
     map_->inputDepthCloud2D(filtered_depth_cloud2d_, camera_pos_, free_grids);

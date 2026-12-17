@@ -27,7 +27,7 @@ def generate_launch_description():
     sensor_pose_topic_arg = DeclareLaunchArgument('sensor_pose_topic_', default_value='/real_world/sensor_pose')
     depth_topic_arg = DeclareLaunchArgument('depth_topic_', default_value='/real_world/normalized_depth')
     occupancy_source_arg = DeclareLaunchArgument('occupancy_source', default_value='laser_front150',
-        choices=['laser_front150', 'depth'])
+        choices=['laser_front150', 'rgbd', 'depth'])
     inflation_arg = DeclareLaunchArgument('planning_inflation', default_value='0.35')
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     confirmed_arg = DeclareLaunchArgument('prefer_confirmed_target', default_value='true', choices=['true','false'])

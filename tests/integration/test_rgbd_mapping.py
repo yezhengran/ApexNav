@@ -1,0 +1,104 @@
+"""ROS 2 continuous mapper with only synthetic depth/pose. No base, detector or trigger."""
+import copy
+import os
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+import numpy as np
+import rclpy
+from cv_bridge import CvBridge
+from nav_msgs.msg import OccupancyGrid, Odometry
+from plan_env.msg import NavigationObservation
+from plan_env.srv import ApplyObservation
+from rclpy.qos import QoSProfile, DurabilityPolicy
+from sensor_msgs.msg import Image
+from std_msgs.msg import Header
+
+from real_world_test_example.map_archive import grid_from_message
+
+
+class RgbdMappingROS(unittest.TestCase):
+    def test_depth_stream_is_independent_of_scans_and_delayed_semantic_updates(self):
+        with tempfile.TemporaryFile(mode='w+') as log:
+            child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                'continuous:=true','occupancy_source:=rgbd','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            rclpy.init()
+            node = rclpy.create_node('test_rgbd_occupancy')
+            try:
+                client = node.create_client(ApplyObservation, '/real_world/objectnav/apply_observation')
+                depth = node.create_publisher(Image, '/real_world/normalized_depth', 10)
+                pose = node.create_publisher(Odometry, '/real_world/sensor_pose', 10)
+                grids = []
+                node.create_subscription(OccupancyGrid, '/grid_map/occupancy_grid', grids.append,
+                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                self.assertTrue(client.wait_for_service(timeout_sec=20.))
+                def spin(seconds):
+                    end = time.monotonic()+seconds
+                    while time.monotonic()<end: rclpy.spin_once(node, timeout_sec=.02)
+                def pair(metres=1.52):
+                    img = CvBridge().cv2_to_imgmsg(np.full((128,128),round(metres/4.99*65535),np.uint16),'16UC1')
+                    img.header = Header(frame_id='camera_color_optical_frame', stamp=node.get_clock().now().to_msg())
+                    od = Odometry(header=Header(frame_id='world', stamp=copy.deepcopy(img.header.stamp)),
+                                  child_frame_id=img.header.frame_id)
+                    od.pose.pose.position.z = .76
+                    q = od.pose.pose.orientation
+                    q.x,q.y,q.z,q.w = -.5,.5,-.5,.5
+                    return img,od
+                def observe(img,od):
+                    base = Odometry(header=od.header)
+                    base.pose.pose.orientation.w = 1.
+                    obs = NavigationObservation(episode_token=42, itm_score=.4, confidence_threshold=.45,
+                        depth=img, camera_pose=od, robot_pose=base)
+                    f = client.call_async(ApplyObservation.Request(observation=obs))
+                    rclpy.spin_until_future_complete(node, f, timeout_sec=4.)
+                    self.assertTrue(f.done())
+                    return f.result()
+                spin(.5)
+                self.assertEqual(node.count_subscribers('/real_world/front_scan'), 0)
+                for fault in ('mismatch','wrong_frame','invalid','old','bad_pose'):
+                    img,od = pair(0 if fault=='invalid' else 1.52)
+                    if fault=='mismatch':od.header.stamp.nanosec ^= 1
+                    if fault=='wrong_frame':od.child_frame_id='laser_front'
+                    if fault=='old':
+                        img.header.stamp.sec -= 2
+                        od.header.stamp.sec -= 2
+                    if fault=='bad_pose':od.pose.pose.orientation.x = float('nan')
+                    depth.publish(img);pose.publish(od)
+                    spin(.05)
+                spin(1.1)
+                self.assertFalse(grids)
+                delayed = pair(.8)
+                self.assertIn('fresh RGB-D',observe(*delayed).reason)
+                # A valid exposure may age out before the semantic transaction.
+                img,od = pair()
+                depth.publish(img);pose.publish(od)
+                spin(.65)
+                self.assertIn('fresh RGB-D',observe(*delayed).reason)
+                for _ in range(8):
+                    img,od = pair()
+                    depth.publish(img);pose.publish(od)
+                    spin(.16)
+                self.assertTrue(grids)
+                result = observe(*delayed)
+                self.assertTrue(result.accepted, result.reason)
+                spin(1.2)
+                grid = grid_from_message(grids[-1])
+                self.assertEqual(grids[-1].header.stamp, img.header.stamp)
+                def cells_near(x):
+                    ix,iy = np.floor(([x,0.]-grid['origin_xy_m'])/grid['resolution_m']).astype(int)
+                    return grid['grid'][iy-2:iy+3,ix-1:ix+2]
+                self.assertTrue(np.any(cells_near(1.52)==100))
+                self.assertTrue(np.all(cells_near(.8)==0))
+                self.assertTrue(np.all(cells_near(-.8)==-1))
+            finally:
+                node.destroy_node();rclpy.shutdown()
+                if child.poll() is None:
+                    os.killpg(child.pid,signal.SIGINT)
+                    try: child.wait(timeout=10)
+                    except subprocess.TimeoutExpired: os.killpg(child.pid,signal.SIGKILL);child.wait()
+                log.seek(0)
+                if child.returncode: print(log.read()[-1200:])
