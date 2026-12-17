@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from .laser_tracking import LiveLaserStream
 from .laser_registration import POLICIES
@@ -120,7 +120,10 @@ class ProbeSensors:
                 if self.camera.poll() is not None:
                     raise RuntimeError('Camera process exited')
                 try:
-                    with urlopen('http://127.0.0.1:8765/snapshot.npz', timeout=.3) as response:
+                    request = 'http://127.0.0.1:8765/snapshot.npz'
+                    if self.visual is not None and self.select_frames and session is not None:
+                        request = Request(request, headers={'X-After-Frame': str(previous_number)})
+                    with urlopen(request, timeout=.3) as response:
                         payload = response.read(4_000_001)
                     if len(payload) > 4_000_000: raise ValueError('Oversized RGB-D')
                     frame = read_snapshot(payload, time.time())
@@ -171,7 +174,8 @@ class ProbeSensors:
                 self._publish_visual('error' if self.camera_error else 'stopped')
 
     def _record_visual_pose(self, frame):
-        pose = self.visual.update(frame, time.time(), time.monotonic())
+        start = time.monotonic()
+        pose = self.visual.update(frame, time.time(), start)
         if pose is None:
             reason = self.visual.skip_reason
             self.visual_skips.append(dict(frame_number=frame['frame_number'], reason=reason))
@@ -180,7 +184,10 @@ class ProbeSensors:
                 self._publish_visual('tracking')
             return
         self.selection_hold = False
+        ready = time.monotonic()
         pose.update(localization_mode='rgbd_direct', scan_profile='front150',
+                    adaptive_visual=self.select_frames,
+                    processing_seconds=ready-start, ready_age_s=ready-pose['exposure_monotonic_s'],
                     drive_axle_offset_m=self.laser_mount['drive_axle_offset_m'])
         self.base_poses.append(pose)
         if pose['matched']:

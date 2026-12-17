@@ -69,10 +69,16 @@ def depth_colors(depth):
 class Frames:
     def __init__(self):
         self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)
         self.latest = None
         self.error = None
         self.stop = threading.Event()
         self.session_id = uuid.uuid4().hex
+
+    def publish(self, data):
+        with self.changed:
+            self.latest = data
+            self.changed.notify_all()
 
     def capture(self):
         started = False
@@ -112,10 +118,7 @@ class Frames:
                 count += 1
                 if first is None:
                     first = now
-                combined = Image.fromarray(np.concatenate((rgb, depth_colors(depth)), axis=1))
-                encoded = io.BytesIO()
-                combined.save(encoded, format='JPEG', quality=85)
-                data = dict(jpeg=encoded.getvalue(), rgb=rgb, depth=depth, stamp=now,
+                data = dict(rgb=rgb, depth=depth, stamp=now,
                     wall_stamp=time.time(), frame_number=number,
                     rgb_stamp=color.get_timestamp()/1000. if global_time else float('nan'),
                     depth_stamp=raw.get_timestamp()/1000. if global_time else float('nan'),
@@ -124,8 +127,7 @@ class Frames:
                     intrinsic=[k.fx, 0., k.ppx, 0., k.fy, k.ppy, 0., 0., 1.],
                     distortion=list(k.coeffs), width=k.width, height=k.height,
                     valid_fraction=float(np.count_nonzero(depth)/depth.size))
-                with self.lock:
-                    self.latest = data
+                self.publish(data)
         except Exception as exc:
             with self.lock:
                 self.error = type(exc).__name__ + ': ' + str(exc)
@@ -160,7 +162,13 @@ def handler(frames, token, port, target='桌子上的书包'):
                 self.reply(b'Invalid Host', 'text/plain', 403)
                 return
             path = urlsplit(self.path)
-            with frames.lock:
+            with frames.changed:
+                if path.path == '/snapshot.npz' and 'X-After-Frame' in self.headers:
+                    previous = self.headers['X-After-Frame']
+                    # Only the odometry recorder requests this bounded wait.
+                    # A timeout returns the unchanged pair with its original timestamps.
+                    frames.changed.wait_for(lambda: frames.error or frames.stop.is_set()
+                        or not frames.latest or str(frames.latest['frame_number']) != previous, timeout=.12)
                 data, error = frames.latest, frames.error
             age = time.monotonic()-data['stamp'] if data else None
             if path.path == '/':
@@ -186,7 +194,11 @@ def handler(frames, token, port, target='桌子上的书包'):
                 if data is None or age>1 or error:
                     self.reply(b'No fresh camera frame', 'text/plain', 503)
                 elif path.path == '/frame.jpg':
-                    self.reply(data['jpeg'], 'image/jpeg')
+                    # Rendering a preview should never delay delivery of a new exposure.
+                    combined = Image.fromarray(np.concatenate((data['rgb'], depth_colors(data['depth'])), axis=1))
+                    encoded = io.BytesIO()
+                    combined.save(encoded, format='JPEG', quality=85)
+                    self.reply(encoded.getvalue(), 'image/jpeg')
                 else:
                     output = io.BytesIO()
                     np.savez(output, rgb=data['rgb'], depth=data['depth'], intrinsic=data['intrinsic'],

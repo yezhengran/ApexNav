@@ -6,12 +6,41 @@ CAN dead reckoning is an explicit diagnostic mode on separate topics.
 """
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 from urllib.error import URLError
+
+
+def snapshot_bytes(url):
+    with urlopen(url, timeout=.3) as reply:
+        return reply.read(4000000)
+
+
+class SnapshotReader:
+    """Keep at most one HTTP read in flight, off the ROS odometry timer."""
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.pending = None
+        self.next_read = 0.
+
+    def poll(self, url, now):
+        if self.pending is not None:
+            if not self.pending.done():
+                return None
+            result, self.pending = self.pending, None
+            return result.result()
+        if now >= self.next_read:
+            self.pending = self.pool.submit(snapshot_bytes, url)
+            # Do not accumulate a timer tick of drift on each poll.
+            self.next_read = self.next_read+.1 if now-self.next_read < .02 else now+.1
+        return None
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def mapping_depth(depth, dynamic=False):
@@ -167,8 +196,11 @@ def run(args):
             self.pose_wait = PoseBacklogWait()
             self.records = []
             self.camera_gaps = []
-            self.odom_timer = self.create_timer(.02, self.publish_odometry) if not args.camera_only else None
-            self.camera_timer = self.create_timer(.1, self.publish_camera)
+            self.max_odom_age = self.max_previous_odom_age = 0.
+            self.odom_timer = self.create_timer(.01 if self.visual_pairs else .02,
+                self.publish_odometry) if not args.camera_only else None
+            self.camera_timer = self.create_timer(.01 if self.visual_pairs else .1, self.publish_camera)
+            self.reader = SnapshotReader() if self.visual_pairs else None
             self.state('waiting_for_sensors')
 
         def state(self, state, **extra):
@@ -193,7 +225,6 @@ def run(args):
                 t, x, y, yaw, linear, angular = receiver.sample()
                 if t<=self.last_odom:
                     return
-                self.last_odom = t
                 q = [0., 0., np.sin(yaw/2), np.cos(yaw/2)]
                 msg = Odometry()
                 msg.header.stamp, msg.header.frame_id, msg.child_frame_id = stamp(t), 'world', 'base_link'
@@ -207,6 +238,11 @@ def run(args):
                     msg.twist.covariance[i] = 1e6
                 msg.twist.twist.linear.x, msg.twist.twist.angular.z = float(linear), float(angular)
                 self.odom.publish(msg)
+                sent = time.time()
+                self.max_odom_age = max(self.max_odom_age, sent-t)
+                if self.last_odom:
+                    self.max_previous_odom_age = max(self.max_previous_odom_age, sent-self.last_odom)
+                self.last_odom = t
                 transform = TransformStamped(header=msg.header, child_frame_id='base_link')
                 transform.transform.translation.x, transform.transform.translation.y = float(x), float(y)
                 transform.transform.rotation = msg.pose.pose.orientation
@@ -223,34 +259,46 @@ def run(args):
             except Exception as exc:
                 self.fail('Pose: '+str(exc))
 
+        def fetch_camera(self):
+            payload = (self.reader.poll(args.camera_url, time.monotonic()) if self.reader
+                       else snapshot_bytes(args.camera_url))
+            if payload is None:
+                return None
+            frame = read_snapshot(payload, time.time())
+            if self.session is not None and self.session!=frame['session_id']:
+                raise ValueError('Camera session changed; restart mapper and sensors')
+            self.session = frame['session_id']
+            if args.publish_map_depth or args.direct_visual:
+                calibration = (frame['depth'].shape, tuple(frame['intrinsic'].flat), tuple(frame['distortion']))
+                if self.map_calibration is not None and calibration != self.map_calibration:
+                    raise ValueError('Camera calibration changed during RGB-D mapping')
+                self.map_calibration = calibration
+            if frame['frame_number']<=self.last_frame:
+                if time.monotonic()-self.last_camera > (2. if args.camera_only else .5):
+                    raise ValueError('Camera stopped advancing')
+                return None
+            if frame['stamp']<=self.last_stamp:
+                raise ValueError('Camera timestamp regressed')
+            return frame
+
         def publish_camera(self):
             try:
-                with urlopen(args.camera_url, timeout=.3) as reply:
-                    payload = reply.read(4000000)
-                frame = read_snapshot(payload, time.time())
-                if self.session is not None and self.session!=frame['session_id']:
-                    raise ValueError('Camera session changed; restart mapper and sensors')
-                self.session = frame['session_id']
-                if args.publish_map_depth or args.direct_visual:
-                    calibration = (frame['depth'].shape, tuple(frame['intrinsic'].flat), tuple(frame['distortion']))
-                    if self.map_calibration is not None and calibration != self.map_calibration:
-                        raise ValueError('Camera calibration changed during RGB-D mapping')
-                    self.map_calibration = calibration
-                if frame['frame_number']<=self.last_frame:
-                    if time.monotonic()-self.last_camera > (2. if args.camera_only else .5):
-                        raise ValueError('Camera stopped advancing')
-                    return
-                if frame['stamp']<=self.last_stamp:
-                    raise ValueError('Camera timestamp regressed')
+                frame = self.fetch_camera()
                 try:
                     if self.visual_pairs is not None:
-                        self.visual_pairs.push(frame)
-                        receiver.sample()
+                        if frame is not None:
+                            self.visual_pairs.push(frame)
+                        # An odometry delivery can release a pair without
+                        # waiting an additional 100 ms for another HTTP read.
+                        if not self.visual_pairs.pending or not self.last_odom:
+                            return
                         if receiver.source != 'rgbd' or receiver.status.get('session_id') != self.session:
                             raise ValueError('RGB-D odometry and camera sessions differ')
                         frame = self.visual_pairs.take(receiver.history[0]['exposure_wall_s'],
-                                                       receiver.status['exposure_wall_s'], time.time())
+                                                       self.last_odom, time.time())
                     else:
+                        if frame is None:
+                            return
                         # Keep the original single pending pair for laser poses and classic mode.
                         if self.pending_frame is None:
                             self.pending_frame = frame
@@ -339,8 +387,11 @@ def run(args):
         if node is not None:
             if rclpy.ok():
                 node.stop.publish(Empty())
+            if node.reader:
+                node.reader.close()
             summary.update(frames=node.frames, odometry_samples=node.odom_samples,
                 error=node.failure or failure, max_camera_age_s=node.max_age,
+                max_odom_age_s=node.max_odom_age, max_previous_odom_age_s=node.max_previous_odom_age,
                 max_rgb_depth_skew_s=node.max_skew)
             (args.output/'camera-gaps.json').write_text(json.dumps(node.camera_gaps, indent=2)+'\n')
             (args.output/'frames.json').write_text(json.dumps(node.records, indent=2)+'\n')

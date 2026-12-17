@@ -11,7 +11,8 @@ import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from nav_msgs.msg import OccupancyGrid, Odometry
-from plan_env.msg import NavigationObservation
+from plan_env.msg import ContinuousRoute, NavigationObservation
+from rclpy.duration import Duration
 from plan_env.srv import ApplyObservation
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from sensor_msgs.msg import Image
@@ -21,6 +22,44 @@ from real_world_test_example.map_archive import grid_from_message
 
 
 class RgbdMappingROS(unittest.TestCase):
+    def test_visual_deadline_preserves_separate_occupancy_gate(self):
+        # No map, trigger or executor. A valid pose should get as far as the map check.
+        with tempfile.TemporaryFile(mode='w+') as log:
+            child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','odom_max_age_ms:=400',
+                'fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
+                stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            rclpy.init()
+            node = rclpy.create_node('test_rgbd_odom_deadline')
+            try:
+                odom = node.create_publisher(Odometry,'/localization/odom',10)
+                routes = []
+                node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',routes.append,10)
+                end = time.monotonic()+15.
+                while not routes or not odom.get_subscription_count():
+                    self.assertLess(time.monotonic(),end)
+                    rclpy.spin_once(node,timeout_sec=.05)
+                for delay,reason in ((.32,'waiting_for_fresh_occupancy'),
+                                     (.45,'waiting_for_fresh_rgbd_pose'),
+                                     (.32,'waiting_for_fresh_occupancy')):
+                    end = time.monotonic()+.8
+                    routes.clear()
+                    while time.monotonic()<end:
+                        stamp = (node.get_clock().now()-Duration(seconds=delay)).to_msg()
+                        msg = Odometry(header=Header(frame_id='world',stamp=stamp),child_frame_id='base_link')
+                        msg.pose.pose.orientation.w=1.
+                        odom.publish(msg)
+                        rclpy.spin_once(node,timeout_sec=.02)
+                    self.assertTrue(routes)
+                    self.assertTrue(all(r.mode==0 for r in routes))
+                    self.assertEqual(routes[-1].reason,reason)
+            finally:
+                node.destroy_node();rclpy.shutdown()
+                if child.poll() is None:
+                    os.killpg(child.pid,signal.SIGINT)
+                    try:child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);child.wait()
+
     def test_dynamic_depth_requires_clear_views_and_retains_neighbor_inflation(self):
         # No trigger or motor executor. A synthetic wall disappears on one side.
         with tempfile.TemporaryFile(mode='w+') as log:

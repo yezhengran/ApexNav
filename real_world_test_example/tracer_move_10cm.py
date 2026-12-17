@@ -51,6 +51,12 @@ class Feedback:
     def __init__(self):
         self.latest = {}
         self.previous_odom = None
+        self.last_motion_stamp = None
+
+    @staticmethod
+    def moving(value):
+        linear, angular, _, _ = value
+        return abs(linear) > 5 or abs(angular) > 20
 
     @staticmethod
     def validate_value(can_id, value):
@@ -88,6 +94,9 @@ class Feedback:
                     raise StopProbe('Odometry jump or timestamp regression')
             self.previous_odom = value, stamp
         self.validate_value(can_id, value)
+        if can_id == 0x221 and self.moving(value):
+            # Keep brief motion even if receive() drains a later zero in the same tick.
+            self.last_motion_stamp = stamp
         self.latest[can_id] = value, stamp
 
     def check(self, now, *, commanded=False, stationary=False):
@@ -98,8 +107,7 @@ class Feedback:
         self.validate_value(0x221, self.latest[0x221][0])
         if commanded and self.latest[0x211][0][1] != 1:
             raise StopProbe('Chassis is not in the required control mode')
-        linear, angular, lateral, steering = self.latest[0x221][0]
-        if stationary and (abs(linear) > 5 or abs(angular) > 20):
+        if stationary and self.moving(self.latest[0x221][0]):
             raise StopProbe('Chassis is not stationary')
 
     def wheels(self):

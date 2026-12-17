@@ -3,23 +3,28 @@
 `navigation_session`运行已有的 `objectnav_node --navigate` 与共享 Q8-C2 状态机。
 保留原融合、条件 Qwen、Top5 和主动再观测。实机取消 400 步后退化规则，失败不自动重启。
 
-## 雷达主定位、视觉辅助和规划地图
+## RGB-D 定位、规划地图和雷达避障
 
 两个开关可独立使用。以下命令只打印计划，不启动设备。
 
 ```bash
-/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-assist --occupancy-source rgbd --navigation-style smooth
+/usr/bin/python3 -m real_world_test_example.navigation_session --localization-source rgbd --occupancy-source rgbd --navigation-style smooth
 ```
 
 | 选项 | 对导航的影响 |
 | --- | --- |
-| 默认 | 前方 150° 雷达定位和建图，RGB-D 找物 |
+| 默认连续平滑自适应档 | RGB-D 直接定位、建图、找物，前方 150° 雷达仅作近场避障 |
+| `--localization-source lidar --occupancy-source rgbd` | 可选雷达定位，深度相机提供规划地图 |
 | `--rgbd-assist` | 雷达点少时，加入 RGB-D 相邻帧测得的车身运动增量 |
 | `--localization-source rgbd --occupancy-source rgbd` | RGB-D 独立估计车身位姿与建图，雷达仅提供近场碰撞检查 |
 | `--occupancy-source rgbd` | 规划、前沿搜索和地图导出使用相机深度，近场碰撞检查仍读取雷达 |
 | `--occupancy-source laser_front150` | 使用原雷达规划地图，可以同时启用视觉辅助 |
 
-**数据只从定位流向地图。** 雷达扫描面约高 25 cm，相机约高 76 cm。默认雷达配准只读取
+旧的严格、离散、classic 档未显式指定传感器时沿用雷达定位和雷达地图。
+显式传入 `--rgbd-assist` 时仍选择雷达主定位模式。启动前可通过预览结果的
+`localization_source`、`occupancy_source`、`rgbd_assist` 核对。
+
+**数据只从定位流向地图。** 雷达扫描面约高 25 cm，相机约高 76 cm。可选雷达配准只读取
 前方扫描与雷达关键帧，不读取相机点云、RGB-D 占据栅格或修正后的轨迹。
 相机独立用 ORB、双向 PnP 与深度一致性检查估计运动，再按安装外参换算到车身中心。
 时间对齐仅在真实雷达位姿之间插值。两种传感器的安装偏移分别处理，不匹配不同高度的轮廓。
@@ -54,8 +59,11 @@
 
 前方 150° 的原始雷达仍须通过序号、时间、量程和至少 40 束有效碰撞回波检查。
 雷达接收时间与视觉曝光时间在单调时钟、墙钟上均最多相差 80 ms，优先用最新可配对的扫描，
-最多保留前一次扫描等待视觉计算。两者均保留原始时间戳。视觉位姿超过 250 ms 或已配对
-的扫描超过 230 ms 时控制器输出零速。碰撞检查仍拒绝超过 250 ms 的扫描。直接定位时
+最多保留前一次扫描等待视觉计算。两者均保留原始时间戳。自适应视觉位姿允许最多 400 ms
+延迟，按深度曝光时间计算。规划器接收里程和每次决策时都检查这一上限，语义观测与控制器
+同步检查。经典视觉档沿用 250 ms。视觉过期或已配对的雷达扫描超过 230 ms 时控制器
+输出零速。碰撞检查仍拒绝超过 250 ms 的扫描。即使视觉未满 400 ms，缺少及时且配对
+成功的雷达测距时也必须等待。相机遮挡或无特征属于跟踪质量问题，保留其独立时限。直接定位时
 连续模式的最小外缘余量为 4 cm。该方式仍有扫描时延、视野盲区和视觉累计漂移，
 尤其依赖有纹理的场景和固定支架。参见[第 007 轮及离线验证](../docs/experiments/2026-12-17-tracer-plant-007.zh-CN.md)。
 
@@ -64,7 +72,12 @@
 连续平滑档默认使用 `--scene-policy adaptive`。指定 `--scene-policy classic` 可恢复第 008 轮
 的膨胀、占据更新和逐帧匹配策略。离散和严格档保持原配置。
 
-- 直接视觉定位以最高约 20 Hz 读取并保留原始 RGB-D，预览录像仍按时间戳导出 5 Hz。
+- 直接视觉定位保留原始 RGB-D。相机提供约 10 Hz 的对齐图像，录像按时间戳导出 5 Hz。
+  自适应模式下，记录端请求新帧时可等待最多 120 ms，超时后仍检查原帧时间戳和编号。
+  JPEG 仅在请求预览时编码。相机桥单独读取图像，最多一个请求在途，位姿发布轮询间隔 10 ms。
+  `sensors/base-poses.json` 记录配准耗时和位姿就绪时的曝光年龄，`camera-bridge/summary.json`
+  记录位姿发布时的新旧帧最大年龄。第 010 轮的 `waiting_for_fresh_laser` 表示视觉位姿没有
+  及时更新。400 ms 档明确记为 `waiting_for_fresh_rgbd_pose`。
   仅匹配间隔至少 80 ms、有足够有效深度且近景未大面积遮挡的帧。近于 80 cm 的有效像素占
   全图超过 35%，或有效深度比例小于 12% 时暂缓匹配。保留 3,000 个 ORB 特征的上限。
   质量不足时不更新位姿并请求零速，最多等待 0.30 秒，离最后有效曝光不超过 0.35 秒。
@@ -94,7 +107,7 @@
 ## 配准与运行界限
 
 2026-12-11按用户要求，整轮入口默认`--tolerance-profile navigation`：
-动作完成、纠偏和发布指标使用同一份以雷达为主的车身位姿。
+动作完成、纠偏和发布指标使用同一份选定的环境定位位姿。
 兼容模式`--control-mode discrete`下，25cm前进的终点允许20–30cm、横向偏差最多8cm、终点朝向偏差最多8°；
 18°转向终点允许14–22°、轮轴中点偏移最多12cm。运行中仍瞄准25cm和18°，
 实际结果如实写入回执，不把容差范围内的结果改成理想值。
@@ -124,7 +137,7 @@
 
 实机整轮入口在 `continuous` 和 `navigation` 同时启用时默认选择 `--navigation-style smooth`。
 `--navigation-style classic` 恢复第 006 轮后的固定关键帧周期、旧路线切换和跟踪方式。
-离散模式和严格档沿用 `classic`。此开关独立于传感器选择，仿真配置保持原样。
+离散模式和严格档沿用 `classic`。可显式指定传感器，仿真配置保持原样。
 
 | 部分 | 平滑模式 |
 | --- | --- |
@@ -141,14 +154,14 @@
 车身位姿来自本轮选择的环境定位源，占据地图随所选传感器更新，
 同一前沿/候选/环带规划器每0.5秒重规划，发布10Hz路线心跳；独立CAN执行器50Hz
 按当前车身位姿跟随 A* 折线并限制加速度，路线更新不强制停车。
-默认按雷达累计角度连续左转补图。连续实机规划器默认启用 `prefer_confirmed_target`。
+默认按 RGB-D 实测航向连续左转补图。连续实机规划器默认启用 `prefer_confirmed_target`。
 首帧已有可用候选但尚未触发核验时，在原地取一次新观测用于融合。原有核验和路径检查通过后，
 可提前结束补图，直接进入共享目标选择和接近流程。没有可达的已确认目标时继续补图。
 启动规划器时指定 `prefer_confirmed_target:=false` 可恢复原全景优先顺序。
 
 DINO/SAM/ITM在单独线程中只处理一张固定曝光图像，不排队积压旧帧；ROS继续处理
 心跳与目标事件。世界坐标投影仍使用曝光时的相机/底盘位姿，旧推理结果不覆盖
-当前雷达里程。单次本地推理最多30秒，超时停止任务。CPU模型没有因此变快，
+当前环境里程。单次本地推理最多30秒，超时停止任务。CPU模型没有因此变快，
 只是常规行驶不再等每次识别结束。
 
 Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须取得停稳后的新图，
@@ -194,7 +207,7 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
 以主机普通账号运行；容器`apexnav-jazzy-egl`使用现有host网络。
 `--output`、安装参数、账本、overlay都必须位于同一仓库bind mount，输出目录不能已存在。
 预先构建`urg_capture_navigation`及其源码/二进制SHA清单，不在启动时临时改代码。
-当前 C++ 独立 overlay 为 `outputs/build/tracer-dynamic-depth-20261217/install/setup.bash`，
+当前 C++ 独立 overlay 为 `outputs/build/tracer-visual-400ms-20261217/install/setup.bash`，
 继承 `tracer-plant-priority-20261217` 及其下层构建。下面示例沿用第 008 轮的传感器分工。
 
 ```bash
@@ -202,18 +215,26 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
   --navigation-style smooth --scene-policy adaptive --localization-source rgbd --occupancy-source rgbd \
   --output <新的任务目录> --calibration <相机外参.json> \
   --laser-self-mask <支架掩膜.json> --budget-ledger <原任务账本.json> \
-  --overlay outputs/build/tracer-dynamic-depth-20261217/install/setup.bash \
+  --overlay outputs/build/tracer-visual-400ms-20261217/install/setup.bash \
   --ffmpeg /home/yezhengran/miniconda3/envs/unigoal/bin/ffmpeg
 ```
 
 任务启动后先启用有限传感器。连续模式下执行器先获取独占锁、核对接口、监听停止请求，
 写入 `executor/standby.json` 后才启动规划器和找物节点。此时 CAN 套接字尚未打开。
 首帧观测提交后，执行器收到同一任务、唯一规划器发布的有效 `waiting_for_trigger` 静止路线
-才打开 CAN，最长等待 60 秒。执行器重新检查接口，至少被动接收 2 秒，检查停稳、雷达位姿
+才打开 CAN，最长等待 60 秒。执行器重新检查接口，至少被动接收 2 秒，检查停稳、环境位姿
 和占地范围，通过后才进入控制模式并写入 `ready.json`。找物节点等待与静止路线匹配的
 新鲜停稳反馈后再触发导航，等待上限 10 秒。离散模式仍等待 `ready.json` 再启动规划器。
 同一 token 贯穿观测、动作请求和回执。子进程失败即停止整轮，不再执行后续动作。
 退出先停止目标逻辑和CAN执行器，然后停止地图/相机桥和传感器，保留全部已有记录。
+
+连续平滑自适应 RGB-D 档下，发出零速 0.5 秒后，如果最近 0.5 秒仍有超过 5 mm/s
+或 20 mrad/s 的速度反馈，执行器锁定零速，新路线不能解除等待。自进入等待或最后一次
+超限（取较晚者）起，CAN 速度反馈和新鲜视觉位姿都要覆盖 0.5 秒才确认停稳。
+确认当拍仍发零速，下一拍重新检查路线与碰撞。等待超过 2 秒、期间位移超过 2 cm
+或角度变化超过 1° 都退出。保留故障、通信、时间和最终停车检查。
+`executor/continuous.jsonl` 的 `settling_hold` 以及 `continuous-metrics.json` 的
+`settling_holds` 用于判断是否触发过该等待。
 
 CAN 帧积压超过 100 毫秒仍会中止运动。只在停车核验期间，程序持续发送零速，分批排出
 过期帧并记为 `rx_expired`。每次积压后重新收齐当前状态、速度和轮里程反馈才开始计时。

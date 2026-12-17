@@ -48,6 +48,30 @@ class TestRgbdViewer(unittest.TestCase):
         self.assertEqual(context.exception.code, code)
         context.exception.close()
 
+    def test_next_snapshot_waits_for_new_pair_and_preserves_timestamps(self):
+        original = self.frames.latest
+        next_pair = dict(original, frame_number=20, rgb_stamp=1234.55, depth_stamp=1234.57)
+        timer = threading.Timer(.03, self.frames.publish, args=(next_pair,))
+        timer.start()
+        try:
+            raw = self.get('/snapshot.npz', headers={'X-After-Frame':'17'})
+        finally:
+            timer.join()
+        with np.load(io.BytesIO(raw)) as saved:
+            self.assertEqual(int(saved['frame_number']),20)
+            self.assertEqual(float(saved['depth_stamp']),1234.57)
+        # No new pair: the caller can identify the repeat and discard it.
+        with np.load(io.BytesIO(self.get('/snapshot.npz', headers={'X-After-Frame':'20'}))) as stale:
+            self.assertEqual(int(stale['frame_number']),20)
+            self.assertEqual(float(stale['rgb_stamp']),1234.55)
+
+    def test_preview_is_rendered_only_on_demand(self):
+        self.frames.latest.pop('jpeg')
+        with patch('real_world_test_example.rgbd_viewer.depth_colors', side_effect=AssertionError):
+            self.get('/snapshot.npz')
+        with Image.open(io.BytesIO(self.get('/frame.jpg'))) as frame:
+            self.assertEqual(frame.size, (1280,480))
+
     def test_snapshot_preserves_paired_arrays_and_metadata(self):
         with np.load(io.BytesIO(self.get('/snapshot.npz')), allow_pickle=False) as saved:
             np.testing.assert_array_equal(saved['rgb'], self.frames.latest['rgb'])

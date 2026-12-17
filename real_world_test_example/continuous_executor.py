@@ -9,6 +9,40 @@ from .continuous_control import Follower
 from .environment_pose import relative_motion
 
 
+class SettlingHold:
+    """Latch zero after a failed pause check, even if a new path arrives."""
+    def __init__(self):
+        self.started = None
+        self.anchor = None
+        self.count = 0
+
+    def required(self, now, zero_since, feedback, pose):
+        last = feedback.last_motion_stamp
+        if self.started is None:
+            if (zero_since is None or now-zero_since < .5 or last is None
+                    or last < zero_since or now-last >= .5):
+                return False
+            self.started = now
+            self.anchor = dict(pose)
+            self.count += 1
+        if now-self.started >= 2.:
+            raise StopProbe('Chassis did not settle within the zero-only hold')
+        delta = relative_motion(self.anchor, pose)
+        if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
+            raise StopProbe('Environmental motion during zero-only hold')
+        return True
+
+    def confirmed(self, feedback, pose, now):
+        # Require a full quiet interval in actual feedback timestamps. The
+        # caller still sends zero on this tick, then rechecks the next route.
+        since = max(self.started, feedback.last_motion_stamp)
+        if min(feedback.latest[0x221][1], pose['exposure_monotonic_s'])-since < .5:
+            return False
+        feedback.check(now, stationary=True, commanded=True)
+        self.started = self.anchor = None
+        return True
+
+
 def route_data(msg):
     return dict(token=msg.episode_token, id=msg.route_id, mode=msg.mode,
         stamp_ns=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec,
@@ -44,6 +78,8 @@ def run_stream(node, args, io, sensors, cancelled):
     last_block = None
     last_block_reason = None
     pose_wait = PoseBacklogWait()
+    settling = (SettlingHold() if args.localization_source == 'rgbd' and args.smooth_tracking
+                and args.dynamic_obstacles else None)
     try:
         logged_route = -1
         with ((args.output/'continuous.jsonl').open('w') as log,
@@ -63,6 +99,9 @@ def run_stream(node, args, io, sensors, cancelled):
                 except PoseTimingError as exc:
                     pose_wait.hold(exc, tick)
                     waiting_for_pose = True
+                    command = (0, 0)
+                zero_only = settling is not None and settling.required(tick, zero_since, io.feedback, pose)
+                if zero_only:
                     command = (0, 0)
                 if current_route is not None and current_route['mode'] == 0:
                     blocked_since = clear_since = last_block = None
@@ -102,6 +141,8 @@ def run_stream(node, args, io, sensors, cancelled):
                     delta = relative_motion(zero_pose, pose)
                     if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
                         zero_since, zero_pose = tick, dict(pose)
+                    elif zero_only:
+                        stopped = settling.confirmed(io.feedback, pose, time.monotonic())
                     else:
                         io.feedback.check(time.monotonic(), stationary=True, commanded=True)
                         stopped = True
@@ -119,7 +160,7 @@ def run_stream(node, args, io, sensors, cancelled):
                         tracking_point_xy_m=follower.tracking_point,
                         distance_m=follower.distance, turn_rad=follower.turn,
                         raw_pose_path_length_m=follower.raw_distance,
-                        waiting_for_fresh_pose=waiting_for_pose,
+                        waiting_for_fresh_pose=waiting_for_pose, settling_hold=zero_only,
                         alternative_turn_target_rad=follower.alternative_target,
                         blocked=last_block is not None, reason=last_block or ''))+'\n')
                     log.flush()
@@ -131,6 +172,7 @@ def run_stream(node, args, io, sensors, cancelled):
             distance_m=follower.distance, turn_deg=math.degrees(follower.turn), smooth_tracking=args.smooth_tracking,
             raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
             command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
+            settling_holds=settling.count if settling else 0,
             blocked_reason=last_block, last_collision_reason=last_block_reason,
             alternative_turn_count=follower.alternative_turn_count), indent=2)+'\n')
         node.destroy_subscription(route_sub); node.destroy_subscription(heartbeat_sub)

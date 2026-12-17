@@ -8,7 +8,7 @@ import struct
 
 import numpy as np
 
-from .environment_pose import relative_motion
+from .environment_pose import relative_motion, odometry_age_ms
 from .tracer_move_10cm import StopProbe, delta32
 
 
@@ -120,7 +120,7 @@ def validate_pose(pose, now):
         raise StopProbe('Environmental pose invalid or expired; no CAN fallback')
     age, limit = now-stamp, .5 if source == 'rgbd' else .2
     if source == 'rgbd' and pose.get('localization_mode') == 'rgbd_direct':
-        limit = .25
+        limit = odometry_age_ms(source, pose.get('adaptive_visual') is True)/1000
     if not 0 <= age <= limit:
         raise PoseTimingError(pose, age, limit)
 

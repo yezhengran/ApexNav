@@ -157,6 +157,7 @@ private:
   bool continuous_face_ = false, continuous_sample_pending_ = false;
   double continuous_heading_ = 0, continuous_scan_yaw_ = 0;
   int64_t continuous_odom_ns_ = 0;
+  int64_t odom_max_age_ns_ = 250000000;
   std::chrono::steady_clock::time_point continuous_plan_time_{};
   plan_env::msg::ContinuousRoute continuous_route_;
   rclcpp::Publisher<plan_env::msg::ContinuousRoute>::SharedPtr continuous_pub_;

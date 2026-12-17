@@ -35,9 +35,20 @@ def raw(scan):
 
 
 class VisualNavigationTests(unittest.TestCase):
-    def test_requires_explicit_independent_localization(self):
+    def test_adaptive_defaults_to_rgbd_and_preserves_explicit_profiles(self):
         opts = ['--localization-source','rgbd']
-        self.assertEqual(navigation_session.arguments([]).localization_source, 'lidar')
+        default = navigation_session.arguments([])
+        self.assertEqual((default.localization_source,default.occupancy_source),('rgbd','rgbd'))
+        self.assertEqual(default.odom_max_age_ms,400)
+        self.assertFalse(default.rgbd_assist)
+        self.assertEqual(navigation_session.arguments(['--occupancy-source','rgbd']).localization_source,'rgbd')
+        for flags in (['--scene-policy','classic'], ['--control-mode','discrete'],
+                      ['--tolerance-profile','strict'], ['--rgbd-assist'], ['--localization-source','lidar']):
+            old = navigation_session.arguments(flags)
+            self.assertEqual(old.odom_max_age_ms,250)
+            self.assertEqual((old.localization_source,old.occupancy_source), ('lidar','laser_front150'))
+        lidar = navigation_session.arguments(['--localization-source','lidar','--occupancy-source','rgbd'])
+        self.assertEqual((lidar.localization_source,lidar.occupancy_source),('lidar','rgbd'))
         flags = opts+['--occupancy-source','rgbd']
         self.assertEqual(navigation_session.arguments(flags).localization_source, 'rgbd')
         for bad in (opts, flags+['--rgbd-assist'],flags+['--control-mode','discrete'],
@@ -117,6 +128,16 @@ class VisualNavigationTests(unittest.TestCase):
             f.command(None,dict(p,collision_stamp_s=999.8),100.04,1000040000000,0)
         self.assertTrue(late.exception.transient)
         self.assertEqual(f.command(None,dict(p,collision_stamp_s=1000.),100.06,1000060000000,0),(0,0))
+
+    def test_adaptive_visual_400ms_does_not_extend_laser_deadline(self):
+        p = dict(visual(100.), adaptive_visual=True)
+        validate_pose(p,100.399)
+        with self.assertRaises(PoseTimingError):
+            validate_pose(p,100.401)
+        f = Follower(1,p,100.27)
+        with self.assertRaises(PoseTimingError) as late:
+            f.command(None,dict(p,collision_stamp_s=1000.),100.32,1000320000000,0)
+        self.assertEqual(late.exception.limit_s,.23)
 
     def test_pairing_retains_preceding_generation_without_retimestamp_or_reuse(self):
         pairs = VisualScanPairs()

@@ -19,6 +19,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (first_init) {
     node_->declare_parameter("navigation.step_sync", false);
     node_->declare_parameter("navigation.continuous", false);
+    node_->declare_parameter("navigation.odom_max_age_ms", 250);
     node_->declare_parameter("navigation.stabilize_approach", false);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
@@ -100,6 +101,11 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   /* Initialize main modules */
   expl_manager_.reset(new ExplorationManager);
   expl_manager_->initialize(node_);
+  const auto age_ms = node_->get_parameter("navigation.odom_max_age_ms").as_int();
+  if (age_ms != 250 && !(age_ms == 400 && continuous_ &&
+      expl_manager_->sdf_map_->streamsOccupancy() && !expl_manager_->sdf_map_->usesLaserOccupancy()))
+    throw std::invalid_argument("400 ms odometry requires continuous physical RGB-D mapping");
+  odom_max_age_ns_ = age_ms * 1000000;
   if (continuous_ && !expl_manager_->sdf_map_->streamsOccupancy())
     throw std::invalid_argument("Continuous physical mode requires streaming occupancy");
   expl_manager_->object_map2d_->stop_review_gating_ = review_stop_;
@@ -479,10 +485,12 @@ void ExplorationFSM::continuousTick()
 {
   std_msgs::msg::Int32 state; state.data=state_; ros_state_pub_->publish(state);
   const auto age = node_->get_clock()->now().nanoseconds()-continuous_odom_ns_;
-  if (!continuous_odom_ns_ || age < 0 || age > 250000000 ||
-      !expl_manager_->sdf_map_->observationReady()) {
-    continuousHold(!continuous_odom_ns_ || age < 0 || age > 250000000 ?
-        "waiting_for_fresh_laser" : "waiting_for_fresh_occupancy"); continuousPublish(); return;
+  const bool stale_odom = !continuous_odom_ns_ || age < 0 || age > odom_max_age_ns_;
+  if (stale_odom || !expl_manager_->sdf_map_->observationReady()) {
+    const char* odom_reason = odom_max_age_ns_ == 400000000 ?
+        "waiting_for_fresh_rgbd_pose" : "waiting_for_fresh_laser";
+    continuousHold(stale_odom ? odom_reason : "waiting_for_fresh_occupancy");
+    continuousPublish(); return;
   }
   if (continuous_paused_) { continuousHold("perception_checkpoint"); continuousPublish(); return; }
   if (state_ == ROS_STATE::INIT) {
@@ -1470,7 +1478,7 @@ void ExplorationFSM::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr m
     const auto& p = msg->pose.pose.position;
     const auto& q = msg->pose.pose.orientation;
     if (msg->header.frame_id != "world" || msg->child_frame_id != "base_link" ||
-        stamp <= continuous_odom_ns_ || age < 0 || age > 250000000 ||
+        stamp <= continuous_odom_ns_ || age < 0 || age > odom_max_age_ns_ ||
         !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(q.z) ||
         !std::isfinite(q.w) || q.x != 0 || q.y != 0 || std::abs(q.z*q.z+q.w*q.w-1) > 1e-4) return;
     if (continuous_scan_started_) {

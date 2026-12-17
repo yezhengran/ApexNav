@@ -1,10 +1,13 @@
 """Synthetic kinematics, route liveness and delayed inference; no devices."""
 import math
+import struct
 import threading
 import time
 import unittest
 
 from real_world_test_example.continuous_control import Follower, InferenceSlot, lookahead
+from real_world_test_example.continuous_executor import SettlingHold
+from real_world_test_example.action_executor_node import Feedback
 from real_world_test_example.action_execution import StopProbe, CollisionBlocked
 from tests.unit.test_environment_pose import pose
 
@@ -12,6 +15,58 @@ from tests.unit.test_environment_pose import pose
 def route(mode=1, identifier=1):
     return dict(token=42, id=identifier, mode=mode, frame='world', stamp_ns=0,
                 points=[(0., 0.), (2., 0.)], heading=0., rotation=2*math.pi)
+
+
+class SettlingTests(unittest.TestCase):
+    def setUp(self):
+        self.guard = SettlingHold()
+        self.can = Feedback()
+        self.can.motion_profile = 'navigation'
+
+    def sample(self, now, angular=0):
+        self.can.update(0x211, struct.pack('>BBHHBB', 0, 1, 250, 0, 0, 0), now)
+        self.can.update(0x311, bytes(8), now)
+        self.can.update(0x221, struct.pack('>hhhh', 0, angular, 0, 0), now)
+        self.can.check(now, commanded=True)
+        return dict(pose(), source='rgbd', session_id='camera', exposure_monotonic_s=now-.1)
+
+    def test_zero_only_until_both_clocks_confirm_after_last_motion(self):
+        g, can = self.guard, self.can
+        p = self.sample(10.48, -35)
+        self.assertFalse(g.required(10.48, 10., can, p))
+        p = self.sample(10.51, 35)
+        self.assertTrue(g.required(10.51, 10., can, p))
+        self.assertFalse(g.confirmed(can, p, 10.51))
+        # Even an isolated nonzero packet drained before a zero resets the window.
+        self.sample(11.04, -35)
+        p = self.sample(11.05)
+        self.assertTrue(g.required(11.05, 10., can, p))
+        self.assertFalse(g.confirmed(can, p, 11.05))
+        p = self.sample(11.56)
+        self.assertFalse(g.confirmed(can, p, 11.56))  # camera still behind
+        p = self.sample(11.67)
+        self.assertTrue(g.confirmed(can, p, 11.67))
+        self.assertFalse(g.required(11.68, 10., can, p))
+        self.assertEqual(g.count, 1)
+
+    def test_repeated_motion_cannot_extend_deadline_or_hide_faults(self):
+        for now in (10.5, 11., 12.49):
+            p = self.sample(now, 35)
+            self.assertTrue(self.guard.required(now, 10., self.can, p))
+            self.assertFalse(self.guard.confirmed(self.can, p, now))
+        with self.assertRaisesRegex(StopProbe, 'did not settle'):
+            self.guard.required(12.5, 10., self.can, p)
+        with self.assertRaisesRegex(StopProbe, 'Unhealthy'):
+            self.sample(12.51, 250)
+
+    def test_pose_motion_and_missing_feedback_fail_closed(self):
+        p = self.sample(10.5, 35)
+        self.assertTrue(self.guard.required(10.5, 10., self.can, p))
+        with self.assertRaisesRegex(StopProbe, 'Environmental motion'):
+            self.guard.required(10.6, 10., self.can, dict(p, yaw_rad=.03))
+        p = self.sample(11.2)
+        with self.assertRaisesRegex(StopProbe, 'stale'):
+            self.guard.confirmed(self.can, p, 11.6)
 
 
 class ContinuousControlTests(unittest.TestCase):

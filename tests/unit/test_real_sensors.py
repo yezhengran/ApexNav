@@ -4,6 +4,7 @@ import json
 import math
 import socket
 import struct
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -15,6 +16,26 @@ from real_world_test_example import sensor_node
 
 
 class TestVisualPairs(unittest.TestCase):
+    def test_camera_read_does_not_block_or_queue_behind_an_outstanding_read(self):
+        started, release = threading.Event(), threading.Event()
+        def slow(url):
+            started.set()
+            release.wait(2.)
+            return b'frame'
+        reader = sensor_node.SnapshotReader()
+        try:
+            with patch.object(sensor_node, 'snapshot_bytes', side_effect=slow) as fetch:
+                self.assertIsNone(reader.poll('camera',10.))
+                self.assertTrue(started.wait(.5))
+                self.assertIsNone(reader.poll('camera',10.15))
+                fetch.assert_called_once()
+                release.set()
+                reader.pending.result(timeout=.5)
+                self.assertEqual(reader.poll('camera',10.16), b'frame')
+        finally:
+            release.set()
+            reader.close()
+
     def frame(self, i):
         return dict(session_id='a', frame_number=i, stamp=10.+i*.1, depth_stamp=10.+i*.1+.004)
 

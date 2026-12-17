@@ -13,6 +13,14 @@ import numpy as np
 from .laser_registration import transform
 
 
+ADAPTIVE_VISUAL_AGE_MS = 400
+
+
+def odometry_age_ms(source, adaptive):
+    """ROS and direct RGB-D age limit. Laser motor and scan gates are independent."""
+    return ADAPTIVE_VISUAL_AGE_MS if source == 'rgbd' and adaptive else 250
+
+
 class BasePose:
     def __init__(self, mount):
         values = [*mount['translation_m'], mount['yaw_rad']]

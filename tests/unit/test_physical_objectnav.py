@@ -199,6 +199,11 @@ class PhysicalReviewTests(unittest.TestCase):
         self.assertTrue(localization_ready(status,1_000_000_000,1_100_000_000))
         for key,value in [('source','can'),('state','lost'),('stamp_ns',True),('stamp_ns',500_000_000),('stamp_ns',2_000_000_000)]:
             self.assertFalse(localization_ready({**status,key:value},1_000_000_000,1_100_000_000))
+        visual = dict(status,source='rgbd')
+        self.assertTrue(localization_ready(visual,10**9,1_400_000_000,adaptive=True))
+        self.assertFalse(localization_ready(visual,10**9,1_400_000_001,adaptive=True))
+        self.assertFalse(localization_ready(visual,10**9,1_300_000_000))
+        self.assertFalse(localization_ready(status,10**9,1_300_000_000,adaptive=True))
 
     def test_context_card_prompt_disambiguates_views_and_candidates(self):
         multi=description_prompt('桌子上的书包',5,context_views=True)

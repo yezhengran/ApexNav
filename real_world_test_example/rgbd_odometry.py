@@ -12,6 +12,7 @@ import numpy as np
 
 from .sensor_geometry import read_snapshot
 from .target_perception import quaternion_matrix
+from .environment_pose import ADAPTIVE_VISUAL_AGE_MS
 
 
 class RgbdRejected(ValueError):
@@ -191,7 +192,7 @@ class RgbdOdometry:
 
     def _update(self, frame, now_wall, now_mono):
         stamp = frame['depth_stamp']
-        if not 0 <= now_wall-stamp <= .35:
+        if not 0 <= now_wall-stamp <= (ADAPTIVE_VISUAL_AGE_MS/1000 if self.select_frames else .35):
             raise RgbdRejected('RGB-D exposure expired')
         if self.select_frames:
             if self.last_input is not None:
