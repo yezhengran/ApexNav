@@ -34,7 +34,7 @@ class ProbeSensors:
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
                  max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None,
                  assist_mount=None, adaptive_keyframes=False, visual_mount=None, select_frames=False,
-                 visual_recovery=False, rgbd_interval_ms=100):
+                 visual_recovery=False, rgbd_interval_ms=100, robust_visual=False):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
@@ -59,10 +59,11 @@ class ProbeSensors:
         self.camera_motion = self.pose_assist = self.latest_motion = None
         self.visual = None
         self.select_frames = select_frames
-        if rgbd_interval_ms not in (100,200) or ((visual_recovery or rgbd_interval_ms != 100)
+        if rgbd_interval_ms not in (100,200) or ((visual_recovery or robust_visual or rgbd_interval_ms != 100)
                 and not (select_frames and visual_mount is not None)):
             raise ValueError('Invalid direct RGB-D sampling profile')
         self.visual_recovery = visual_recovery
+        self.robust_visual = robust_visual
         self.rgbd_interval_ms = rgbd_interval_ms
         self.camera_inputs = 0
         self.laser_skips = []
@@ -75,7 +76,7 @@ class ProbeSensors:
                     or adaptive_keyframes or self.registration_profile != 'front150_navigation'):
                 raise ValueError('Direct visual odometry needs independent front150 collision scans')
             from .rgbd_odometry import RgbdOdometry
-            self.visual = RgbdOdometry(visual_mount, select_frames=select_frames)
+            self.visual = RgbdOdometry(visual_mount, select_frames=select_frames, robust_visual=robust_visual)
         if assist_mount is not None:
             if scan_profile != 'front150':
                 raise ValueError('RGB-D assistance requires front150 tracking')
@@ -201,7 +202,7 @@ class ProbeSensors:
         ready = time.monotonic()
         pose.update(localization_mode='rgbd_direct', scan_profile='front150',
                     adaptive_visual=self.select_frames,
-                    visual_recovery=self.visual_recovery,
+                    visual_recovery=self.visual_recovery, robust_visual=self.robust_visual,
                     processing_seconds=ready-start, ready_age_s=ready-pose['exposure_monotonic_s'],
                     drive_axle_offset_m=self.laser_mount['drive_axle_offset_m'])
         self.base_poses.append(pose)

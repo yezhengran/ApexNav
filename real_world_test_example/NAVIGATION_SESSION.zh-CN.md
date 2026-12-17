@@ -85,6 +85,28 @@
 进入等待和解除等待的次数。解除等待不保证已经发生运动。参见
 [第 011 轮延迟回放](../docs/experiments/2026-12-17-tracer-visual-recovery.zh-CN.md)。
 
+### 重复纹理与关键帧自适应（第 014 轮）
+
+在默认平滑、自适应、RGB-D 直接定位和建图模式下增加 `--robust-visual` 即可开启。
+省略时沿用第 012、013 轮的定位逻辑。只在相机端处理已有成对曝光，雷达继续独立避障。
+
+1. 对通过原 ORB 距离比和双向匹配的特征，按图像网格统计位移中位数。
+   有至少 6 个网格各自提供至少 4 个匹配时，每格投一票。偏离共同运动的点占比达到
+   15% 才尝试过滤。要求多数网格一致，至少保留原匹配的 40% 且不少于 40 对。
+   两幅图的正向内点均须有至少 6 个网格各含 3 个点，单格不得超过内点总数的一半。
+   网格只用于剔除异常对应，不生成位姿，不固定屏蔽棋盘格所在位置。
+2. 正向内点数低于过滤前匹配数的 70%，或过滤比例达到 20%，并已跨过至少一个中间有效帧时，
+   提前更新关键帧。仅匹配支持不足时可用最近一次有效帧重试一次，帧间隔不超过 0.35 秒。
+   重试沿用该帧的世界位姿，通过后更新关键帧。会话、时间戳、深度、双向几何、运动跳变
+   和车身平面检查保留，硬错误不会触发换帧重试。没有引入轮速积分或雷达定位。
+3. `sensors/base-poses.json` 的 `quality` 中记录 `raw_matches`、`filtered_matches`、
+   `reference_frame`、`retry_reason`、`adaptive_promotion`。后两项分别标识通过重试得到的
+   位姿和自适应更新决策。停稳重规划仍由独立的 `--visual-recovery` 控制。
+
+方案参考 [GMS 的区域运动一致性](https://openaccess.thecvf.com/content_cvpr_2017/papers/Bian_GMS_Grid-based_Motion_CVPR_2017_paper.pdf)
+和 [ORB-SLAM2 的参考帧跟踪与关键帧决策](https://github.com/raulmur/ORB_SLAM2/blob/master/src/Tracking.cc)。
+这里使用现有双向 PnP 和深度校验，未引入完整 SLAM 系统或回环优化。
+
 ### 动态场景与选帧
 
 连续平滑档默认使用 `--scene-policy adaptive`。指定 `--scene-policy classic` 可恢复第 008 轮

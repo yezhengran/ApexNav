@@ -44,6 +44,8 @@ def arguments(argv=None):
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
     p.add_argument('--visual-recovery', action=argparse.BooleanOptionalAction, default=None,
                    help='Bounded zero-speed recovery for adaptive direct RGB-D navigation')
+    p.add_argument('--robust-visual', action='store_true',
+                   help='Filter repeated visual matches and adapt the RGB-D keyframe interval')
     p.add_argument('--rgbd-interval-ms', type=int, choices=(100,200),
                    help='Recording and mapping interval, independent of direct visual odometry')
     p.add_argument('--scene-policy', choices=('adaptive','classic'),
@@ -98,7 +100,7 @@ def arguments(argv=None):
         args.visual_recovery = direct
     if args.rgbd_interval_ms is None:
         args.rgbd_interval_ms = 200 if direct else 100
-    if (args.visual_recovery or args.rgbd_interval_ms != 100) and not direct:
+    if (args.visual_recovery or args.robust_visual or args.rgbd_interval_ms != 100) and not direct:
         p.error('Timed visual recovery and RGB-D sampling require smooth adaptive direct RGB-D')
     return args
 
@@ -237,7 +239,7 @@ def ros_run(args):
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
-            visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms,
+            visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
             **tolerance_config(args.tolerance_profile))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
@@ -286,7 +288,7 @@ def host_run(args):
         files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
-        visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms,
+        visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
         limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target, scan_profile='front150',
@@ -301,6 +303,7 @@ def host_run(args):
         visual = args.localization_source == 'rgbd'
         sensors = children.launch('sensors', module('lidar_navigation','--record','--scans',9000,
             *(['--visual-recovery'] if args.visual_recovery else []), '--rgbd-interval-ms',args.rgbd_interval_ms,
+            *(['--robust-visual'] if args.robust_visual else []),
             *(['--select-frames'] if args.scene_policy == 'adaptive' else []),
             *(['--adaptive-keyframes'] if not visual and args.navigation_style == 'smooth' else []),
             *(['--visual-calibration',args.calibration,'--allow-diagnostic-calibration'] if visual else []),
@@ -316,6 +319,7 @@ def host_run(args):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
             '--visual-recovery' if args.visual_recovery else '--no-visual-recovery',
+            *(['--robust-visual'] if args.robust_visual else []),
             '--rgbd-interval-ms',str(args.rgbd_interval_ms),
             '--scene-policy',args.scene_policy,
             '--localization-source',args.localization_source,
@@ -380,7 +384,7 @@ def main(argv=None):
             workflow='shared ObjectNav FSM, front150 collision checks, RGB-D target perception',
             localization_source=args.localization_source,scene_policy=args.scene_policy,
             odom_max_age_ms=args.odom_max_age_ms,
-            visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms,
+            visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist, collision_source='lidar-plane',
             retains=['RGB-D frames/video','occupancy snapshots','trajectory','decisions','CAN receipts']),ensure_ascii=False))
         return 0

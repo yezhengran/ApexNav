@@ -111,7 +111,35 @@ def solve_pose(points, pixels, k, distortion):
     return pose, indices
 
 
-def register_features(reference, current):
+def consistent_flow(uv, other, focal):
+    """Screen aliases on a short, slow-motion baseline, before either PnP fit.
+
+    Each populated cell votes once. A patch of repetitive corners can have
+    many more votes than the rest of the room if matches are pooled directly.
+    The vote rejects outliers only. It never supplies a pose or translation.
+    """
+    flow = other - uv
+    cell_size = max(1., focal / 7.5)
+    cells = np.floor(uv / cell_size).astype(int)
+    _, labels, counts = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+    labels = labels.ravel()
+    voters = np.flatnonzero(counts >= 4)
+    if len(voters) < 6:
+        # Sparse views do not justify changing the original PnP denominator.
+        return np.ones(len(flow), dtype=bool)
+    votes = np.array([np.median(flow[labels == i], axis=0) for i in voters])
+    motion = np.median(votes, axis=0)
+    radius = max(.015 * focal, .4 * np.linalg.norm(motion))
+    keep = np.linalg.norm(flow - motion, axis=1) <= radius
+    if keep.mean() > .85:
+        return np.ones(len(flow), dtype=bool)  # Leave ordinary parallax to RANSAC.
+    if (keep.sum() < 40 or keep.mean() < .4 or
+            np.count_nonzero(np.linalg.norm(votes - motion, axis=1) <= radius) <= len(votes)/2):
+        raise InsufficientView('Ambiguous RGB-D motion across image cells')
+    return keep
+
+
+def register_features(reference, current, *, filter_repeats=False):
     """Return reference optical <- current optical, never a CAN-initialized fit."""
     if (not np.allclose(reference.k, current.k, atol=1e-6)
             or not np.allclose(reference.distortion, current.distortion, atol=1e-8)):
@@ -131,6 +159,10 @@ def register_features(reference, current):
     if len(good) < 40:
         raise InsufficientView('Insufficient mutual RGB-D matches')
     ir, ic = np.array([(m.queryIdx, m.trainIdx) for m in good]).T
+    if filter_repeats:
+        focal = float(reference.k[0, 0])
+        keep = consistent_flow(reference.uv[ir], current.uv[ic], focal)
+        ir, ic = ir[keep], ic[keep]
     forward, indices = solve_pose(reference.points[ir], current.uv[ic], current.k, current.distortion)
     backward, _ = solve_pose(current.points[ic], reference.uv[ir], reference.k, reference.distortion)
     delta = np.linalg.inv(forward)
@@ -146,14 +178,26 @@ def register_features(reference, current):
         raise RgbdRejected('RGB-D spatial/depth/bidirectional consistency failed')
     if spread[0] < 100 or spread[1] < 70:
         raise InsufficientView('RGB-D inlier coverage too narrow')
-    quality = dict(matches=len(good), inliers=len(indices), depth_median_m=float(depth_median),
+    if len(ir) < len(good):
+        for support in (reference.uv[ir][indices], current.uv[ic][indices]):
+            cells = np.floor(support / max(1., focal / 7.5))
+            _, counts = np.unique(cells, axis=0, return_counts=True)
+            if np.count_nonzero(counts >= 3) < 6 or counts.max() > .5*len(indices):
+                raise InsufficientView('Filtered inliers lack independent image support')
+    quality = dict(matches=len(ir), inliers=len(indices), depth_median_m=float(depth_median),
         depth_p90_m=float(depth_p90), closure_m=float(closure_m), closure_deg=math.degrees(closure_angle),
         pixel_spread=spread.tolist())
+    if filter_repeats:
+        quality.update(raw_matches=len(good), filtered_matches=len(good)-len(ir))
     return delta, quality
 
 
 class RgbdOdometry:
-    def __init__(self, mount, *, select_frames=False):
+    def __init__(self, mount, *, select_frames=False, robust_visual=False):
+        if robust_visual and not select_frames:
+            raise ValueError('Robust visual tracking requires adaptive frame selection')
+        self.robust_visual = robust_visual
+        self.previous_features = None
         self.ex = extrinsic(mount)
         self.key = self.last = None
         self.key_world = np.eye(4)
@@ -165,6 +209,33 @@ class RgbdOdometry:
         self.skip_reason = None
         self.last_input = None
         self.wait_start = None
+
+    def _match(self, features, stamp):
+        if not self.robust_visual:
+            delta, quality = register_features(self.key, features)
+            return self.key_world @ delta, delta, quality, False
+
+        reference, origin = self.key, self.key_world
+        retry = None
+        try:
+            delta, quality = register_features(reference, features, filter_repeats=True)
+        except InsufficientView as exc:
+            # Only low support is retryable. The previous exposure must already
+            # have a verified transform in this session. Never chain skipped frames.
+            if (self.previous_features is self.key or self.previous_features is None
+                    or stamp - self.last['depth_stamp'] > .35):
+                raise
+            retry = str(exc)
+            reference, origin = self.previous_features, self.world_camera
+            delta, quality = register_features(reference, features, filter_repeats=True)
+        # Shorten the baseline in difficult views, keeping the normal key in
+        # stable views to avoid integrating frame-to-frame drift unnecessarily.
+        weak = (quality['inliers'] < .7*quality['raw_matches'] or
+                quality['filtered_matches'] >= .2*quality['raw_matches'])
+        promote = retry is not None or (weak and self.key_age >= 1)
+        quality.update(reference_frame=reference.frame['frame_number'], retry_reason=retry,
+                       adaptive_promotion=promote)
+        return origin @ delta, delta, quality, promote
 
     def update(self, frame, now_wall, now_mono):
         if self.failed:
@@ -220,15 +291,15 @@ class RgbdOdometry:
         if self.key is None:
             self.key, self.key_world = features, self.ex.copy()
         else:
-            delta, quality = register_features(self.key, features)
-            world = self.key_world@delta
+            world, delta, quality, promote = self._match(features, stamp)
             step = np.linalg.inv(self.world_camera)@world
             dt = stamp-self.last['depth_stamp']
             if np.linalg.norm(step[:3, 3]) > .15*dt+.02 or angle(step[:3, :3]) > .4*dt+math.radians(1):
                 raise RgbdRejected('RGB-D motion jump')
             self.world_camera = world
             self.key_age += 1
-            if np.linalg.norm(delta[:3, 3]) > .04 or angle(delta[:3, :3]) > math.radians(3) or self.key_age >= 10:
+            if (promote or np.linalg.norm(delta[:3, 3]) > .04
+                    or angle(delta[:3, :3]) > math.radians(3) or self.key_age >= 10):
                 self.key, self.key_world, self.key_age = features, world.copy(), 0
         body = self.world_camera@np.linalg.inv(self.ex)
         tilt = math.acos(np.clip(body[2, 2], -1., 1.))
@@ -238,6 +309,8 @@ class RgbdOdometry:
         self.yaw += math.atan2(math.sin(wrapped-self.yaw), math.cos(wrapped-self.yaw))
         self.sequence += 1
         self.last = frame
+        if self.robust_visual:
+            self.previous_features = features
         return dict(source='rgbd', state='tracking', coordinate_frame='world', child_frame='base_link',
             matched=quality is not None, sequence=self.sequence, session_id=frame['session_id'],
             frame_number=frame['frame_number'], xy_m=body[:2, 3].tolist(), yaw_rad=self.yaw,

@@ -25,9 +25,10 @@ def main(argv=None):
     p.add_argument('--adaptive-keyframes', action='store_true')
     p.add_argument('--select-frames', action='store_true')
     p.add_argument('--visual-recovery', action='store_true')
+    p.add_argument('--robust-visual', action='store_true')
     p.add_argument('--rgbd-interval-ms', type=int, choices=(100,200), default=100)
     args = p.parse_args(argv)
-    if (args.visual_recovery or args.rgbd_interval_ms != 100) and not (args.visual_calibration and args.select_frames):
+    if (args.visual_recovery or args.robust_visual or args.rgbd_interval_ms != 100) and not (args.visual_calibration and args.select_frames):
         p.error('Recovery and decimation require direct adaptive RGB-D')
     if args.select_frames and (args.scans != 9000 or args.registration_profile != 'front150_navigation'):
         p.error('Frame selection requires whole-task navigation')
@@ -44,7 +45,8 @@ def main(argv=None):
             camera_role='object_detection_and_depth', occupancy_source='rgbd' if args.visual_calibration else 'lidar',
             scans=args.scans, starts_camera=args.with_camera if args.record else False,
             registration_profile=args.registration_profile, adaptive_keyframes=args.adaptive_keyframes,
-            select_frames=args.select_frames, visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms)))
+            select_frames=args.select_frames, visual_recovery=args.visual_recovery,
+            robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms)))
         return 0
     if args.output is None: p.error('--record requires a new --output directory')
     mount = None
@@ -61,7 +63,7 @@ def main(argv=None):
         registration_profile=args.registration_profile, assist_mount=mount if args.assist_calibration else None,
         visual_mount=mount if args.visual_calibration else None,
         adaptive_keyframes=args.adaptive_keyframes, select_frames=args.select_frames,
-        visual_recovery=args.visual_recovery, rgbd_interval_ms=args.rgbd_interval_ms)
+        visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms)
     cancelled = False
     failure = None
     def stop(*_):
