@@ -1,6 +1,7 @@
 # 实机录像与占据地图保存
 
-前方150°雷达提供占据地图与定位，RGB-D提供物体观测。每轮用独立目录，
+当前连续平滑自适应档以 RGB-D 定位、建立占据地图并找物，前方 150° 雷达作近场避障。
+仍可选用雷达定位与建图。每轮用独立目录，
 保留成功、失败和中断的数据；不要将原始数据、视频、地图或模型权重提交到Git。
 启动任何实机采集/运动前仍需本次准备确认。下面命令是接线说明，不是新的启动授权。
 
@@ -12,19 +13,39 @@
 | `sensors/frames.json` | 相机记录索引；当前按约5Hz取样，并非相机全部30Hz帧 |
 | `view/rgbd.mp4` | RGB与彩色深度并排视频；显示深度范围0–5m，黑色表示无效深度 |
 | `view/video-manifest.json` | 原始帧SHA256、时间戳、视频帧到原始帧索引和缺帧统计 |
-| `sensors/laser.jsonl`、`base-poses.json` | 完整原生雷达记录、前150°定位得到的车身轨迹 |
+| `view/navigation.mp4` | 离线导出的同步回放，包含彩色画面、深度、占据地图、规划路线和实测轨迹 |
+| `sensors/laser.jsonl`、`sensors/base-poses.json` | 已收到的雷达记录、本轮定位源估计的车身轨迹 |
 | `maps/occupancy.npz` | 规划器完整占据栅格、分辨率、原点、坐标系和扫描时间 |
 | `maps/occupancy.pgm`、`occupancy.yaml` | 可重新加载的标准地图图像与元数据 |
 | `maps/occupancy.png` | 地图预览：黑色障碍、白色空闲、灰色未知；蓝色轨迹、绿色起点、红色终点 |
 | `maps/inflated.*` | 同一规划器的障碍膨胀地图，格式同上 |
 | `maps/snapshots/*.npz`、`maps/maps.jsonl` | 约1Hz中间地图及索引，可查看建图过程 |
-| `maps/trajectory.jsonl` | `/localization/odom`的带时间戳位姿；本模式由雷达桥发布 |
+| `maps/trajectory.jsonl` | `/localization/odom` 的带时间戳位姿 |
 
 NPZ栅格为`int8[y,x]`，未知−1、空闲0、占据100；原点为左下角。
 PGM/PNG首行为图像顶部，因此导出时翻转Y轴；NPZ不翻转。
 地图覆盖未观测区域，不把遮挡/扇区外射线或灰色格子自动当作空地。
 
-## 启动记录组件
+## 合成连续导航录像
+
+运行[完整导航](NAVIGATION_SESSION.zh-CN.md)后，确认该轮已退出且生成了
+`view/video-manifest.json`。在主机仓库根目录执行以下命令。该工具仅读取本地存档，
+使用主机上的 Noto Sans CJK、Noto Sans Mono 和 FFmpeg，不接入设备、ROS 或云服务。
+
+```bash
+/usr/bin/python3 -m real_world_test_example.offline.navigation_video \
+  --run-directory 本轮目录 \
+  --ffmpeg /home/yezhengran/miniconda3/envs/unigoal/bin/ffmpeg
+```
+
+视频为 1920×1080 H.264，按原录像时间轴播放。每帧用深度曝光时间选择当时已记录的
+最近一次地图、位姿和路线，绝不提前展示后续地图数据。地图存档约 1 Hz，左上角标出
+对应快照时间。画面范围固定，初始前方朝右。绿色实线为定位估计的轨迹，黄色虚线为
+执行器接受的规划路径，圆环为该路线终点，可能是前沿点或中间目标。
+转向补图、等待恢复或无有效路线时不画路径。右侧显示控制状态、累计里程与相对航向。
+已有同名文件时拒绝覆盖，单独的 RGB-D 录像和原始深度继续保留。
+
+## 单独启动记录组件（早期雷达模式）
 
 独立构建为`outputs/build/tracer-recording-20261211/install/setup.bash`，继承front150及旧overlay。
 实机launch开启`map_ros/publish_occupancy_grid`，直接从C++规划器缓冲区导出
