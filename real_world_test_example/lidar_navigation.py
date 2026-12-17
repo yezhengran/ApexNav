@@ -19,34 +19,39 @@ def main(argv=None):
     p.add_argument('--scans', type=int, choices=(50, 600, 9000), default=50)
     p.add_argument('--with-camera', action='store_true')
     p.add_argument('--assist-calibration', type=Path, help='Optional RGB-D relative motion for sparse laser scans')
+    p.add_argument('--visual-calibration', type=Path, help='Direct RGB-D odometry, raw laser collision scans only')
     p.add_argument('--allow-diagnostic-calibration', action='store_true')
     p.add_argument('--registration-profile', choices=tuple(POLICIES), default='front150_relaxed')
     p.add_argument('--adaptive-keyframes', action='store_true')
     args = p.parse_args(argv)
     if args.assist_calibration and not args.with_camera:
         p.error('--assist-calibration requires --with-camera')
+    if args.visual_calibration and (not args.with_camera or args.scans != 9000 or args.assist_calibration
+            or args.adaptive_keyframes or args.registration_profile != 'front150_navigation'):
+        p.error('Direct RGB-D requires the navigation camera and collision-only laser')
     if args.adaptive_keyframes and (args.scans < 600 or args.registration_profile != 'front150_navigation'):
         p.error('Adaptive keyframes require the bounded front150 navigation profile')
     if not args.record:
         print(json.dumps(dict(starts_motion=False, opens_device=False, scan_profile='front150',
-            localization_source='lidar', rgbd_assist=bool(args.assist_calibration),
-            camera_role='object_detection_and_depth', occupancy_source='lidar',
+            localization_source='rgbd' if args.visual_calibration else 'lidar', rgbd_assist=bool(args.assist_calibration),
+            camera_role='object_detection_and_depth', occupancy_source='rgbd' if args.visual_calibration else 'lidar',
             scans=args.scans, starts_camera=args.with_camera if args.record else False,
             registration_profile=args.registration_profile, adaptive_keyframes=args.adaptive_keyframes)))
         return 0
     if args.output is None: p.error('--record requires a new --output directory')
-    assist_mount = None
-    if args.assist_calibration:
+    mount = None
+    calibration = args.assist_calibration or args.visual_calibration
+    if calibration:
         import cv2
         from .sensor_geometry import CameraMount
         cv2.setNumThreads(1)
-        assist_mount = CameraMount.from_dict(json.loads(args.assist_calibration.read_text()),
-                                             args.allow_diagnostic_calibration)
+        mount = CameraMount.from_dict(json.loads(calibration.read_text()), args.allow_diagnostic_calibration)
     args.output.mkdir(parents=True, exist_ok=False)
     sensors = ProbeSensors(args.output, revolution=args.scans == 600, navigation=args.scans == 9000, close_revolution=False,
         resolve_small_cycles=True, allow_resolution_fallback=True,
         max_keyframe_scans=10 if args.scans >= 600 else 0, scan_profile='front150',
-        registration_profile=args.registration_profile, assist_mount=assist_mount,
+        registration_profile=args.registration_profile, assist_mount=mount if args.assist_calibration else None,
+        visual_mount=mount if args.visual_calibration else None,
         adaptive_keyframes=args.adaptive_keyframes)
     cancelled = False
     failure = None

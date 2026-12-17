@@ -86,7 +86,7 @@ def _surface_patches(points, valid, radius, max_gap, max_ratio):
 
 
 def scan_cloud(ranges_mm, angle_min, angle_increment, *, beam_mask=None, min_samples=40,
-               sparse_surface_support=False, stats=None):
+               sparse_surface_support=False, stats=None, sparse_start=False):
     """Local surface samples for tracking, NOT an obstacle/free-space filter.
 
     Track 0.30..4.095 m; invalid/near/far beams remain unknown to this module.
@@ -109,7 +109,11 @@ def scan_cloud(ranges_mm, angle_min, angle_increment, *, beam_mask=None, min_sam
         valid &= mask
     indices, normals = _surface_patches(points, valid, 2, .12, .04)
     centers = len(indices)
-    if sparse_surface_support and min_samples//2 <= centers < 2*min_samples:
+    # A sparse first view can still supply enough distinct short patches.
+    # Only the reference seed uses the smaller long-window count. Keep the
+    # normal diversity, total sample count and both fit directions unchanged.
+    anchor_min = 8 if sparse_start and min_samples == 24 else min_samples//2
+    if sparse_surface_support and anchor_min <= centers < 2*min_samples:
         # Quantization noise on a single wall can make short-window normals
         # appear diverse. Require independent directions in the longer fits.
         spectrum = np.linalg.eigvalsh(normals.T@normals)

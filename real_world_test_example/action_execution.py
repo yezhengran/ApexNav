@@ -60,9 +60,9 @@ class PoseTimingError(StopProbe):
         self.diagnostics = dict(source=pose.get('source'), sequence=pose.get('sequence'),
                                 age_s=age_s, limit_s=limit_s,
                                 registration_profile=pose.get('registration_profile'))
-        self.transient = (pose.get('source') == 'lidar'
-            and pose.get('scan_profile') == 'front150'
-            and pose.get('registration_profile') == 'front150_navigation'
+        self.transient = (pose.get('scan_profile') == 'front150'
+            and ((pose.get('source') == 'lidar' and pose.get('registration_profile') == 'front150_navigation')
+                 or (pose.get('source') == 'rgbd' and pose.get('localization_mode') == 'rgbd_direct'))
             and math.isfinite(age_s) and limit_s < age_s <= .75)
         super().__init__('Environmental pose invalid or expired; no CAN fallback: '
                          f'{self.diagnostics}')
@@ -78,7 +78,7 @@ class PoseBacklogWait:
         if not error.transient: raise error
         if self.since is None: self.since = now
         if not math.isfinite(now) or not 0 <= now-self.since <= 1.:
-            raise StopProbe('Fresh laser pose unavailable for one second')
+            raise StopProbe('Fresh environmental pose unavailable for one second')
 
 
 def validate_request(request, token, previous_id, now_ns):
@@ -119,6 +119,8 @@ def validate_pose(pose, now):
             or stamp is None):
         raise StopProbe('Environmental pose invalid or expired; no CAN fallback')
     age, limit = now-stamp, .5 if source == 'rgbd' else .2
+    if source == 'rgbd' and pose.get('localization_mode') == 'rgbd_direct':
+        limit = .25
     if not 0 <= age <= limit:
         raise PoseTimingError(pose, age, limit)
 

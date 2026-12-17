@@ -11,7 +11,7 @@ import numpy as np
 
 from .laser_registration import (BidirectionalConsistencyRejected, LocalizationRejected,
     NumericalConvergenceRejected, POLICIES, register_pair, scan_cloud)
-from .laser_sector import beam_mask
+from .laser_sector import beam_mask, mapping_ranges
 
 
 class LaserTracker:
@@ -75,7 +75,8 @@ class LaserTracker:
             self.last_result = None
             raise
 
-    def _update(self, row, now):
+    def validate_scan(self, row, now):
+        """Check the raw acquisition sequence before matching or using ranges."""
         mono, tick = row.get('receive_monotonic_s'), row.get('sensor_ms')
         if (row.get('type') != 'scan' or type(row.get('index')) is not int
                 or row['index'] != self.sequence+1 or not 0 <= row['index'] < self.scan_count
@@ -92,11 +93,16 @@ class LaserTracker:
             host_dt = mono-old['receive_monotonic_s']
             if not .05 <= sensor_dt <= .25 or not 0 < host_dt <= .25 or abs(host_dt-sensor_dt) > .10:
                 raise LocalizationRejected('Laser time discontinuity or queued stream')
+        return mono, tick
+
+    def _update(self, row, now):
+        mono, tick = self.validate_scan(row, now)
         policy = POLICIES[self.registration_profile]
         samples = {}
         current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'],
                              beam_mask=self.beams, min_samples=policy.min_samples,
-                             sparse_surface_support=policy.sparse_surface_support, stats=samples)
+                             sparse_surface_support=policy.sparse_surface_support, stats=samples,
+                             sparse_start=self.adaptive_keyframes and self.first_cloud is None)
         # Count independent five-beam patches before the sparse supplement.
         # Hysteresis avoids changing the cadence at every noisy crossing.
         if self.adaptive_keyframes:
@@ -204,8 +210,11 @@ class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
     def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
                  allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None,
-                 registration_profile=None, adaptive_keyframes=False):
+                 registration_profile=None, adaptive_keyframes=False, collision_only=False):
         if scan_count not in (50, 600, 9000): raise ValueError('Invalid finite scan count')
+        if collision_only and (scan_count != 9000 or scan_profile != 'front150' or adaptive_keyframes):
+            raise ValueError('Raw collision scans require a separate front150 navigation session')
+        self.collision_only = collision_only
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
         self.max_keyframe_scans = max_keyframe_scans
@@ -245,6 +254,18 @@ class LiveLaserStream:
                         registration_profile=self.registration_profile, adaptive_keyframes=self.adaptive_keyframes)
                 elif row.get('type') == 'scan':
                     start = self.clock()
+                    if self.collision_only:
+                        # No ICP seed, identity pose, or registration result. Only
+                        # the acquisition sequence advances. The camera owns pose.
+                        mono, tick = self.tracker.validate_scan(row, start)
+                        _, valid = mapping_ranges(row['ranges_mm'], self.tracker.metadata, self.laser_mount)
+                        wall = row.get('receive_wall_s')
+                        if (not isinstance(wall, (int, float)) or not math.isfinite(wall)
+                                or wall <= 0 or valid.sum() < 40):
+                            raise LocalizationRejected('Invalid collision scan time or insufficient returns')
+                        self.tracker.sequence = row['index']
+                        self.tracker.previous_row = dict(sensor_ms=tick, receive_monotonic_s=mono)
+                        continue
                     self.tracker.update(row, start)
                     end = self.clock()
                     if end < start:
@@ -279,5 +300,6 @@ class LiveLaserStream:
                 raise
 
     def finish(self):
-        if self.error is not None or self.buffer or self.summary is None or len(self.records) != self.scan_count:
+        if (self.error is not None or self.buffer or self.summary is None
+                or len(self.records) != (0 if self.collision_only else self.scan_count)):
             raise LocalizationRejected('Live laser stream did not finish cleanly')

@@ -22,7 +22,9 @@ CHILD = r'''
 import sys, time
 from real_world_test_example import environment_pose, sensor_node
 class Receiver:
-    def __init__(self, path): self.source='rgbd' if sys.argv[4]=='rgbd' else 'lidar'; self.status={}
+    def __init__(self, path):
+        self.source='rgbd' if sys.argv[4]=='rgbd' else 'lidar'
+        self.status=dict(session_id='first',localization_mode='rgbd_direct') if self.source=='rgbd' else {}
     def start(self):
         self.origin=time.time()
         if sys.argv[4]=='startup': raise RuntimeError('synthetic unavailable interface')
@@ -53,7 +55,8 @@ raise SystemExit(sensor_node.main(['--run','--calibration',sys.argv[1],
     '--environment-pose','synthetic-pose.json',
     '--allow-diagnostic-calibration','--camera-url',sys.argv[2],
     '--output',sys.argv[3],'--seconds','4']+(['--camera-only'] if sys.argv[4].startswith('camera-only') else [])
-    +(['--publish-map-depth'] if sys.argv[4]=='camera-only-map' else [])))
+    +(['--publish-map-depth'] if sys.argv[4]=='camera-only-map' else [])
+    +(['--direct-visual'] if sys.argv[4]=='rgbd' else [])))
 '''
 
 

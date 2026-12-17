@@ -23,11 +23,15 @@ def arguments(argv=None):
     parser.add_argument('--seconds', type=int, default=30)
     parser.add_argument('--odometry-source', choices=('environment', 'can-diagnostic'), default='environment')
     parser.add_argument('--environment-pose', type=Path)
+    parser.add_argument('--direct-visual', action='store_true',
+        help='Publish RGB-D odometry and depth from a single camera session')
     parser.add_argument('--camera-only', action='store_true',
         help='An independent lidar bridge owns odometry and localization status')
     parser.add_argument('--publish-map-depth', action='store_true',
         help='Also send rectified map depth and the exposure-time optical pose in camera-only mode')
     args = parser.parse_args(argv)
+    if args.direct_visual and (args.camera_only or args.odometry_source != 'environment'):
+        parser.error('Direct visual mode must own environmental odometry')
     if args.publish_map_depth and not args.camera_only:
         parser.error('--publish-map-depth is an option for --camera-only')
     if args.camera_only and args.odometry_source != 'environment':
@@ -181,7 +185,7 @@ def run(args):
                 if self.session is not None and self.session!=frame['session_id']:
                     raise ValueError('Camera session changed; restart mapper and sensors')
                 self.session = frame['session_id']
-                if args.publish_map_depth:
+                if args.publish_map_depth or args.direct_visual:
                     calibration = (frame['depth'].shape, tuple(frame['intrinsic'].flat), tuple(frame['distortion']))
                     if self.map_calibration is not None and calibration != self.map_calibration:
                         raise ValueError('Camera calibration changed during RGB-D mapping')
@@ -200,7 +204,7 @@ def run(args):
                 if self.pending_frame is None:
                     self.pending_frame = frame
                 if not 0 <= time.time()-min(self.pending_frame['stamp'], self.pending_frame['depth_stamp']) <= .5:
-                    if not args.camera_only:
+                    if not (args.camera_only or args.direct_visual):
                         raise ValueError('Pending RGB-D exposure expired while waiting for pose')
                     # Discard the expired pending pair, retain the independently
                     # validated fresh pair fetched above. No old pose is reused.
@@ -209,6 +213,10 @@ def run(args):
                 try:
                     _, x, y, yaw, _, _ = receiver.sample(frame['stamp'])
                     _, dx, dy, dyaw, _, _ = receiver.sample(frame['depth_stamp'])
+                    if args.direct_visual and (receiver.source != 'rgbd'
+                            or receiver.status.get('localization_mode') != 'rgbd_direct'
+                            or receiver.status.get('session_id') != frame['session_id']):
+                        raise ValueError('RGB-D odometry and camera sessions differ')
                 except LookupError:
                     if time.monotonic()-self.last_camera<.5 or time.monotonic()-self.started<3:
                         return  # Wait for two real poses bracketing exposure; never extrapolate.
@@ -259,7 +267,7 @@ def run(args):
             except (SnapshotTimingError, URLError, TimeoutError) as exc:
                 self.camera_gaps.append(dict(wall_s=time.time(), reason=str(exc),
                     **getattr(exc, 'diagnostics', {})))
-                if args.camera_only and time.monotonic()-self.last_camera <= 2.:
+                if (args.camera_only or args.direct_visual) and time.monotonic()-self.last_camera <= 2.:
                     self.state('waiting_for_fresh_camera', reason=str(exc))
                     return  # Lidar still owns localization/collision; no invalid image is published.
                 self.fail('RGB-D: '+type(exc).__name__+': '+str(exc))

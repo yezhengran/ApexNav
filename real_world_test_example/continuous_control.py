@@ -4,7 +4,7 @@ from copy import deepcopy
 import threading
 import time
 
-from .action_execution import StopProbe, CollisionBlocked, validate_pose
+from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, validate_pose
 from .environment_pose import relative_motion
 
 
@@ -130,9 +130,11 @@ class Follower:
 
     def validate(self, pose, now):
         validate_pose(pose, now)
-        if (pose['source'] != 'lidar' or pose.get('session_id') != self.origin.get('session_id')
+        if (pose['source'] != self.origin['source'] or pose.get('session_id') != self.origin.get('session_id')
+                or (pose['source'] == 'rgbd' and (pose.get('localization_mode') != 'rgbd_direct'
+                    or not pose.get('session_id') or pose.get('scan_profile') != 'front150'))
                 or pose['sequence'] < self.previous_pose['sequence']):
-            raise StopProbe('Continuous navigation requires the same live laser session')
+            raise StopProbe('Continuous navigation requires the same live localization session')
 
     def command(self, route, pose, now, wall_ns, heartbeat_ns):
         self.tracking_point = None
@@ -144,6 +146,15 @@ class Follower:
         self.command_distance += abs(self.previous_command[0])*dt
         self.command_turn += abs(self.previous_command[1])*dt
         self.validate(pose, now)
+        if pose['source'] == 'rgbd':
+            # Leave a control tick before the independent hard 250 ms scan
+            # expiry. A fresh camera frame must never mask a late laser pair.
+            stamp = pose.get('collision_stamp_s')
+            if stamp is None:
+                raise StopProbe('Direct RGB-D requires a paired collision scan')
+            age = wall_ns*1e-9-stamp
+            if not 0 <= age <= .23:
+                raise PoseTimingError(pose, age, .23)
         if pose['sequence'] != self.previous_pose['sequence']:
             delta = relative_motion(self.previous_pose, pose)
             if delta['drive_axle_displacement_m'] > .12 or abs(delta['yaw_rad']) > math.radians(10):

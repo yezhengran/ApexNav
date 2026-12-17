@@ -33,7 +33,7 @@ class ProbeSensors:
     def __init__(self, output, *, resolve_small_cycles=False, revolution=False, laser_binary=None, laser_sha256=None,
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
                  max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None,
-                 assist_mount=None, adaptive_keyframes=False):
+                 assist_mount=None, adaptive_keyframes=False, visual_mount=None):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
@@ -56,6 +56,13 @@ class ProbeSensors:
         self.scan_profile = scan_profile
         self.laser_mount = None
         self.camera_motion = self.pose_assist = self.latest_motion = None
+        self.visual = None
+        if visual_mount is not None:
+            if (not navigation or scan_profile != 'front150' or assist_mount is not None
+                    or adaptive_keyframes or self.registration_profile != 'front150_navigation'):
+                raise ValueError('Direct visual odometry needs independent front150 collision scans')
+            from .rgbd_odometry import RgbdOdometry
+            self.visual = RgbdOdometry(visual_mount)
         if assist_mount is not None:
             if scan_profile != 'front150':
                 raise ValueError('RGB-D assistance requires front150 tracking')
@@ -103,7 +110,7 @@ class ProbeSensors:
         last_good = time.monotonic()
         try:
             while not self.quit_camera.is_set() and time.monotonic()-self.started < self.camera_seconds:
-                processing_start = None
+                processing_start = time.monotonic() if self.visual is not None else None
                 if self.camera.poll() is not None:
                     raise RuntimeError('Camera process exited')
                 try:
@@ -139,7 +146,9 @@ class ProbeSensors:
                     with self.lock:
                         self.frames.append(record)
                         self.latest_frame = record
-                    if self.camera_motion is not None:
+                    if self.visual is not None:
+                        self._record_visual_pose(frame)
+                    elif self.camera_motion is not None:
                         # Work off the laser thread. Never queue images or block
                         # publication of a new tracked scan on a PnP solve.
                         processing_start = time.monotonic()
@@ -147,9 +156,26 @@ class ProbeSensors:
                         with self.lock:
                             self.latest_motion = motion
                 elapsed = time.monotonic()-processing_start if processing_start is not None else 0.
-                self.quit_camera.wait(max(0., .2-elapsed))
+                self.quit_camera.wait(max(0., (.10 if self.visual is not None else .2)-elapsed))
         except Exception as exc:
             with self.lock: self.camera_error = type(exc).__name__+': '+str(exc)
+        finally:
+            if self.visual is not None:
+                self._publish_visual('error' if self.camera_error else 'stopped')
+
+    def _record_visual_pose(self, frame):
+        pose = self.visual.update(frame, time.time(), time.monotonic())
+        pose.update(localization_mode='rgbd_direct', scan_profile='front150',
+                    drive_axle_offset_m=self.laser_mount['drive_axle_offset_m'])
+        self.base_poses.append(pose)
+        if pose['matched']:
+            self._publish_visual('tracking')
+
+    def _publish_visual(self, state):
+        temporary = self.output/'environment-pose.tmp'
+        temporary.write_text(json.dumps(dict(state=state, source='rgbd', session_id=self.session_id,
+            error=self.camera_error, history=self.base_poses[-10:]))+'\n')
+        temporary.replace(self.output/'environment-pose.json')
 
     def camera_health(self):
         with self.lock:
@@ -194,7 +220,8 @@ class ProbeSensors:
             scan_count=self.scan_count, close_revolution=self.close_revolution, keyframes=self.revolution,
             allow_resolution_fallback=self.allow_resolution_fallback,
             max_keyframe_scans=self.max_keyframe_scans, scan_profile=self.scan_profile, laser_mount=self.laser_mount,
-            registration_profile=self.registration_profile, adaptive_keyframes=self.adaptive_keyframes)
+            registration_profile=self.registration_profile, adaptive_keyframes=self.adaptive_keyframes,
+            collision_only=self.visual is not None)
         try:
             with (self.output/'laser.jsonl').open('wb') as saved:
                 while True:
@@ -212,7 +239,13 @@ class ProbeSensors:
                             self._laser_failure(exc, 'tracking', stream.records[-1]['sequence'] if stream.records else None)
                             self._publish_state('error')
                         else:
-                            if stream.records:
+                            if self.visual is not None and row_is_scan(line):
+                                # Immutable raw scan, with its own acquisition clock.
+                                # Keep this file independent of the camera pose history.
+                                self.scan_snapshot = dict(session_id=self.session_id, scan_profile='front150',
+                                    metadata=stream.tracker.metadata, scan=json.loads(line))
+                                self._publish_state('scanning')
+                            elif stream.records:
                                 row = json.loads(line)
                                 converted = None
                                 if self.base_converter is not None and row_is_scan(line):
@@ -262,6 +295,12 @@ class ProbeSensors:
 
     def _publish_state(self, state):
         if self.base_converter is None: return
+        if self.visual is not None:
+            temporary = self.output/'laser-scan.tmp'
+            temporary.write_text(json.dumps(dict(self.scan_snapshot or {}, state=state,
+                source='collision_only', error=self.laser_error))+'\n')
+            temporary.replace(self.output/'laser-scan.json')
+            return
         temporary = self.output/'environment-pose.tmp'
         data = dict(self.scan_snapshot or {})
         data.update(state=state, source='lidar', session_id=self.session_id,
@@ -322,7 +361,10 @@ class ProbeSensors:
         (self.output/'laser-poses.json').write_text(json.dumps(poses, indent=2)+'\n')
         if self.base_converter is not None:
             (self.output/'base-poses.json').write_text(json.dumps(self.base_poses, indent=2)+'\n')
-        return dict(completed=not errors and len(frames) >= 5 and len(poses) == self.scan_count and summary is not None,
+        tracked = (len(self.base_poses) == len(frames) if self.visual is not None else len(poses) == self.scan_count)
+        return dict(completed=not errors and len(frames) >= 5 and tracked and summary is not None,
+                    localization_source='rgbd' if self.visual is not None else 'lidar',
+                    visual_poses=len(self.base_poses) if self.visual is not None else 0,
                     resolve_small_cycles=self.resolve_small_cycles,
                     allow_resolution_fallback=self.allow_resolution_fallback,
                     max_keyframe_scans=self.max_keyframe_scans,

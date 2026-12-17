@@ -113,7 +113,7 @@ def run_stream(node, args, io, sensors, cancelled):
                     status.header.stamp = node.get_clock().now().to_msg(); status.header.frame_id = 'world'
                     pub.publish(status)
                     log.write(json.dumps(dict(stamp_ns=time.time_ns(), route_id=follower.route_id,
-                        xy_m=pose['xy_m'], yaw_rad=pose['yaw_rad'], source='lidar',
+                        xy_m=pose['xy_m'], yaw_rad=pose['yaw_rad'], source=pose['source'],
                         command_mm_mrad_s=command, stopped=stopped,
                         tracking_point_xy_m=follower.tracking_point,
                         distance_m=follower.distance, turn_rad=follower.turn,

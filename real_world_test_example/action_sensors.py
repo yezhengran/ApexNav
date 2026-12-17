@@ -1,5 +1,6 @@
 """Independent collision worker over finite ProbeSensors output; no devices/TX."""
 import copy
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -27,10 +28,61 @@ def dense_points(depth, intrinsic, rotation, translation):
     return camera@rotation.T+translation
 
 
+def visual_scan_pose(data, receiver, now_mono, now_wall):
+    """Associate a raw collision scan to a measured camera pose, never to a grid.
+
+    URG has receipt timestamps only. Limit the extra pairing offset in both
+    clock domains; never replace either device's timestamp or project forward.
+    """
+    if (data.get('state') != 'scanning' or data.get('source') != 'collision_only'
+            or data.get('session_id') != receiver.session or data.get('error')
+            or data.get('scan_profile') != 'front150' or receiver.source != 'rgbd'):
+        raise StopProbe('Invalid independent collision stream')
+    scan = data['scan']
+    mono, wall = scan['receive_monotonic_s'], scan['receive_wall_s']
+    if (not 0 <= now_mono-mono <= .25 or not 0 <= now_wall-wall <= .25
+            or abs((now_mono-mono)-(now_wall-wall)) > .02):
+        raise StopProbe('Independent collision scan expired or clock changed')
+    latest = receiver.status
+    if (latest.get('localization_mode') != 'rgbd_direct' or not latest.get('session_id')
+            or any(p.get('session_id') != latest['session_id'] for p in receiver.history)):
+        raise StopProbe('Invalid RGB-D session')
+    nearest = min(receiver.history, key=lambda p: abs(p['exposure_wall_s']-wall))
+    if (nearest.get('localization_mode') != 'rgbd_direct' or nearest.get('scan_profile') != 'front150'
+            or nearest.get('source') != 'rgbd'):
+        raise StopProbe('Invalid collision observation origin')
+    if (not nearest.get('matched') or not abs(nearest['exposure_wall_s']-wall) <= .08
+            or not abs(nearest['exposure_monotonic_s']-mono) <= .08):
+        return None
+    return nearest
+
+
+class VisualScanPairs:
+    """Hold at most one preceding scan while a visual solve is in flight."""
+    def __init__(self):
+        self.recent = deque(maxlen=2)
+
+    def select(self, data, receiver, last_scan, now_mono, now_wall):
+        current = visual_scan_pose(data, receiver, now_mono, now_wall)
+        index = data['scan']['index']
+        if self.recent and index < self.recent[-1]['scan']['index']:
+            raise StopProbe('Independent collision scan sequence regressed')
+        if not self.recent or index > self.recent[-1]['scan']['index']:
+            self.recent.append(data)
+        if index == last_scan or current is not None:
+            return data, current
+        previous = self.recent[0]
+        scan = previous['scan']
+        if (last_scan < scan['index'] < index and now_mono-scan['receive_monotonic_s'] <= .25
+                and now_wall-scan['receive_wall_s'] <= .25):
+            return previous, visual_scan_pose(previous, receiver, now_mono, now_wall)
+        return data, None
+
+
 class ActionSensors:
     def __init__(self, directory, calibration, *, allow_diagnostic=False, padding=.1, self_mask=None,
                  collision_source='rgbd-lidar', initial_clearance=0., scan_profile='full',
-                 continuous_padding=.04):
+                 continuous_padding=.04, localization_source='lidar'):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.directory = Path(directory)
@@ -38,6 +90,10 @@ class ActionSensors:
             raise ValueError('Unknown collision source')
         self.collision_source = collision_source
         self.scan_profile = scan_profile
+        self.localization_source = localization_source
+        if localization_source not in ('lidar','rgbd') or (localization_source == 'rgbd'
+                and (collision_source != 'lidar-plane' or scan_profile != 'front150' or continuous_padding < .04)):
+            raise ValueError('Direct RGB-D requires front150 collision and at least 4 cm padding')
         if not .02 <= continuous_padding <= padding:
             raise ValueError('Continuous mounting margin must be at least 2 cm and within normal padding')
         self.continuous_padding = continuous_padding
@@ -66,6 +122,7 @@ class ActionSensors:
 
     def _run(self):
         pending = None
+        pairs = VisualScanPairs()
         pose_wait = PoseBacklogWait()
         try:
             while not self.quit.is_set():
@@ -79,7 +136,7 @@ class ActionSensors:
                     self.quit.wait(.01)
                     continue
                 if self.scan_profile == 'front150' and (
-                        self.receiver.status.get('source') != 'lidar'
+                        self.receiver.status.get('source') != self.localization_source
                         or self.receiver.status.get('scan_profile') != 'front150'):
                     raise StopProbe('Front150 requires matching laser pose history profile/source')
                 snapshot = getattr(self.receiver, 'snapshot', None)
@@ -87,12 +144,14 @@ class ActionSensors:
                         else json.loads((self.directory/'laser-scan.json').read_text()))
                 if data['session_id'] != self.receiver.session:
                     raise StopProbe('Laser collision/localization sessions differ')
-                scan, pose, meta = data['scan'], data['pose'], data['metadata']
+                visual = self.localization_source == 'rgbd'
+                scan, meta = data['scan'], data['metadata']
+                pose = self.receiver.status if visual else data['pose']
                 if (data.get('scan_profile', 'full') != self.scan_profile
                         or pose.get('scan_profile', 'full') != self.scan_profile):
                     raise StopProbe('Collision/localization laser scan profiles differ')
-                if self.scan_profile == 'front150' and pose.get('source') != 'lidar':
-                    raise StopProbe('Front150 control requires laser localization')
+                if self.scan_profile == 'front150' and pose.get('source') != self.localization_source:
+                    raise StopProbe('Front150 localization source changed')
                 LaserTracker(meta)  # Recheck the physical scanner/angular contract.
                 try:
                     validate_pose(pose, time.monotonic())
@@ -101,7 +160,7 @@ class ActionSensors:
                     pose_wait.hold(exc, time.monotonic())
                     self.quit.wait(.01)
                     continue
-                if (scan['index'] != pose['sequence']
+                if not visual and (scan['index'] != pose['sequence']
                         or scan['receive_wall_s'] != pose['receive_wall_s']
                         or scan['receive_monotonic_s'] != pose['receive_monotonic_s']):
                     raise StopProbe('Collision scan/pose identity mismatch')
@@ -110,6 +169,16 @@ class ActionSensors:
                 pose_wait.clear()
                 if scan['index'] < self.last_scan:
                     raise StopProbe('Collision scan sequence regressed')
+                scan_pose = pose
+                if visual:
+                    paired, scan_pose = pairs.select(data, self.receiver, self.last_scan, time.monotonic(), time.time())
+                    scan, meta = paired['scan'], paired['metadata']
+                    if scan['index'] == self.last_scan or scan_pose is None:
+                        # New odometry never refreshes an old collision timestamp.
+                        if self.last_scan >= 0:
+                            with self.lock: self.latest = copy.deepcopy(pose)
+                        self.quit.wait(.01)
+                        continue
                 if scan['index'] > self.last_scan:
                     ranges, valid = mapping_ranges(scan['ranges_mm'], meta, self.laser_mount, self.scan_profile)
                     if ranges.shape != (682,) or not np.isfinite(ranges).all():
@@ -121,7 +190,7 @@ class ActionSensors:
                     angles = meta['angle_min_rad']+np.arange(len(ranges))*meta['angle_increment_rad']
                     if self.collision_source == 'lidar-plane':
                         scene = copy.copy(self.scene)
-                        scene.update_scan(ranges, angles, valid, self.laser_mount, pose, scan['receive_wall_s'])
+                        scene.update_scan(ranges, angles, valid, self.laser_mount, scan_pose, scan['receive_wall_s'])
                         with self.lock:
                             self.scene = scene
                             self.latest = copy.deepcopy(pose)
@@ -176,6 +245,8 @@ class ActionSensors:
     def pose(self):
         with self.lock:
             error, pose = self.error, copy.deepcopy(self.latest)
+            if pose is not None and self.localization_source == 'rgbd':
+                pose['collision_stamp_s'] = self.scene.scan_stamp
         if error: raise StopProbe(error)
         if pose is None: raise LookupError('Waiting for collision/localization worker')
         return pose

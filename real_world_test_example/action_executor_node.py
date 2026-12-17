@@ -170,6 +170,7 @@ def arguments(argv=None):
     p.add_argument('--navigation-session', action='store_true',
                    help='Explicit bounded whole-task profile: at most 64 actions, 6 m, 720 degrees, 840 s')
     p.add_argument('--motion-profile', choices=tuple(MOTION_TOLERANCES), default='strict')
+    p.add_argument('--localization-source', choices=('lidar','rgbd'), default='lidar')
     p.add_argument('--task-token', type=int)
     p.add_argument('--sensor-directory', type=Path)
     p.add_argument('--calibration', type=Path)
@@ -187,6 +188,10 @@ def arguments(argv=None):
     p.add_argument('--seconds', type=float, default=45.)
     args = p.parse_args(argv)
     args.continuous_padding = .02 if args.continuous and args.motion_profile == 'navigation' else .04
+    if args.localization_source == 'rgbd':
+        if not args.continuous or args.motion_profile != 'navigation':
+            p.error('Direct visual pose requires continuous navigation with laser collision checks')
+        args.continuous_padding = .04
     if args.execute and (not args.task_token or args.task_token <= 0 or any(v is None for v in
                         (args.sensor_directory, args.output))
                         or (args.collision_source == 'rgbd-lidar' and args.calibration is None)):
@@ -253,7 +258,7 @@ def main(argv=None):
     args = arguments(argv)
     if not args.execute:
         print(json.dumps(dict(mode='offline-plan', continuous=args.continuous, opens_device=False, starts_motion=False,
-            smooth_tracking=args.smooth_tracking,
+            smooth_tracking=args.smooth_tracking, pose_source=args.localization_source,
             action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
             requires_observed_floor=args.collision_source=='rgbd-lidar',
@@ -272,7 +277,7 @@ def main(argv=None):
     report = dict(task_token=args.task_token, continuous=args.continuous, receipts=[], completed=False,
         smooth_tracking=args.smooth_tracking,
         motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
-        pose_source='lidar', can_role='fault_checks_only',
+        pose_source=args.localization_source, can_role='fault_checks_only',
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
         scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
         limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,
@@ -294,7 +299,7 @@ def main(argv=None):
             allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
             self_mask=args.laser_self_mask, collision_source=args.collision_source,
             initial_clearance=args.initial_clearance_m, scan_profile=args.scan_profile,
-            continuous_padding=args.continuous_padding)
+            continuous_padding=args.continuous_padding, localization_source=args.localization_source)
         report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
         sensors.start()
         for sig in (signal.SIGINT, signal.SIGTERM):
