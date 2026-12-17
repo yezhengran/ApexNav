@@ -19,6 +19,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (first_init) {
     node_->declare_parameter("navigation.step_sync", false);
     node_->declare_parameter("navigation.continuous", false);
+    node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
     node_->declare_parameter("review.late_step", 350);
     node_->declare_parameter("review.lineage", false);
@@ -444,6 +445,24 @@ void ExplorationFSM::continuousTick()
       continuous_face_=false;
       if (continuous_scan_yaw_ >= 2*M_PI-.02) { continuous_scan_yaw_=2*M_PI; continuous_scan_started_=false; continuous_scan_done_=true; }
       bool checkpoint=maybeReviewAutomatic();
+      const bool prefer_target = node_->get_parameter("navigation.prefer_confirmed_target").as_bool();
+      // A single initial crop below the direct review threshold needs a
+      // second real observation for fusion. Do this once before turning away.
+      if (prefer_target && !checkpoint && !continuous_scan_started_ && !continuous_scan_done_ &&
+          !active_view_.id && review_step_ == 0 && reviewed_revisions_.empty() &&
+          !evidence_revisions_.empty()) {
+        fd_->newest_action_ = ACTION::OBSERVE;
+        checkpoint = true;
+      }
+      // A physical panorama is for discovery. Once the normal review and
+      // path checks succeed, let the shared planner select the approach now.
+      if (prefer_target && !checkpoint && !continuous_scan_done_ && !active_view_.id &&
+          expl_manager_->reachableConfirmedTarget(fd_->odom_pos_) >= 0) {
+        continuous_scan_started_ = false;
+        continuous_scan_done_ = true;
+        review_replan_ = true;
+        RCLCPP_INFO(node_->get_logger(), "Leaving panorama for a reachable confirmed target");
+      }
       if (!checkpoint && !continuous_scan_done_ && !active_view_.id) {
         continuous_scan_started_=true;
         updateFrontierAndObject();

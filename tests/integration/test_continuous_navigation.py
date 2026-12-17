@@ -17,9 +17,11 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, Point
 from nav_msgs.msg import Odometry, OccupancyGrid
 from sensor_msgs.msg import LaserScan
+from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
 from std_msgs.msg import Header, Bool, Int32, String, Empty
 from visualization_msgs.msg import Marker
-from plan_env.msg import NavigationObservation, ContinuousRoute, ContinuousStatus
+from plan_env.msg import (NavigationObservation, ContinuousRoute, ContinuousStatus,
+                          DetectionAssociation, ReviewEvidence, ScoredReviewResult)
 from plan_env.srv import ApplyObservation
 from tests.integration.test_action_executor import CHILD as DISCRETE_CHILD
 from tests.integration.test_physical_objectnav import terminate
@@ -66,6 +68,12 @@ DEFERRED_CHILD=STREAM_CHILD.replace("'--continuous',", "'--continuous','--defer-
 
 class ContinuousNavigationROS(unittest.TestCase):
     def test_real_shared_fsm_accepts_moving_observation_without_rewinding_laser_pose(self):
+        self.shared_planner()
+
+    def test_visible_confirmed_reachable_object_takes_priority_over_panorama(self):
+        self.shared_planner(visible=True)
+
+    def shared_planner(self, visible=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
@@ -80,6 +88,12 @@ class ContinuousNavigationROS(unittest.TestCase):
                 trigger=node.create_publisher(PoseStamped,'/move_base_simple/goal',10)
                 pause=node.create_publisher(Bool,PREFIX+'perception_pause',10)
                 status_pub=node.create_publisher(ContinuousStatus,PREFIX+'continuous_status',1)
+                evidence=node.create_publisher(ReviewEvidence,PREFIX+'review_evidence',10)
+                review=node.create_publisher(ScoredReviewResult,PREFIX+'scored_review_result',10)
+                finished=node.create_publisher(Int32,PREFIX+'state',10)
+                associations=[];acks=[]
+                node.create_subscription(DetectionAssociation,'/detector/associations',associations.append,10)
+                node.create_subscription(Int32,PREFIX+'review_ack',acks.append,10)
                 routes=[];actions=[];markers=[]
                 node.create_subscription(ContinuousRoute,PREFIX+'route',routes.append,10)
                 node.create_subscription(Int32,PREFIX+'plan_action',actions.append,10)
@@ -109,6 +123,11 @@ class ContinuousNavigationROS(unittest.TestCase):
                 f.detections.header=copy.deepcopy(f.depth.header)
                 for p in (f.camera_pose,f.robot_pose):p.header=copy.deepcopy(f.depth.header);p.pose.pose.orientation.w=1.
                 f.camera_pose.pose.pose.position.z=.76
+                if visible:
+                    xyz=np.array([[x,y,z] for x in np.arange(1.42,1.61,.04)
+                                  for y in np.arange(-.12,.13,.04) for z in np.arange(.4,.7,.05)])
+                    f.detections.point_clouds=[create_cloud_xyz32(f.depth.header,xyz.astype(np.float32))]
+                    f.detections.confidence_scores=[.65];f.detections.label_indices=[0]
                 def apply():
                     future=client.call_async(ApplyObservation.Request(observation=f))
                     until=time.monotonic()+5
@@ -117,6 +136,31 @@ class ContinuousNavigationROS(unittest.TestCase):
                 apply();spin(.5)
                 self.assertTrue(any(r.episode_token==42 and r.mode==0 and
                                     r.reason=='waiting_for_trigger' for r in routes))
+                if visible:
+                    self.assertEqual(list(associations[-1].candidate_ids),[1])
+                    evidence.publish(ReviewEvidence(episode_token=42,observation_id=0,
+                        candidate_ids=[1],revisions=[0],comparison_candidate_ids=[1]))
+                    spin(.2);trigger.publish(PoseStamped());spin(.8)
+                    self.assertEqual([a.data for a in actions],[11])
+                    stamp=node.get_clock().now().to_msg()
+                    f.observation_id=f.detections.observation_id=1
+                    for part in (f.depth,f.camera_pose,f.robot_pose,f.detections,f.detections.point_clouds[0]):
+                        part.header.stamp=stamp
+                    apply();spin(.2)
+                    self.assertEqual(list(associations[-1].candidate_ids),[1])
+                    evidence.publish(ReviewEvidence(episode_token=42,observation_id=1,
+                        candidate_ids=[1],revisions=[1],comparison_candidate_ids=[1]))
+                    spin(.1);finished.publish(Int32(data=2));spin(.8)
+                    self.assertEqual([a.data for a in actions],[11,8])
+                    review.publish(ScoredReviewResult(episode_token=42,observation_id=1,
+                        candidate_id=1,decision=1,target_confidence=.91))
+                    spin(.2);self.assertEqual([a.data for a in acks],[1])
+                    finished.publish(Int32(data=2));spin(1.)
+                    self.assertFalse(any(r.mode==2 for r in routes))
+                    self.assertEqual(routes[-1].mode,1,[(r.mode,r.reason) for r in routes[-5:]])
+                    self.assertGreater(len(routes[-1].points),1)
+                    self.assertGreater(routes[-1].points[-1].x,.4)
+                    return
                 trigger.publish(PoseStamped());spin(.8)
                 scan_routes=[r for r in routes if r.mode==2]
                 self.assertTrue(scan_routes)

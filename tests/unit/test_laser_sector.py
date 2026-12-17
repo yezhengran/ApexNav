@@ -35,6 +35,43 @@ def room_scan(meta, x=0., y=0., yaw=0.):
 
 
 class FrontSectorTests(unittest.TestCase):
+    def test_sparse_front_view_recovers_motion_without_reusing_beams(self):
+        rows=fixture();meta=rows[0];mask=beam_mask(meta,MOUNT)
+        # Several short returns on three different room walls. Each has
+        # five-beam centers, but not enough centers alone to register.
+        keep=np.zeros(682,bool)
+        for i in (158,192,232,285,355,409,485,525):keep[i:i+6]=True
+        scans=[]
+        for raw in (room_scan(meta),room_scan(meta,.01,-.004,.006)):
+            raw=np.asarray(raw);raw[~keep]=0;raw[~mask]=1800
+            scans.append(raw.tolist())
+        options=dict(beam_mask=mask,min_samples=24)
+        args=(scans[0],meta['angle_min_rad'],meta['angle_increment_rad'])
+        with self.assertRaises(LocalizationRejected):scan_cloud(*args,**options)
+        cloud=scan_cloud(*args,**options,sparse_surface_support=True)
+        indices=np.rint((np.arctan2(cloud.points[:,1],cloud.points[:,0])-args[1])/args[2]).astype(int)
+        self.assertEqual(len(indices),len(set(indices)))
+        self.assertTrue(np.all(keep[indices-1]&keep[indices]&keep[indices+1]))
+        tracker=LaserTracker(meta,scan_profile='front150',laser_mount=MOUNT,
+            registration_profile='front150_navigation',keyframes=True)
+        for row,raw in zip(rows[1:3],scans):
+            result=tracker.update(dict(row,ranges_mm=raw),row['receive_monotonic_s'])
+        self.assertGreater(result['surface_samples']['three_beam'],0)
+        np.testing.assert_allclose(result['xy_m'],[.01,-.004],atol=.003)
+        self.assertAlmostEqual(result['yaw_rad'],.006,delta=.002)
+
+    def test_sparse_support_still_requires_structure_and_observable_motion(self):
+        rows=fixture();meta=rows[0];a=meta['angle_min_rad']+np.arange(682)*meta['angle_increment_rad']
+        for n in (3,6):
+            raw=np.zeros(682,int)
+            for i in range(240,450,12):raw[i:i+n]=np.rint(1600/np.cos(a[i:i+n]))
+            tracker=LaserTracker(meta,scan_profile='front150',laser_mount=MOUNT,
+                registration_profile='front150_navigation')
+            with self.subTest(width=n),self.assertRaisesRegex(LocalizationRejected,
+                    'surface samples' if n==3 else 'Degenerate'):
+                for row in rows[1:3]:tracker.update(dict(row,ranges_mm=raw.tolist()),row['receive_monotonic_s'])
+            with self.assertRaises(LocalizationRejected):tracker.sample(100.12)
+
     def test_navigation_registration_accepts_lower_overlap_without_dead_reckoning(self):
         from tests.unit.test_laser_registration import room
         previous=room(); points=previous.points.copy()

@@ -12,6 +12,9 @@ RGB-D用于目标检测、深度与复查。保持原融合、条件Qwen、Top5�
 实际结果如实写入回执，不把容差范围内的结果改成理想值。
 雷达配准采用`front150_navigation`，允许25%重叠、5cm中位残差、10cm的80分位残差、
 正反配准差最多4cm/2°；这些是接受界限，不是精度保证。
+仅 `front150_navigation` 档在五束连续有效回波提取出 12–47 个表面点时，先确认长窗口的
+法向有不同方向，再用更严格的三束窗口补充真实测点。每束最多贡献一个点，仍需至少 24 个
+匹配点。原始扫描、视野、占据地图和碰撞检查不变。记录中的 `surface_samples` 分别给出两种数量。
 仅导航档在旧关键帧双向一致性失败时，允许同一新鲜扫描改与紧邻上一成功扫描匹配一次；
 全部质量门槛保持，成功才更新参考。替代失败仍锁止，不能恢复过期或已失效定位。
 每帧保存参考替换证据，首次及退出故障另存`sensors/laser-errors.json`，见
@@ -30,7 +33,10 @@ RGB-D用于目标检测、深度与复查。保持原融合、条件Qwen、Top5�
 这不是旧`ExplorationFSM_traj`的简化目标逻辑。雷达约10Hz持续定位/占据建图，
 同一前沿/候选/环带规划器每0.5秒重规划，发布10Hz路线心跳；独立CAN执行器50Hz
 按当前雷达位姿跟随完整A*折线，0.3m前视、限加速度，路线更新不强制停车。
-初始扫描改为按雷达累计角度连续左转一圈，中途语义核验可暂停，随后补齐剩余角度。
+默认按雷达累计角度连续左转补图。连续实机规划器默认启用 `prefer_confirmed_target`。
+首帧已有可用候选但尚未触发核验时，在原地取一次新观测用于融合。原有核验和路径检查通过后，
+可提前结束补图，直接进入共享目标选择和接近流程。没有可达的已确认目标时继续补图。
+启动规划器时指定 `prefer_confirmed_target:=false` 可恢复原全景优先顺序。
 
 DINO/SAM/ITM在单独线程中只处理一张固定曝光图像，不排队积压旧帧；ROS继续处理
 心跳与目标事件。世界坐标投影仍使用曝光时的相机/底盘位姿，旧推理结果不覆盖
@@ -80,14 +86,14 @@ Qwen核验、比较、主动观测的指定采样点仍停车；采样点必须�
 以主机普通账号运行；容器`apexnav-jazzy-egl`使用现有host网络。
 `--output`、安装参数、账本、overlay都必须位于同一仓库bind mount，输出目录不能已存在。
 预先构建`urg_capture_navigation`及其源码/二进制SHA清单，不在启动时临时改代码。
-当前C++独立overlay为`outputs/build/tracer-continuous-clearance-20261211/install/setup.bash`，
-继承`tracer-continuous-20261211`、`tracer-session-20261211`及`tracer-recording-20261211`。
+当前C++独立overlay为`outputs/build/tracer-plant-priority-20261217/install/setup.bash`，
+继承`tracer-continuous-clearance-20261211`及其下层构建。
 
 ```bash
 /usr/bin/python3 -m real_world_test_example.navigation_session --execute --cloud-review \
   --output <新的任务目录> --calibration <相机外参.json> \
   --laser-self-mask <支架掩膜.json> --budget-ledger <原任务账本.json> \
-  --overlay outputs/build/tracer-continuous-clearance-20261211/install/setup.bash \
+  --overlay outputs/build/tracer-plant-priority-20261217/install/setup.bash \
   --ffmpeg /home/yezhengran/miniconda3/envs/unigoal/bin/ffmpeg
 ```
 

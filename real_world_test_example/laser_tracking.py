@@ -87,8 +87,11 @@ class LaserTracker:
             host_dt = mono-old['receive_monotonic_s']
             if not .05 <= sensor_dt <= .25 or not 0 < host_dt <= .25 or abs(host_dt-sensor_dt) > .10:
                 raise LocalizationRejected('Laser time discontinuity or queued stream')
+        policy = POLICIES[self.registration_profile]
+        samples = {}
         current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'],
-                             beam_mask=self.beams, min_samples=POLICIES[self.registration_profile].min_samples)
+                             beam_mask=self.beams, min_samples=policy.min_samples,
+                             sparse_surface_support=policy.sparse_surface_support, stats=samples)
         if self.first_cloud is None:
             self.first_cloud = self.key_cloud = current
         quality = None
@@ -156,7 +159,7 @@ class LaserTracker:
             xy_m=self.pose[:2, 2].tolist(), yaw_rad=self.yaw, matched=self.sequence > 0,
             coordinate_frame='laser_unaligned', time_is_synchronized=False,
             diagnostic_only=True, navigation_ready=False, quality=quality, loop_closure=closure,
-            scan_profile=self.scan_profile, selected_beams=int(self.beams.sum()),
+            scan_profile=self.scan_profile, selected_beams=int(self.beams.sum()), surface_samples=samples,
             registration_profile=self.registration_profile,
             keyframe_index=self.key_index if self.keyframes else None)
         return self.processing_sample(now)

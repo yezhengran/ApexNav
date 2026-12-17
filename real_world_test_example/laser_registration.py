@@ -36,6 +36,7 @@ class Cloud:
 @dataclass(frozen=True)
 class RegistrationPolicy:
     min_samples: int = 40
+    sparse_surface_support: bool = False
     correspondence_m: float = .10
     overlap: float = .55
     condition_ratio: float = .002
@@ -62,7 +63,7 @@ POLICIES = {
         closure_translation_m=.025, closure_angle_deg=1.),
     # User-selected navigation precision. Keep observable geometry and two-way
     # consistency, but tolerate sparser overlap and centimetre-scale residuals.
-    'front150_navigation': RegistrationPolicy(min_samples=24, correspondence_m=.18,
+    'front150_navigation': RegistrationPolicy(min_samples=24, sparse_surface_support=True, correspondence_m=.18,
         overlap=.25, condition_ratio=.0001, median_residual_m=.05, tail_residual_m=.10,
         tail_quantile=.8, iterations=50, translation_tolerance_m=.001, angle_tolerance_rad=.0005,
         fallback_translation_m=.003, fallback_angle_rad=.0015,
@@ -70,11 +71,26 @@ POLICIES = {
 }
 
 
-def scan_cloud(ranges_mm, angle_min, angle_increment, *, beam_mask=None, min_samples=40):
+def _surface_patches(points, valid, radius, max_gap, max_ratio):
+    width = 2*radius+1
+    windows = np.arange(radius, len(points)-radius)[:, None]+np.arange(-radius, radius+1)
+    patches = points[windows]
+    centered = patches-patches.mean(axis=1, keepdims=True)
+    covariance = np.einsum('nki,nkj->nij', centered, centered)/width
+    values, vectors = np.linalg.eigh(covariance)
+    good = (valid[windows].all(axis=1)
+            & (np.linalg.norm(np.diff(patches, axis=1), axis=2).max(axis=1) < max_gap)
+            & (values[:, 1] > .000025)
+            & (values[:, 0] < max_ratio*values[:, 1]))
+    return windows[good, radius], vectors[good, :, 0]
+
+
+def scan_cloud(ranges_mm, angle_min, angle_increment, *, beam_mask=None, min_samples=40,
+               sparse_surface_support=False, stats=None):
     """Local surface samples for tracking, NOT an obstacle/free-space filter.
 
     Track 0.30..4.095 m; invalid/near/far beams remain unknown to this module.
-    Adjacent five-beam windows cannot cross a missing return or depth edge.
+    Contiguous windows cannot cross a missing return or depth edge.
     Raw scans must remain available to the separate collision/map consumer.
     """
     raw = np.asarray(ranges_mm)
@@ -91,17 +107,27 @@ def scan_cloud(ranges_mm, angle_min, angle_increment, *, beam_mask=None, min_sam
         if mask.shape != valid.shape or mask.dtype.kind != 'b':
             raise LocalizationRejected('Invalid localization beam mask')
         valid &= mask
-    offsets = np.arange(-2, 3)
-    windows = np.arange(2, len(raw)-2)[:, None]+offsets
-    patches = points[windows]
-    centered = patches-patches.mean(axis=1, keepdims=True)
-    covariance = np.einsum('nki,nkj->nij', centered, centered)/5
-    values, vectors = np.linalg.eigh(covariance)
-    good = (valid[windows].all(axis=1)
-            & (np.linalg.norm(np.diff(patches, axis=1), axis=2).max(axis=1) < .12)
-            & (values[:, 1] > .000025)
-            & (values[:, 0] < .04*values[:, 1]))
-    cloud = Cloud(points[2:-2][good], vectors[good, :, 0])
+    indices, normals = _surface_patches(points, valid, 2, .12, .04)
+    centers = len(indices)
+    if sparse_surface_support and min_samples//2 <= centers < 2*min_samples:
+        # Quantization noise on a single wall can make short-window normals
+        # appear diverse. Require independent directions in the longer fits.
+        spectrum = np.linalg.eigvalsh(normals.T@normals)
+        if spectrum[0] < .01*spectrum[1]:
+            raise LocalizationRejected('Degenerate sparse view: nearly parallel surface normals')
+        # Only supplement short, contiguous surfaces in sparse views. Require
+        # tighter gaps and straighter patches, keeping the five-beam normal
+        # wherever available. Each real beam contributes at most one point.
+        short, short_normals = _surface_patches(points, valid, 1, .08, .02)
+        extra = ~np.isin(short, indices)
+        indices = np.concatenate((indices, short[extra]))
+        normals = np.vstack((normals, short_normals[extra]))
+    if stats is not None:
+        stats.update(five_beam=centers, three_beam=len(indices)-centers)
+    cloud = Cloud(points[indices], normals)
+    if len(indices) < min_samples:
+        raise LocalizationRejected(f'Insufficient or invalid surface samples: {len(indices)}/{min_samples} '
+                                   f'({centers} centers)')
     _validate_cloud(cloud, min_samples)
     return cloud
 

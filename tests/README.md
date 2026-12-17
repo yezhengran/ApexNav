@@ -430,3 +430,19 @@ OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:docker /usr/bin/py
 ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest tests.integration.test_continuous_navigation \
   tests.integration.test_physical_objectnav tests.integration.test_action_executor -v
 ```
+
+2026-12-17 [连续导航 005](../docs/experiments/2026-12-17-tracer-plant-priority.zh-CN.md)
+的稀疏配准与可达目标优先通过 129 项单元和 9 项 ROS 集成测试。新构建仅编译
+`exploration_manager`，继承 `tracer-continuous-clearance-20261211`。使用合成传感器和模拟核验。
+
+```bash
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:docker /usr/bin/python3 -m unittest \
+  tests.unit.test_laser_sector tests.unit.test_laser_tracking tests.unit.test_laser_registration \
+  tests.unit.test_environment_pose tests.unit.test_probe_sensors tests.unit.test_navigation_session \
+  tests.unit.test_continuous_control tests.unit.test_physical_objectnav tests.unit.test_continuous_clearance -q
+# 容器内加载 ROS Jazzy 及 tracer-plant-priority-20261217 overlay，使用独立域
+ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest \
+  tests.integration.test_continuous_navigation.ContinuousNavigationROS.test_visible_confirmed_reachable_object_takes_priority_over_panorama \
+  tests.integration.test_continuous_navigation.ContinuousNavigationROS.test_real_shared_fsm_accepts_moving_observation_without_rewinding_laser_pose \
+  tests.integration.test_physical_objectnav tests.integration.test_lidar_mapping_node -v
+```
