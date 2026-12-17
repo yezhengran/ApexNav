@@ -113,6 +113,9 @@ void MapROS::init()
     throw std::invalid_argument("Unknown occupancy source");
   laser_occupancy_ = source == "laser_front150";
   rgbd_occupancy_ = source == "rgbd";
+  if (!node_->has_parameter("map_ros/dynamic_depth"))
+    node_->declare_parameter("map_ros/dynamic_depth", false);
+  dynamic_depth_ = rgbd_occupancy_ && is_real_world && node_->get_parameter("map_ros/dynamic_depth").as_bool();
   if (streamsOccupancy() && !is_real_world)
     throw std::invalid_argument("Streaming occupancy is a physical-only profile");
   if (rgbd_occupancy_ && (skip_pixel_ < 1 || depth_filter_margin_ < 0 ||
@@ -565,9 +568,12 @@ void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img
       img->step != img->width*2 || img->data.size() != img->step*img->height ||
       !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
       !std::isfinite(norm2) || std::abs(norm2-1) > 1e-4) return;
-  if (!projectDepth(img, pose) || !proj_points_cnt_) return;
-  filterPointCloudToXY();
-  if (filtered_depth_cloud2d_->empty()) return;
+  if (!projectDepth(img, pose) || !proj_points_cnt_) {
+    for (auto& entry : depth_evidence_) entry.second.clear_count = 0;
+    return;
+  }
+  filterPointCloudToXY(stamp);
+  if (filtered_depth_cloud2d_->empty() && cleared_cells_.empty()) return;
   map_->inputDepthCloud2D(filtered_depth_cloud2d_, camera_pos_, rgbd_free_grids_[stamp]);
   // Cover the 30 s inference deadline at the camera bridge's 10 Hz maximum.
   while (rgbd_free_grids_.size() > 320) rgbd_free_grids_.erase(rgbd_free_grids_.begin());
@@ -673,7 +679,9 @@ void MapROS::processDepthImage()
     row_ptr = depth_image_->ptr<uint16_t>(v) + depth_filter_margin_;
     for (int u = depth_filter_margin_; u < cols - depth_filter_margin_; u += skip_pixel_) {
       // A physical RGB-D invalid return is unknown, not an obstacle at the camera.
-      if (real_world && *row_ptr == 0) {
+      // Streaming physical depth reserves the top code for a measured far
+      // background. It can disprove a near surface but is never an endpoint.
+      if (real_world && (*row_ptr == 0 || (dynamic_depth_ && *row_ptr == 65535))) {
         row_ptr += skip_pixel_;
         continue;
       }
@@ -746,7 +754,60 @@ void MapROS::getObservationObjectsCloud(const std::vector<int>& filter_object_id
   map_->object_map2d_->inputObservationObjectsCloud(observation_clouds, max(0.0, itm_score_));
 }
 
-void MapROS::filterPointCloudToXY()
+// Test the actual obstacle samples at their original heights, including
+// surfaces for which the newly visible background is floor. A projected
+// 2-D free ray alone cannot tell whether it passed above a low obstacle.
+void MapROS::updateDepthEvidence(const PointCloud3D& surfaces, int64_t stamp)
+{
+  cleared_cells_.clear();
+  std::map<int, DepthEvidence> current;
+  for (const auto& p : surfaces) {
+    Eigen::Vector2d xy(p.x, p.y);
+    if (!xy.allFinite() || !std::isfinite(p.z) || !map_->isInMap(xy) ||
+        (xy-camera_pos_.head<2>()).squaredNorm() > 2.5*2.5) continue;
+    Eigen::Vector2i idx;
+    map_->posToIndex(xy, idx);
+    current[map_->toAddress(idx)].hits.emplace_back(p.x, p.y, p.z);
+  }
+  const Eigen::Matrix3d inverse = camera_q_.toRotationMatrix().transpose();
+  const double scale = (depth_filter_maxdist_-depth_filter_mindist_) / k_depth_scaling_factor_;
+  auto beyond = [&](const Eigen::Vector3d& hit) {
+    const Eigen::Vector3d q = inverse * (hit - camera_pos_);
+    if (q.z() < .15 || q.z() > 2.6) return false;
+    const int x = std::lround(fx_*q.x()/q.z()+cx_);
+    const int y = std::lround(fy_*q.y()/q.z()+cy_);
+    const int edge = 1;
+    if (x < edge || x >= depth_image_->cols-edge || y < edge || y >= depth_image_->rows-edge)
+      return false;
+    for (int v=y-1; v<=y+1; ++v)
+      for (int u=x-1; u<=x+1; ++u) {
+        const auto d = depth_image_->at<uint16_t>(v,u);
+        if (!d || d*scale+depth_filter_mindist_ < q.z()+.12) return false;
+      }
+    return true;
+  };
+  for (auto& [adr, old] : depth_evidence_) {
+    if (current.count(adr) || map_->md_->virtual_ground_buffer_[adr] ||
+        map_->md_->occupancy_buffer_[adr] <= map_->mp_->min_occupancy_log_) continue;
+    if (!std::all_of(old.hits.begin(), old.hits.end(), beyond)) {
+      old.clear_count = 0;
+    } else {
+      if (!old.clear_count || stamp-old.last_clear > 500000000) {
+        old.first_clear = stamp;
+        old.clear_count = 0;
+      }
+      old.last_clear = stamp;
+      if (++old.clear_count >= 5 && stamp-old.first_clear >= 400000000) {
+        cleared_cells_.insert(adr);
+        continue;
+      }
+    }
+    current.emplace(adr,std::move(old));
+  }
+  depth_evidence_.swap(current);
+}
+
+void MapROS::filterPointCloudToXY(int64_t stamp)
 {
   // Default ground height assumption (currently set to 0)
   double cur_floor_height = 0.0;
@@ -793,6 +854,7 @@ void MapROS::filterPointCloudToXY()
   }
 
   publishPointCloud(filtered_depth_cloud_pub_, filtered_cloud_3d);
+  if (dynamic_depth_ && stamp > 0) updateDepthEvidence(*filtered_cloud_3d, stamp);
 
   // Project 3D obstacle points to 2D for occupancy mapping
   for (auto pt : filtered_cloud_3d->points) {

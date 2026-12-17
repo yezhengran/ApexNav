@@ -13,6 +13,16 @@ from urllib.request import urlopen
 from urllib.error import URLError
 
 
+def mapping_depth(depth, dynamic=False):
+    """Encode the physical grid input; 0 is missing, 65535 is background-only."""
+    import numpy as np
+    valid = np.isfinite(depth) & (depth >= .15) & (depth <= 4.9)
+    normalized = np.rint(np.where(valid, depth, 0)/4.99*65535).astype(np.uint16)
+    if dynamic:
+        normalized[(depth > 4.9) & (depth <= 8.)] = 65535
+    return normalized
+
+
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', action='store_true')
@@ -25,6 +35,7 @@ def arguments(argv=None):
     parser.add_argument('--environment-pose', type=Path)
     parser.add_argument('--direct-visual', action='store_true',
         help='Publish RGB-D odometry and depth from a single camera session')
+    parser.add_argument('--dynamic-depth', action='store_true')
     parser.add_argument('--camera-only', action='store_true',
         help='An independent lidar bridge owns odometry and localization status')
     parser.add_argument('--publish-map-depth', action='store_true',
@@ -32,6 +43,8 @@ def arguments(argv=None):
     args = parser.parse_args(argv)
     if args.direct_visual and (args.camera_only or args.odometry_source != 'environment'):
         parser.error('Direct visual mode must own environmental odometry')
+    if args.dynamic_depth and not (args.direct_visual or args.publish_map_depth):
+        parser.error('Dynamic depth requires a streaming depth mapper')
     if args.publish_map_depth and not args.camera_only:
         parser.error('--publish-map-depth is an option for --camera-only')
     if args.camera_only and args.odometry_source != 'environment':
@@ -235,8 +248,7 @@ def run(args):
                     distortion_model='plumb_bob', d=[0.]*5, k=k.ravel().tolist(),
                     r=np.eye(3).ravel().tolist(), p=projection.ravel().tolist())
                 self.info.publish(info); self.rgb.publish(rgb_msg); self.depth.publish(depth_msg)
-                valid = np.isfinite(depth) & (depth>=.15) & (depth<=4.9)
-                normalized = np.rint(np.where(valid, depth, 0)/4.99*65535).astype(np.uint16)
+                normalized = mapping_depth(depth,args.dynamic_depth)
                 mapped = self.bridge.cv2_to_imgmsg(normalized, '16UC1')
                 mapped.header = depth_msg.header
                 camera = Odometry()

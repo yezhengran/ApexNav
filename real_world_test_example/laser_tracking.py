@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from .laser_registration import (BidirectionalConsistencyRejected, LocalizationRejected,
+from .laser_registration import (BidirectionalConsistencyRejected, LocalizationRejected, InsufficientSurfaces, InsufficientOverlap,
     NumericalConvergenceRejected, POLICIES, register_pair, scan_cloud)
 from .laser_sector import beam_mask, mapping_ranges
 
@@ -65,11 +65,21 @@ class LaserTracker:
         self.error = None
         self.last_result = None
 
-    def update(self, row, now_monotonic):
+    def update(self, row, now_monotonic, *, select_frames=False):
         if self.error is not None:
             raise LocalizationRejected('Tracker is latched invalid: '+self.error)
         try:
-            return self._update(row, now_monotonic)
+            try:
+                return self._update(row, now_monotonic, select_frames)
+            except (InsufficientSurfaces, InsufficientOverlap) as exc:
+                # Only before a transform is committed. Invalid input, failed
+                # consistency, jumps, and a second weak frame still latch.
+                if (not select_frames or not self.adaptive_keyframes or self.close_revolution
+                        or self.previous is None or 'deferred_index' in self.previous_row):
+                    raise
+                self.previous_row = dict(sensor_ms=row['sensor_ms'], receive_monotonic_s=row['receive_monotonic_s'],
+                    deferred_index=row['index'], reason=type(exc).__name__)
+                return None
         except Exception as exc:
             self.error = str(exc)
             self.last_result = None
@@ -78,8 +88,9 @@ class LaserTracker:
     def validate_scan(self, row, now):
         """Check the raw acquisition sequence before matching or using ranges."""
         mono, tick = row.get('receive_monotonic_s'), row.get('sensor_ms')
+        previous_index = (self.previous_row or {}).get('deferred_index', self.sequence)
         if (row.get('type') != 'scan' or type(row.get('index')) is not int
-                or row['index'] != self.sequence+1 or not 0 <= row['index'] < self.scan_count
+                or row['index'] != previous_index+1 or not 0 <= row['index'] < self.scan_count
                 or type(tick) is not int or not 0 <= tick < 2**24
                 or type(mono) not in (int, float) or not math.isfinite(mono)
                 or not math.isfinite(now) or not 0 <= now-mono <= self.processing_age_s
@@ -95,14 +106,16 @@ class LaserTracker:
                 raise LocalizationRejected('Laser time discontinuity or queued stream')
         return mono, tick
 
-    def _update(self, row, now):
+    def _update(self, row, now, select_frames):
         mono, tick = self.validate_scan(row, now)
         policy = POLICIES[self.registration_profile]
         samples = {}
+        deferred = 'deferred_index' in (self.previous_row or {})
         current = scan_cloud(row['ranges_mm'], self.metadata['angle_min_rad'], self.metadata['angle_increment_rad'],
                              beam_mask=self.beams, min_samples=policy.min_samples,
                              sparse_surface_support=policy.sparse_surface_support, stats=samples,
-                             sparse_start=self.adaptive_keyframes and self.first_cloud is None)
+                             sparse_start=self.adaptive_keyframes and
+                             (self.first_cloud is None or (select_frames and deferred)))
         # Count independent five-beam patches before the sparse supplement.
         # Hysteresis avoids changing the cadence at every noisy crossing.
         if self.adaptive_keyframes:
@@ -210,11 +223,19 @@ class LiveLaserStream:
     """Incremental finite JSONL consumer. Blocking/device I/O belongs to caller."""
     def __init__(self, clock=time.monotonic, *, resolve_small_cycles=False, scan_count=50, close_revolution=False, keyframes=False,
                  allow_resolution_fallback=False, max_keyframe_scans=0, scan_profile='full', laser_mount=None,
-                 registration_profile=None, adaptive_keyframes=False, collision_only=False):
+                 registration_profile=None, adaptive_keyframes=False, collision_only=False,
+                 select_frames=False):
         if scan_count not in (50, 600, 9000): raise ValueError('Invalid finite scan count')
         if collision_only and (scan_count != 9000 or scan_profile != 'front150' or adaptive_keyframes):
             raise ValueError('Raw collision scans require a separate front150 navigation session')
         self.collision_only = collision_only
+        if select_frames and (collision_only or scan_profile != 'front150'
+                              or registration_profile != 'front150_navigation' or not keyframes):
+            raise ValueError('Laser frame selection needs front150 navigation keyframes')
+        self.select_frames = select_frames
+        self.selected_ranges = None
+        self.skipped = []
+        self.pending = False
         self.scan_count, self.close_revolution = scan_count, close_revolution
         self.keyframes = keyframes
         self.max_keyframe_scans = max_keyframe_scans
@@ -230,6 +251,32 @@ class LiveLaserStream:
         self.records = []
         self.summary = None
         self.error = None
+
+    def _select(self, row, now):
+        """Keep the measured scan sequence separate from the last pose index."""
+        tracker = self.tracker
+        mono, tick = tracker.validate_scan(row, now)
+        ranges, valid = mapping_ranges(row['ranges_mm'], tracker.metadata, self.laser_mount)
+        if valid.sum() < 40:
+            raise LocalizationRejected('Insufficient front-sector collision returns')
+        ranges[~valid] = np.nan
+        if self.selected_ranges is not None:
+            last = self.records[-1]
+            dt = mono-last['receive_monotonic_s']
+            # Sudden close foreground over a large sector can dominate ICP.
+            # Never match it, and never count a deferred scan as a pose.
+            changed = (self.selected_ranges-ranges > .25) & (ranges < 1.25)
+            reason = ('foreground' if changed.sum() > .12*tracker.beams.sum()
+                      else 'cadence' if dt < .075 else None)
+            if self.pending and (reason or dt > .25):
+                raise LocalizationRejected('Laser selection exceeded one scan or 250 ms')
+            if reason:
+                self.skipped.append(dict(index=row['index'], reason=reason))
+                tracker.previous_row = dict(sensor_ms=tick, receive_monotonic_s=mono, deferred_index=row['index'])
+                self.pending = True
+                return False
+        self.candidate_ranges = ranges
+        return True
 
     def feed(self, block):
         if self.error is not None:
@@ -266,7 +313,15 @@ class LiveLaserStream:
                         self.tracker.sequence = row['index']
                         self.tracker.previous_row = dict(sensor_ms=tick, receive_monotonic_s=mono)
                         continue
-                    self.tracker.update(row, start)
+                    if self.select_frames and not self._select(row, start):
+                        continue
+                    if self.tracker.update(row, start, select_frames=self.select_frames) is None:
+                        self.skipped.append(dict(index=row['index'], reason=self.tracker.previous_row['reason']))
+                        self.pending = True
+                        continue
+                    if self.select_frames:
+                        self.selected_ranges = self.candidate_ranges
+                    self.pending = False
                     end = self.clock()
                     if end < start:
                         raise LocalizationRejected('Monotonic clock regressed during registration')
@@ -301,5 +356,5 @@ class LiveLaserStream:
 
     def finish(self):
         if (self.error is not None or self.buffer or self.summary is None
-                or len(self.records) != (0 if self.collision_only else self.scan_count)):
+                or len(self.records)+len(self.skipped) != (0 if self.collision_only else self.scan_count)):
             raise LocalizationRejected('Live laser stream did not finish cleanly')

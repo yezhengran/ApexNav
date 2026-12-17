@@ -82,7 +82,7 @@ class VisualScanPairs:
 class ActionSensors:
     def __init__(self, directory, calibration, *, allow_diagnostic=False, padding=.1, self_mask=None,
                  collision_source='rgbd-lidar', initial_clearance=0., scan_profile='full',
-                 continuous_padding=.04, localization_source='lidar'):
+                 continuous_padding=.04, localization_source='lidar', dynamic_obstacles=False):
         if scan_profile not in ('full', 'front150'):
             raise ValueError('Unknown laser scan profile')
         self.directory = Path(directory)
@@ -109,10 +109,12 @@ class ActionSensors:
         self.receiver = EnvironmentReceiver(self.directory/'environment-pose.json')
         extents = (dict(left_extent=self.self_mask.left_extent_m,right_extent=self.self_mask.right_extent_m)
                    if self.self_mask is not None else {})
-        self.scene = (LaserPlane(padding=padding, initial_clearance=initial_clearance,**extents)
+        self.scene = (LaserPlane(padding=padding, initial_clearance=initial_clearance,
+                                 dynamic_obstacles=dynamic_obstacles, **extents)
                       if collision_source == 'lidar-plane' else ObservedFloor(padding=padding,**extents))
         self.lock, self.quit = threading.Lock(), threading.Event()
         self.error = self.frame_session = self.latest = None
+        self.selection_hold = False
         self.last_frame = self.last_scan = -1
         self.worker = None
 
@@ -144,6 +146,8 @@ class ActionSensors:
                         else json.loads((self.directory/'laser-scan.json').read_text()))
                 if data['session_id'] != self.receiver.session:
                     raise StopProbe('Laser collision/localization sessions differ')
+                with self.lock:
+                    self.selection_hold = bool(snapshot.get('selection_hold')) if isinstance(snapshot, dict) else False
                 visual = self.localization_source == 'rgbd'
                 scan, meta = data['scan'], data['metadata']
                 pose = self.receiver.status if visual else data['pose']
@@ -245,6 +249,8 @@ class ActionSensors:
     def pose(self):
         with self.lock:
             error, pose = self.error, copy.deepcopy(self.latest)
+            if pose is not None and self.selection_hold:
+                pose['selection_hold'] = True
             if pose is not None and self.localization_source == 'rgbd':
                 pose['collision_stamp_s'] = self.scene.scan_stamp
         if error: raise StopProbe(error)
@@ -264,6 +270,7 @@ class ActionSensors:
         from .action_execution import CollisionBlocked
         with self.lock:
             if self.error: raise StopProbe(self.error)
+            if self.selection_hold or pose.get('selection_hold'): return (0,0)
             scene = self.scene
         if self.collision_source != 'lidar-plane' or self.scan_profile != 'front150':
             raise StopProbe('Continuous clearance requires front150 laser plane')

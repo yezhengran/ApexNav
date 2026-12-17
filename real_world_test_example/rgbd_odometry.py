@@ -1,8 +1,8 @@
 """Metric visual odometry from RGB-D only, without wheel/laser pose priors.
 
 ORB correspondences, independent forward/reverse PnP, measured-depth checks,
-and bounded keyframes. A failed frame latches failure; no guessed motion or
-automatic new origin. This is local odometry, not a loop-closing global SLAM.
+and bounded keyframes. Optional selection waits briefly for missing support.
+No guessed motion, automatic new origin or loop closure.
 """
 import math
 from pathlib import Path
@@ -16,6 +16,23 @@ from .target_perception import quaternion_matrix
 
 class RgbdRejected(ValueError):
     pass
+
+
+class InsufficientView(RgbdRejected):
+    """An exposure lacks support. No pose has been committed for it."""
+
+
+def image_selection(frame, last_stamp):
+    """Cheap selection before descriptor extraction, in exposure time."""
+    d = frame['depth'][::6, ::6]
+    valid = np.isfinite(d) & (d >= .2) & (d < 4.8)
+    if np.mean(valid) < .12:
+        return 'insufficient_depth'
+    if np.mean(valid & (d < .8)) > .35:
+        return 'near_occlusion'
+    if last_stamp is not None and frame['depth_stamp']-last_stamp < .08:
+        return 'cadence'
+    return None
 
 
 def recorded_frame(path):
@@ -66,13 +83,13 @@ class Features:
         orb = cv2.ORB_create(nfeatures=3000, fastThreshold=10)
         keypoints, descriptors = orb.detectAndCompute(gray, None)
         if descriptors is None:
-            raise RgbdRejected('RGB-D image has no usable texture')
+            raise InsufficientView('RGB-D image has no usable texture')
         uv = np.array([p.pt for p in keypoints], float)
         depths = feature_depths(frame['depth'], uv)
         keep = np.isfinite(depths)
         self.uv, self.descriptors = uv[keep], descriptors[keep]
         if len(self.uv) < 60:
-            raise RgbdRejected('Insufficient textured points with reliable depth')
+            raise InsufficientView('Insufficient textured points with reliable depth')
         rays = cv2.undistortPoints(self.uv[:, None], self.k, self.distortion).reshape(-1, 2)
         self.points = np.column_stack((rays*depths[keep, None], depths[keep]))
 
@@ -82,7 +99,7 @@ def solve_pose(points, pixels, k, distortion):
     ok, r, t, indices = cv2.solvePnPRansac(points, pixels, k, distortion,
         iterationsCount=150, reprojectionError=2.5, confidence=.999, flags=cv2.SOLVEPNP_EPNP)
     if not ok or indices is None or len(indices) < 40 or len(indices)/len(points) < .6:
-        raise RgbdRejected('Insufficient PnP inliers')
+        raise InsufficientView('Insufficient PnP inliers')
     indices = indices[:, 0]
     ok, r, t = cv2.solvePnP(points[indices], pixels[indices], k, distortion,
         r, t, True, flags=cv2.SOLVEPNP_ITERATIVE)
@@ -100,11 +117,18 @@ def register_features(reference, current):
         raise RgbdRejected('RGB-D intrinsics changed')
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
     pairs = matcher.knnMatch(reference.descriptors, current.descriptors, k=2)
-    reverse = {m.queryIdx: m.trainIdx for m in matcher.match(current.descriptors, reference.descriptors)}
-    good = [a for pair in pairs if len(pair) == 2 for a, b in [pair]
-            if a.distance < .75*b.distance and a.distance < 65 and reverse.get(a.trainIdx) == a.queryIdx]
+    forward_candidates = [a for pair in pairs if len(pair) == 2 for a,b in [pair]
+                          if a.distance < .75*b.distance and a.distance < 65]
+    if len(forward_candidates) < 40:
+        raise InsufficientView('Insufficient mutual RGB-D matches')
+    # Only candidates that passed the forward ratio gate need a reverse
+    # search. Keep the entire reference set and the same mutual match rule.
+    ids = np.unique([a.trainIdx for a in forward_candidates])
+    reverse = {ids[m.queryIdx]: m.trainIdx for m in matcher.match(
+        current.descriptors[ids], reference.descriptors)}
+    good = [a for a in forward_candidates if reverse.get(a.trainIdx) == a.queryIdx]
     if len(good) < 40:
-        raise RgbdRejected('Insufficient mutual RGB-D matches')
+        raise InsufficientView('Insufficient mutual RGB-D matches')
     ir, ic = np.array([(m.queryIdx, m.trainIdx) for m in good]).T
     forward, indices = solve_pose(reference.points[ir], current.uv[ic], current.k, current.distortion)
     backward, _ = solve_pose(current.points[ic], reference.uv[ir], reference.k, reference.distortion)
@@ -116,9 +140,11 @@ def register_features(reference, current):
     spread = np.ptp(current.uv[ic][indices], axis=0)
     closure_m, closure_angle = np.linalg.norm(closure[:3, 3]), angle(closure[:3, :3])
     if (closure_m > .015 or closure_angle > math.radians(.6)
-            or depth_median > .05 or depth_p90 > .15 or spread[0] < 100 or spread[1] < 70
+            or depth_median > .05 or depth_p90 > .15
             or np.linalg.norm(delta[:3, 3]) > .5 or angle(delta[:3, :3]) > math.radians(35)):
         raise RgbdRejected('RGB-D spatial/depth/bidirectional consistency failed')
+    if spread[0] < 100 or spread[1] < 70:
+        raise InsufficientView('RGB-D inlier coverage too narrow')
     quality = dict(matches=len(good), inliers=len(indices), depth_median_m=float(depth_median),
         depth_p90_m=float(depth_p90), closure_m=float(closure_m), closure_deg=math.degrees(closure_angle),
         pixel_spread=spread.tolist())
@@ -126,7 +152,7 @@ def register_features(reference, current):
 
 
 class RgbdOdometry:
-    def __init__(self, mount):
+    def __init__(self, mount, *, select_frames=False):
         self.ex = extrinsic(mount)
         self.key = self.last = None
         self.key_world = np.eye(4)
@@ -134,12 +160,31 @@ class RgbdOdometry:
         self.key_age = self.sequence = 0
         self.yaw = 0.
         self.failed = False
+        self.select_frames = select_frames
+        self.skip_reason = None
+        self.last_input = None
+        self.wait_start = None
 
     def update(self, frame, now_wall, now_mono):
         if self.failed:
             raise RgbdRejected('RGB-D localization failure is latched')
         try:
-            return self._update(frame, now_wall, now_mono)
+            self.skip_reason = None
+            try:
+                result = self._update(frame, now_wall, now_mono)
+            except InsufficientView as exc:
+                if not self.select_frames:
+                    raise
+                if self.wait_start is None:
+                    self.wait_start = frame['depth_stamp']
+                if (frame['depth_stamp']-self.wait_start > .30 or
+                        (self.last is not None and frame['depth_stamp']-self.last['depth_stamp'] > .35)):
+                    raise RgbdRejected('RGB-D selection timed out: '+str(exc)) from exc
+                self.skip_reason = str(exc)
+                return None
+            if result is not None:
+                self.wait_start = None
+            return result
         except Exception:
             self.failed = True
             raise
@@ -148,6 +193,22 @@ class RgbdOdometry:
         stamp = frame['depth_stamp']
         if not 0 <= now_wall-stamp <= .35:
             raise RgbdRejected('RGB-D exposure expired')
+        if self.select_frames:
+            if self.last_input is not None:
+                session, number, previous = self.last_input
+                if (session != frame['session_id'] or frame['frame_number'] <= number
+                        or not 0 < stamp-previous <= .5):
+                    raise RgbdRejected('RGB-D session/frame/timestamp discontinuity')
+            self.last_input = frame['session_id'], frame['frame_number'], stamp
+            if self.wait_start is not None and (stamp-self.wait_start > .30 or
+                    (self.last is not None and stamp-self.last['depth_stamp'] > .35)):
+                raise RgbdRejected('RGB-D selection timed out')
+            reason = image_selection(frame, self.last['depth_stamp'] if self.last is not None else None)
+            if reason == 'cadence':
+                self.skip_reason = reason
+                return None
+            if reason:
+                raise InsufficientView(reason)
         if self.last is not None:
             if (frame['session_id'] != self.last['session_id']
                     or frame['frame_number'] <= self.last['frame_number']

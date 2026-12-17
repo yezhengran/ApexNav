@@ -55,9 +55,10 @@ def run_stream(node, args, io, sensors, cancelled):
                 io.feedback.check(time.monotonic(), commanded=True)
                 pose = sensors.pose()
                 current_route = state['route']
-                waiting_for_pose = False
+                waiting_for_pose = bool(pose.get('selection_hold'))
                 try:
                     command = follower.command(current_route, pose, time.monotonic(), time.time_ns(), state['heartbeat'])
+                    if waiting_for_pose: command = (0, 0)
                     pose_wait.clear()
                 except PoseTimingError as exc:
                     pose_wait.hold(exc, tick)

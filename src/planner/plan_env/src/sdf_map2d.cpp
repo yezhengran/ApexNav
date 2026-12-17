@@ -236,7 +236,7 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
 {
   free_grids.clear();
   int point_num = points->points.size();
-  if (point_num == 0)
+  if (point_num == 0 && map_ros_->cleared_cells_.empty())
     return;
     
   // Initialize raycast tracking and clear occupancy updates
@@ -380,6 +380,18 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     }
   }
 
+  // Revisit only previously occupied, explicitly observed surfaces. Missing
+  // depth, virtual ground and current returns cannot authorize a clearance.
+  for (const int adr : map_ros_->cleared_cells_) {
+    if (md_->virtual_ground_buffer_[adr] || md_->count_hit_[adr]) continue;
+    const auto cell = addressToIdx(adr);
+    indexToPos(cell, tmp);
+    update_mind = update_mind.cwiseMin(tmp);
+    update_maxd = update_maxd.cwiseMax(tmp);
+    if (!flag_free.count(adr)) free_grids.push_back(cell);
+    setCacheOccupancy(adr, 0);
+  }
+
   // Update map boundaries based on processed points
   md_->local_update_mind_ = update_mind;
   md_->local_update_maxd_ = update_maxd;
@@ -405,6 +417,14 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     // Determine log-odds update based on hit/miss ratio
     double log_odds_update =
         md_->count_hit_[adr] >= md_->count_miss_[adr] ? mp_->prob_hit_log_ : mp_->prob_miss_log_;
+    if (map_ros_->dynamic_depth_) {
+      if (md_->count_hit_[adr]) log_odds_update = mp_->prob_hit_log_;
+      // Five verified 3-D misses with p_miss=0.35, applied once as a batch.
+      else if (map_ros_->cleared_cells_.count(adr) && !md_->virtual_ground_buffer_[adr])
+        log_odds_update = 5.*std::log(.35/.65);
+      else if (map_ros_->depth_evidence_.count(adr) &&
+               md_->occupancy_buffer_[adr] > mp_->min_occupancy_log_) log_odds_update = 0.;
+    }
     md_->count_hit_[adr] = md_->count_miss_[adr] = 0;
     
     // Initialize unknown voxels with minimum occupancy
@@ -423,6 +443,7 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
       md_->occupancy_need_clear_.push_back(addressToIdx(adr));
     }
   }
+  map_ros_->cleared_cells_.clear();
 }
 
 void SDFMap2D::setForceOccGrid(const Eigen::Vector2d& pos)
@@ -583,6 +604,12 @@ void SDFMap2D::clearAndInflateLocalMap()
 
   // Clear inflation for voxels that changed from occupied to free
   for (auto idx : md_->occupancy_need_clear_) {
+    if (map_ros_->dynamic_depth_) {
+      // Neighboring obstacles outside the current frustum can share the
+      // erased disc. Restore every contribution that could overlap it.
+      range_min = range_min.cwiseMin((idx.array()-2*inf_step).matrix());
+      range_max = range_max.cwiseMax((idx.array()+2*inf_step).matrix());
+    }
     inflatePoint(idx, inf_step, inf_pts);
     for (auto& inf_pt : inf_pts) {
       int idx_inf = toAddress(inf_pt(0), inf_pt(1));
@@ -592,6 +619,8 @@ void SDFMap2D::clearAndInflateLocalMap()
     }
   }
 
+  boundIndex(range_min);
+  boundIndex(range_max);
   // Inflate newly occupied voxels
   for (int x = range_min(0); x <= range_max(0); ++x)
     for (int y = range_min(1); y <= range_max(1); ++y) {

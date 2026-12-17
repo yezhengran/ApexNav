@@ -15,9 +15,9 @@ import numpy as np
 
 
 def frame_index(source):
-    files = sorted((source/'frames').glob('*.npz'))
-    if not files or len(files) > 10000:
-        raise ValueError('Expected 1..10000 saved RGB-D frames')
+    files = sorted((source/'frames').glob('*.npz'),key=lambda p: int(p.stem))
+    if not files or len(files) > 19000:
+        raise ValueError('Expected 1..19000 saved RGB-D frames')
     rows, session, shape = [], None, None
     for path in files:
         with np.load(path, allow_pickle=False) as f:

@@ -23,7 +23,10 @@ def main(argv=None):
     p.add_argument('--allow-diagnostic-calibration', action='store_true')
     p.add_argument('--registration-profile', choices=tuple(POLICIES), default='front150_relaxed')
     p.add_argument('--adaptive-keyframes', action='store_true')
+    p.add_argument('--select-frames', action='store_true')
     args = p.parse_args(argv)
+    if args.select_frames and (args.scans != 9000 or args.registration_profile != 'front150_navigation'):
+        p.error('Frame selection requires whole-task navigation')
     if args.assist_calibration and not args.with_camera:
         p.error('--assist-calibration requires --with-camera')
     if args.visual_calibration and (not args.with_camera or args.scans != 9000 or args.assist_calibration
@@ -36,7 +39,8 @@ def main(argv=None):
             localization_source='rgbd' if args.visual_calibration else 'lidar', rgbd_assist=bool(args.assist_calibration),
             camera_role='object_detection_and_depth', occupancy_source='rgbd' if args.visual_calibration else 'lidar',
             scans=args.scans, starts_camera=args.with_camera if args.record else False,
-            registration_profile=args.registration_profile, adaptive_keyframes=args.adaptive_keyframes)))
+            registration_profile=args.registration_profile, adaptive_keyframes=args.adaptive_keyframes,
+            select_frames=args.select_frames)))
         return 0
     if args.output is None: p.error('--record requires a new --output directory')
     mount = None
@@ -44,7 +48,7 @@ def main(argv=None):
     if calibration:
         import cv2
         from .sensor_geometry import CameraMount
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(3 if args.visual_calibration and args.select_frames else 1)
         mount = CameraMount.from_dict(json.loads(calibration.read_text()), args.allow_diagnostic_calibration)
     args.output.mkdir(parents=True, exist_ok=False)
     sensors = ProbeSensors(args.output, revolution=args.scans == 600, navigation=args.scans == 9000, close_revolution=False,
@@ -52,7 +56,7 @@ def main(argv=None):
         max_keyframe_scans=10 if args.scans >= 600 else 0, scan_profile='front150',
         registration_profile=args.registration_profile, assist_mount=mount if args.assist_calibration else None,
         visual_mount=mount if args.visual_calibration else None,
-        adaptive_keyframes=args.adaptive_keyframes)
+        adaptive_keyframes=args.adaptive_keyframes, select_frames=args.select_frames)
     cancelled = False
     failure = None
     def stop(*_):
@@ -78,7 +82,8 @@ def main(argv=None):
         result['errors'].append(failure)
         result['completed'] = False
     if not args.with_camera:
-        result['completed'] = not result['errors'] and result['laser_poses'] == args.scans and result['laser_summary'] is not None
+        result['completed'] = (not result['errors'] and result['laser_poses']+result['laser_skipped'] == args.scans
+                               and result['laser_summary'] is not None)
     (args.output/'summary.json').write_text(json.dumps(result, indent=2)+'\n')
     print(json.dumps(result))
     return 0 if result['completed'] and not cancelled else 1

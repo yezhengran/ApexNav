@@ -29,6 +29,7 @@ def generate_launch_description():
     occupancy_source_arg = DeclareLaunchArgument('occupancy_source', default_value='laser_front150',
         choices=['laser_front150', 'rgbd', 'depth'])
     inflation_arg = DeclareLaunchArgument('planning_inflation', default_value='0.35')
+    clearing_arg = DeclareLaunchArgument('dynamic_depth', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     stable_arg = DeclareLaunchArgument('stabilize_approach', default_value='false', choices=['true','false'])
     confirmed_arg = DeclareLaunchArgument('prefer_confirmed_target', default_value='true', choices=['true','false'])
@@ -92,6 +93,7 @@ def generate_launch_description():
 
                 # Map ROS
                 'map_ros/occupancy_source': LaunchConfiguration('occupancy_source'),
+                'map_ros/dynamic_depth': ParameterValue(LaunchConfiguration('dynamic_depth'), value_type=bool),
                 'map_ros/publish_occupancy_grid': True,
                 'map_ros/cx': LaunchConfiguration('cx_'),
                 'map_ros/cy': LaunchConfiguration('cy_'),
@@ -177,6 +179,7 @@ def generate_launch_description():
         stable_arg,
         confirmed_arg,
         inflation_arg,
+        clearing_arg,
         map_size_x_arg,
         map_size_y_arg,
         odometry_topic_arg,

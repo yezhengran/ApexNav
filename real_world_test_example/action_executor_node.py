@@ -165,6 +165,7 @@ def arguments(argv=None):
     p.add_argument('--execute', action='store_true')
     p.add_argument('--continuous', action='store_true')
     p.add_argument('--smooth-tracking', action='store_true')
+    p.add_argument('--dynamic-obstacles', action='store_true')
     p.add_argument('--defer-can-until-hold', action='store_true',
                    help='Wait for the task planner to accept observation zero before opening CAN')
     p.add_argument('--navigation-session', action='store_true',
@@ -206,6 +207,8 @@ def arguments(argv=None):
         p.error('Deferred CAN startup needs a continuous planner')
     if args.smooth_tracking and (not args.continuous or args.motion_profile != 'navigation'):
         p.error('Smooth tracking requires continuous navigation')
+    if args.dynamic_obstacles and (not args.continuous or args.motion_profile != 'navigation'):
+        p.error('Observed obstacle clearing requires continuous navigation')
     limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
     if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
             and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
@@ -259,6 +262,7 @@ def main(argv=None):
     if not args.execute:
         print(json.dumps(dict(mode='offline-plan', continuous=args.continuous, opens_device=False, starts_motion=False,
             smooth_tracking=args.smooth_tracking, pose_source=args.localization_source,
+            dynamic_obstacles=args.dynamic_obstacles,
             action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
             requires_observed_floor=args.collision_source=='rgbd-lidar',
@@ -277,7 +281,7 @@ def main(argv=None):
     report = dict(task_token=args.task_token, continuous=args.continuous, receipts=[], completed=False,
         smooth_tracking=args.smooth_tracking,
         motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
-        pose_source=args.localization_source, can_role='fault_checks_only',
+        pose_source=args.localization_source, can_role='fault_checks_only', dynamic_obstacles=args.dynamic_obstacles,
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
         scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
         limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,
@@ -299,7 +303,8 @@ def main(argv=None):
             allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
             self_mask=args.laser_self_mask, collision_source=args.collision_source,
             initial_clearance=args.initial_clearance_m, scan_profile=args.scan_profile,
-            continuous_padding=args.continuous_padding, localization_source=args.localization_source)
+            continuous_padding=args.continuous_padding, localization_source=args.localization_source,
+            dynamic_obstacles=args.dynamic_obstacles)
         report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
         sensors.start()
         for sig in (signal.SIGINT, signal.SIGTERM):

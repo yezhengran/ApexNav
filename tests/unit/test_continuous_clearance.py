@@ -9,6 +9,7 @@ from real_world_test_example.action_sensors import ActionSensors
 class ContinuousClearanceTests(unittest.TestCase):
     def fixture(self):
         sensors=object.__new__(ActionSensors)
+        sensors.selection_hold=False
         sensors.lock=threading.Lock();sensors.error=None
         sensors.collision_source='lidar-plane';sensors.scan_profile='front150'
         sensors.continuous_padding=.04
@@ -16,6 +17,15 @@ class ContinuousClearanceTests(unittest.TestCase):
         sensors.scene.scan_stamp=100.
         sensors.scene.free={(x,y) for x in range(-30,31) for y in range(-30,31)}
         return sensors,dict(xy_m=[0.,0.],yaw_rad=0.)
+
+    def test_selection_wait_forces_zero_even_on_an_open_path(self):
+        s,p=self.fixture()
+        with patch('real_world_test_example.action_sensors.time.time',return_value=100.1):
+            self.assertEqual(s.checked_continuous_command(p,(20,0)),(20,0))
+            s.selection_hold=True
+            self.assertEqual(s.checked_continuous_command(p,(20,0)),(0,0))
+            s.selection_hold=False
+            self.assertEqual(s.checked_continuous_command(dict(p,selection_hold=True),(0,50)),(0,0))
 
     def test_comfort_band_slows_but_does_not_erase_obstacle(self):
         s,p=self.fixture();s.scene.obstacles={(0,10)}

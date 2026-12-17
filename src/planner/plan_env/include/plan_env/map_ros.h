@@ -3,6 +3,7 @@
 
 // ROS2 core and message handling
 #include <map>
+#include <unordered_set>
 #include <rclcpp/rclcpp.hpp>
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -105,7 +106,8 @@ private:
 
   // Data processing functions
   void processDepthImage();     ///< Process raw depth image into 3D point cloud
-  void filterPointCloudToXY();  ///< Filter 3D points to 2D occupancy grid representation
+  void filterPointCloudToXY(int64_t stamp = 0);
+  void updateDepthEvidence(const PointCloud3D& surfaces, int64_t stamp);
   void getObservationObjectsCloud(
       const std::vector<int>& filter_object_ids);  ///< Extract undetected objects from depth data
 
@@ -137,6 +139,14 @@ private:
       sensor_msgs::msg::Image, nav_msgs::msg::Odometry>;
   std::shared_ptr<message_filters::Synchronizer<SyncPolicyRgbdPose>> sync_rgbd_pose_;
   bool rgbd_occupancy_ = false;
+  bool dynamic_depth_ = false;
+  struct DepthEvidence {
+    std::vector<Eigen::Vector3d> hits;
+    int64_t first_clear = 0, last_clear = 0;
+    int clear_count = 0;
+  };
+  std::map<int, DepthEvidence> depth_evidence_;
+  std::unordered_set<int> cleared_cells_;
   // Delayed ITM scores belong to the cells visible at exposure time.
   std::map<int64_t, std::vector<Eigen::Vector2i>> rgbd_free_grids_;
   bool laser_occupancy_ = false;

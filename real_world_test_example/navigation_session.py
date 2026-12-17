@@ -30,10 +30,19 @@ def tolerance_config(profile):
         registration_profile=registration, registration_policy=asdict(POLICIES[registration]))
 
 
+def planning_radius(mask, args):
+    if args.control_mode != 'continuous':
+        return .35
+    margin = .04 if args.scene_policy == 'adaptive' else .08
+    return max(mask.left_extent_m, mask.right_extent_m) + margin
+
+
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
+    p.add_argument('--scene-policy', choices=('adaptive','classic'),
+                   help='Frame selection and observation-based clearing, or the run 008 policy')
     p.add_argument('--navigation-style', choices=('smooth','classic'),
                    help='Smooth references, confirmed approaches and steering in continuous navigation')
     p.add_argument('--rgbd-assist', action='store_true',
@@ -61,6 +70,10 @@ def arguments(argv=None):
         args.navigation_style = 'smooth' if supports_smooth else 'classic'
     if args.navigation_style == 'smooth' and not supports_smooth:
         p.error('Smooth style requires continuous mode and navigation tolerances')
+    if args.scene_policy is None:
+        args.scene_policy = 'adaptive' if args.navigation_style == 'smooth' else 'classic'
+    if args.scene_policy == 'adaptive' and not supports_smooth:
+        p.error('Adaptive scenes require continuous navigation')
     if args.localization_source == 'rgbd' and (not supports_smooth or args.rgbd_assist
                                                 or args.occupancy_source != 'rgbd'):
         p.error('Direct RGB-D requires continuous navigation and RGB-D occupancy without --rgbd-assist')
@@ -132,6 +145,8 @@ def ros_run(args):
     inflation = None
     sensors = root/'sensors'
     visual = args.localization_source == 'rgbd'
+    adaptive = args.scene_policy == 'adaptive'
+    depth_clearing = adaptive and args.occupancy_source == 'rgbd'
     bridges = ['camera-bridge'] if visual else ['camera-bridge','laser-bridge']
     with np.load(sensors/'frames/0000.npz', allow_pickle=False) as frame:
         k = frame['intrinsic'].reshape(3,3)
@@ -140,12 +155,14 @@ def ros_run(args):
         if not visual:
             children.launch('laser-bridge', module('lidar_mapping_node','--run','--sensor-directory',sensors,'--seconds',865))
         children.launch('camera-bridge', module('sensor_node','--run',
+            *(['--dynamic-depth'] if depth_clearing else []),
             *(['--direct-visual'] if visual else ['--camera-only']),
             *(['--publish-map-depth'] if not visual and args.occupancy_source == 'rgbd' else []),
             '--environment-pose',sensors/'environment-pose.json','--calibration',args.calibration,
             '--allow-diagnostic-calibration','--output',root/'camera-bridge','--seconds',865))
         # Check idle command processes before starting our own planner.
         children.launch('executor', module('action_executor_node','--execute','--navigation-session',
+            *(['--dynamic-obstacles'] if adaptive else []),
             '--localization-source',args.localization_source,
             *(['--continuous','--defer-can-until-hold'] if args.control_mode == 'continuous' else []),
             *(['--smooth-tracking'] if args.navigation_style == 'smooth' else []),
@@ -159,12 +176,14 @@ def ros_run(args):
         wait_file(root/'executor'/marker, children, ['executor',*bridges], 10)
         from .laser_self_mask import LaserSelfMask
         mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
-        inflation=max(mask.left_extent_m,mask.right_extent_m)+.08 if args.control_mode=='continuous' else .35
+        inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+            *(['dynamic_depth:=true'] if depth_clearing else []),
             f'stabilize_approach:={str(args.navigation_style == "smooth").lower()}',
             f'occupancy_source:={args.occupancy_source}',
             f'planning_inflation:={inflation}',f'continuous:={str(args.control_mode == "continuous").lower()}',f'fx_:={k[0,0]}',f'fy_:={k[1,1]}',f'cx_:={k[0,2]}',f'cy_:={k[1,2]}'])
         task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
+            *(['--require-dynamic-depth'] if depth_clearing else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
             *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
             '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
@@ -193,7 +212,8 @@ def ros_run(args):
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
             navigation_style=args.navigation_style, localization_source=args.localization_source,
-            planning_inflation_m=inflation, occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
+            scene_policy=args.scene_policy, planning_inflation_m=inflation,
+            occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
             **tolerance_config(args.tolerance_profile))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report), flush=True)
@@ -228,7 +248,14 @@ def host_run(args):
         args.calibration,args.laser_self_mask,args.overlay,
         args.overlay.parent/'exploration_manager/lib/exploration_manager/exploration_node',
         ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture_navigation.json']
+    if args.scene_policy == 'adaptive' and args.occupancy_source == 'rgbd':
+        lib = args.overlay.parent/'plan_env/lib/libplan_env_lib.so'
+        launch = args.overlay.parent/'exploration_manager/share/exploration_manager/launch/objectnav_physical.launch.py'
+        if not lib.is_file() or 'map_ros/dynamic_depth' not in launch.read_text():
+            raise RuntimeError('Use the dynamic-depth overlay before starting sensors')
+        files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
+        scene_policy=args.scene_policy,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
         limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target, scan_profile='front150',
@@ -242,6 +269,7 @@ def host_run(args):
         for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,interrupted)
         visual = args.localization_source == 'rgbd'
         sensors = children.launch('sensors', module('lidar_navigation','--record','--scans',9000,
+            *(['--select-frames'] if args.scene_policy == 'adaptive' else []),
             *(['--adaptive-keyframes'] if not visual and args.navigation_style == 'smooth' else []),
             *(['--visual-calibration',args.calibration,'--allow-diagnostic-calibration'] if visual else []),
             *(['--assist-calibration',args.calibration,'--allow-diagnostic-calibration'] if args.rgbd_assist else []),
@@ -255,6 +283,7 @@ def host_run(args):
                     or read_json(args.output/'sensors/laser-scan.json')['state'] != 'scanning'):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            '--scene-policy',args.scene_policy,
             '--localization-source',args.localization_source,
             '--navigation-style',args.navigation_style,
             '--occupancy-source',args.occupancy_source, *(['--rgbd-assist'] if args.rgbd_assist else []),
@@ -315,7 +344,7 @@ def main(argv=None):
             navigation_style=args.navigation_style,
             **tolerance_config(args.tolerance_profile),
             workflow='shared ObjectNav FSM, front150 collision checks, RGB-D target perception',
-            localization_source=args.localization_source,
+            localization_source=args.localization_source,scene_policy=args.scene_policy,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist, collision_source='lidar-plane',
             retains=['RGB-D frames/video','occupancy snapshots','trajectory','decisions','CAN receipts']),ensure_ascii=False))
         return 0

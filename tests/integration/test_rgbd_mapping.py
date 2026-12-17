@@ -21,6 +21,67 @@ from real_world_test_example.map_archive import grid_from_message
 
 
 class RgbdMappingROS(unittest.TestCase):
+    def test_dynamic_depth_requires_clear_views_and_retains_neighbor_inflation(self):
+        # No trigger or motor executor. A synthetic wall disappears on one side.
+        with tempfile.TemporaryFile(mode='w+') as log:
+            child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','planning_inflation:=0.475',
+                'fx_:=128.0','fy_:=128.0','cx_:=64.0','cy_:=64.0'],
+                stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            rclpy.init()
+            node = rclpy.create_node('test_observed_departure')
+            try:
+                depth=node.create_publisher(Image,'/real_world/normalized_depth',10)
+                pose=node.create_publisher(Odometry,'/real_world/sensor_pose',10)
+                grids={}
+                for name in ('occupancy','inflated'):
+                    node.create_subscription(OccupancyGrid,'/grid_map/'+name+'_grid',
+                        lambda m,n=name: grids.update({n:grid_from_message(m)}),
+                        QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                def spin(s):
+                    end=time.monotonic()+s
+                    while time.monotonic()<end:rclpy.spin_once(node,timeout_sec=.02)
+                end=time.monotonic()+15
+                while not depth.get_subscription_count() or not pose.get_subscription_count():
+                    self.assertLess(time.monotonic(),end)
+                    spin(.1)
+                spin(.4)
+                bridge=CvBridge()
+                wall=round(.82/4.99*65535)
+                def send(left, count):
+                    frame=np.full((128,128),wall,np.uint16)
+                    frame[:,:64]=left
+                    for _ in range(count):
+                        img=bridge.cv2_to_imgmsg(frame,'16UC1')
+                        img.header=Header(frame_id='camera_color_optical_frame',stamp=node.get_clock().now().to_msg())
+                        od=Odometry(header=Header(frame_id='world',stamp=img.header.stamp),
+                                    child_frame_id=img.header.frame_id)
+                        od.pose.pose.position.z=.76
+                        q=od.pose.pose.orientation
+                        q.x,q.y,q.z,q.w=-.5,.5,-.5,.5
+                        pose.publish(od); depth.publish(img);spin(.13)
+                def state(y,kind='occupancy'):
+                    g=grids[kind]
+                    x,y=np.floor(([.82,y]-g['origin_xy_m'])/g['resolution_m']).astype(int)
+                    return g['grid'][y,x]
+                send(wall,12)
+                self.assertEqual(state(.22),100)
+                send(65535,2)
+                send(0,10)
+                self.assertEqual(state(.22),100)
+                send(65535,13)
+                self.assertEqual(state(.22),0)
+                self.assertEqual(state(-.22),100)
+                self.assertEqual(state(.22,'inflated'),100)
+                g=grids['occupancy']
+                self.assertEqual(g['grid'][:,260:].max(),-1)
+            finally:
+                node.destroy_node();rclpy.shutdown()
+                if child.poll() is None:
+                    os.killpg(child.pid,signal.SIGINT)
+                    try:child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);child.wait()
+
     def test_depth_stream_is_independent_of_scans_and_delayed_semantic_updates(self):
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',

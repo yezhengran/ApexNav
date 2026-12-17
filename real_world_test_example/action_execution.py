@@ -305,12 +305,24 @@ class LaserPlane(ObservedFloor):
     clearance is recorded separately; invalid or self-occluded rays add no free
     cells. Real returns always override both sources of initial clearance.
     """
-    def __init__(self, *, padding=.08, initial_clearance=0., left_extent=.208, right_extent=.208):
+    def __init__(self, *, padding=.08, initial_clearance=0., left_extent=.208, right_extent=.208,
+                 dynamic_obstacles=False):
         super().__init__(padding=padding, left_extent=left_extent, right_extent=right_extent)
         if not math.isfinite(initial_clearance) or not 0 <= initial_clearance <= .4:
             raise ValueError('Starting clearance must be explicitly bounded to 0..40 cm')
         self.initial_clearance = initial_clearance
         self.seeded = False
+        self.dynamic_obstacles = dynamic_obstacles
+        self.clear_evidence = {}
+
+    def cells(self, points):
+        if not self.dynamic_obstacles:
+            return super().cells(points)
+        # Deduplicate packed pairs rather than sorting two structured columns
+        # for tens of thousands of rays. Retain both full signed indices.
+        cells = np.ascontiguousarray(np.floor(np.asarray(points).reshape(-1,2)/self.resolution),dtype=np.int64)
+        pairs = cells.view(np.dtype((np.void, 2*cells.itemsize))).ravel()
+        return set(map(tuple, np.unique(pairs).view(np.int64).reshape(-1,2)))
 
     def update_scan(self, ranges, angles, valid, mount, pose, stamp):
         ranges, angles, valid = np.asarray(ranges), np.asarray(angles), np.asarray(valid)
@@ -324,7 +336,8 @@ class LaserPlane(ObservedFloor):
         origin = np.asarray(pose['xy_m']) + np.array([[c,-s],[s,c]])@mount['translation_m'][:2]
         bearing = angles[valid]+mount['yaw_rad']+yaw
         rays = np.column_stack((np.cos(bearing),np.sin(bearing)))
-        self.update_laser(origin+rays*ranges[valid,None],stamp)
+        endpoints = origin+rays*ranges[valid,None]
+        self.update_laser(endpoints,stamp)
         if not self.seeded:
             # This seed is an operator assertion, not invented sensor evidence.
             margin = self.initial_clearance
@@ -338,7 +351,33 @@ class LaserPlane(ObservedFloor):
         steps = np.arange(.025,2.5,.025)
         samples = origin+rays[:,None,:]*steps[None,:,None]
         observed = steps[None,:] < ranges[valid,None]-.05
-        self.free = self.free | self.cells(samples[observed])
+        visible = self.cells(samples[observed])
+        self.free = self.free | visible
+        if self.dynamic_obstacles:
+            self._check_departures(visible, endpoints, stamp)
+
+    def _check_departures(self, visible, endpoints, stamp):
+        # Only a fresh, unobstructed measured ray can subtract old evidence.
+        # Protect neighboring cells against small registration shifts. The
+        # scene is shallow-copied across threads, so replace sets and counters.
+        candidates = self.obstacles & visible
+        next_counts = {}
+        cleared = set()
+        if candidates:
+            hits = self.cells(endpoints)
+            for x, y in candidates:
+                if any((x+i,y+j) in hits for i in (-1,0,1) for j in (-1,0,1)):
+                    continue
+                cell = (x,y)
+                count, start, last = self.clear_evidence.get(cell,(0,stamp,stamp))
+                if stamp-last > .25:
+                    count, start = 0, stamp
+                if count+1 >= 5 and stamp-start >= .4:
+                    cleared.add(cell)
+                else:
+                    next_counts[cell] = (count+1,start,stamp)
+        self.obstacles = self.obstacles - cleared
+        self.clear_evidence = next_counts
 
     def check_fresh(self, now):
         if self.scan_stamp is None or not 0 <= now-self.scan_stamp <= .25:

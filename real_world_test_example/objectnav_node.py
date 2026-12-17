@@ -29,6 +29,7 @@ def arguments(argv=None):
     p.add_argument('--continuous', action='store_true', help='Async perception with shared continuous path transport')
     p.add_argument('--require-stable-approach', action='store_true',
                    help='Verify the requested physical planner profile before the initial observation')
+    p.add_argument('--require-dynamic-depth', action='store_true')
     p.add_argument('--output', type=Path)
     p.add_argument('--budget-cny', type=float, default=1.)
     p.add_argument('--budget-ledger', type=Path,
@@ -280,14 +281,17 @@ def run(args):
                      'map_ros/fx', 'map_ros/fy', 'map_ros/cx', 'map_ros/cy']
             if args.continuous: names.append('navigation.continuous')
             if args.require_stable_approach: names.append('navigation.stabilize_approach')
+            if args.require_dynamic_depth: names.append('map_ros/dynamic_depth')
             future = self.parameters.call_async(GetParameters.Request(names=names))
             self.wait(future.done, 5.)
             values = future.result().values
             if len(values) != len(names) or not all(v.bool_value for v in values[:6]):
                 raise RuntimeError('Wrong planner: physical shared review profile required')
             if args.continuous and not values[10].bool_value: raise RuntimeError('Continuous planner required')
-            if args.require_stable_approach and not values[-1].bool_value:
+            if args.require_stable_approach and not values[names.index('navigation.stabilize_approach')].bool_value:
                 raise RuntimeError('Stable approach unavailable: check the physical planner overlay and launch settings')
+            if args.require_dynamic_depth and not values[-1].bool_value:
+                raise RuntimeError('Dynamic depth clearing unavailable: check the physical planner overlay')
             actual = [v.double_value for v in values[6:10]]
             if not np.allclose(actual, [info.k[0], info.k[4], info.k[2], info.k[5]], atol=1e-5, rtol=0):
                 raise RuntimeError('Planner intrinsics do not match RGB-D calibration')

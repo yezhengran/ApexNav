@@ -14,6 +14,14 @@ class LocalizationRejected(ValueError):
     """No usable pose; callers must not substitute identity or CAN as success."""
 
 
+class InsufficientSurfaces(LocalizationRejected):
+    """Not enough real patches for a fit, before any transform is estimated."""
+
+
+class InsufficientOverlap(LocalizationRejected):
+    """Too few correspondences to return a transform."""
+
+
 class NumericalConvergenceRejected(LocalizationRejected):
     """Iteration cap only; geometric failures must never enter a retry path."""
 
@@ -130,7 +138,7 @@ def scan_cloud(ranges_mm, angle_min, angle_increment, *, beam_mask=None, min_sam
         stats.update(five_beam=centers, three_beam=len(indices)-centers)
     cloud = Cloud(points[indices], normals)
     if len(indices) < min_samples:
-        raise LocalizationRejected(f'Insufficient or invalid surface samples: {len(indices)}/{min_samples} '
+        raise InsufficientSurfaces(f'Insufficient or invalid surface samples: {len(indices)}/{min_samples} '
                                    f'({centers} centers)')
     _validate_cloud(cloud, min_samples)
     return cloud
@@ -170,7 +178,7 @@ def _matches(source, target, pose, policy=POLICIES['strict']):
     residual = np.sum((q-target.points[index])*n, axis=1)
     jacobian = np.column_stack((n, -n[:, 0]*q[:, 1]+n[:, 1]*q[:, 0]))
     if len(q) < policy.min_samples or len(q)/len(source.points) < policy.overlap:
-        raise LocalizationRejected('Insufficient scan overlap')
+        raise InsufficientOverlap('Insufficient scan overlap')
     return residual, jacobian, q
 
 
