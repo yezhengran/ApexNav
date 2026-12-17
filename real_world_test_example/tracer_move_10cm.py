@@ -33,6 +33,10 @@ class StopProbe(RuntimeError):
     pass
 
 
+class QueuedCanFrame(StopProbe):
+    """Expired RX data. Never admissible as feedback for a command or stop."""
+
+
 def motion_payload(speed_mm_s):
     if type(speed_mm_s) is not int or not 0 <= speed_mm_s <= MAX_SPEED_MM_S:
         raise ValueError('Only integer forward speeds from 0 to 30 mm/s are allowed')
@@ -194,12 +198,16 @@ class CanIO:
                 raise StopProbe('Missing kernel receive timestamp')
             seconds, nanos = stamps[0]
             age = time.time() - (seconds + nanos / 1e9)
-            if not -0.01 <= age <= 0.10:
-                raise StopProbe('Queued/stale CAN message')
             can_id, length, data = WIRE.unpack(packet)
             if length > 8:
                 raise StopProbe('Invalid classic CAN DLC')
             payload = data[:length]
+            if age > .10:
+                self.events.append({'t': now, 'direction': 'rx_expired', 'id': can_id,
+                                    'data': payload.hex(), 'kernel_age_s': age})
+                raise QueuedCanFrame('Queued/stale CAN message')
+            if not -.01 <= age <= .10:
+                raise StopProbe('Invalid/future CAN receive timestamp')
             self.events.append({'t': now, 'direction': 'rx', 'id': can_id,
                                 'data': payload.hex(), 'kernel_age_s': age})
             self.feedback.update(can_id, payload, now - max(age, 0))
@@ -210,15 +218,35 @@ def stop_and_check(io):
     errors = []
     still_since = None
     start = time.monotonic()
+    require_after = start
+    expired = 0
     previous = None
     while time.monotonic() - start < STOP_TIMEOUT_S:
         tick = time.monotonic()
         try:
             io.send(0x111, motion_payload(0))
-            io.receive(PERIOD)
+            # Only in this zero-only phase, drain an expired prefix faster
+            # than it arrives. Bound both work and time before the next zero.
+            wait = PERIOD
+            for _ in range(64):
+                try:
+                    io.receive(wait)
+                    break
+                except QueuedCanFrame as exc:
+                    expired += 1
+                    errors.append(str(exc))
+                    still_since = previous = None
+                    require_after = time.monotonic()
+                    if require_after-tick >= .005:
+                        raise
+                    wait = 0
+            else:
+                raise StopProbe('Expired CAN backlog persists during stop')
             io.feedback.check(time.monotonic(), stationary=True)
             wheels = io.feedback.wheels()
-            if previous is None or any(abs(delta32(v, o)) > 2 for v, o in zip(wheels, previous)):
+            if any(io.feedback.latest[k][1] < require_after for k in REQUIRED):
+                still_since = previous = None
+            elif previous is None or any(abs(delta32(v, o)) > 2 for v, o in zip(wheels, previous)):
                 still_since = time.monotonic()
                 previous = wheels
         except Exception as exc:
@@ -231,6 +259,7 @@ def stop_and_check(io):
             break
     verified = still_since is not None and time.monotonic() - still_since >= 0.3
     return {'stationary_feedback_verified': verified, 'errors': sorted(set(errors)),
+            'expired_frames_during_stop': expired,
             'zero_command_duration_s': time.monotonic() - start}
 
 

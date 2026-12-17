@@ -331,7 +331,7 @@ def run(args):
             if result is not None:
                 self.inspection_request([]); self.submit(result)
 
-        def wait_stopped(self):
+        def wait_stopped(self, timeout=4.):
             def stopped():
                 route, status = self.continuous_route, self.continuous_status
                 if route is None or status is None: return False
@@ -339,7 +339,7 @@ def run(args):
                 return (route.episode_token == status.episode_token == token and route.mode == 0
                     and route.route_id == status.route_id and status.stopped
                     and 0 <= self.get_clock().now().nanoseconds-stamp <= 300_000_000)
-            self.wait(stopped, 4.)
+            self.wait(stopped, timeout)
 
         def continuous_run(self):
             from .continuous_control import InferenceSlot
@@ -432,6 +432,10 @@ def run(args):
         node.observe(0)
         if args.navigate:
             node.wait(lambda: node.state == 1)
+            if args.continuous:
+                # The executor only opens CAN after the first applied observation.
+                # Keep pumping ROS heartbeats while it checks stationary feedback.
+                node.wait_stopped(timeout=10.)
             node.trigger.publish(PoseStamped())
             if args.continuous:
                 node.continuous_run()

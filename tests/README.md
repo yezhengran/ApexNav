@@ -417,3 +417,16 @@ ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest tests.integration.tes
 
 873帧真实记录的离线几何回放见`docs/experiments/2026-12-17-tracer-turn-clearance.zh-CN.md`。
 以上不启动真实底盘，不将通过测试等同于完成目标导航。
+
+2026-12-17 连续导航 004 的 [CAN 启动与停车核验](../docs/experiments/2026-12-17-tracer-can-startup.zh-CN.md)
+通过 120 项单元和 20 项 ROS 集成测试。以下测试只使用合成设备与模型替身。
+
+```bash
+OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:docker /usr/bin/python3 -m unittest \
+  tests.unit.test_tracer_move_10cm tests.unit.test_tracer_turn_10deg tests.unit.test_action_execution \
+  tests.unit.test_continuous_control tests.unit.test_continuous_clearance tests.unit.test_navigation_session \
+  tests.unit.test_physical_objectnav tests.unit.test_action_sensors -q
+# 容器内加载 ROS Jazzy 及 tracer-continuous-clearance-20261211 overlay，使用独立域
+ROS_DOMAIN_ID=196 /opt/apexnav_venv/bin/python -m unittest tests.integration.test_continuous_navigation \
+  tests.integration.test_physical_objectnav tests.integration.test_action_executor -v
+```

@@ -121,7 +121,10 @@ class PhysicalObjectNavROS(unittest.TestCase):
                                 route=ContinuousRoute(episode_token=state['token'],route_id=1,mode=0)
                                 route.header.frame_id='world';route.header.stamp=node.get_clock().now().to_msg()
                                 routes.publish(route)
-                                statuses.publish(ContinuousStatus(header=route.header,episode_token=state['token'],route_id=1,stopped=True))
+                                # Hold back stationary acknowledgement even after the first
+                                # observation has been applied. No trigger is allowed yet.
+                                ready=time.monotonic()-state.setdefault('hold_start',time.monotonic())>.6
+                                statuses.publish(ContinuousStatus(header=route.header,episode_token=state['token'],route_id=1,stopped=ready))
                             node.create_timer(.05,held)
                         def apply(request,response):
                             f=request.observation; observations.append(f); state['token']=f.episode_token
@@ -135,7 +138,12 @@ class PhysicalObjectNavROS(unittest.TestCase):
                         def send_review(phase):
                             target.publish(Float64MultiArray(data=[1.,.7,.5,2.,0.,1.,1.5,-.5,2.5,.5,phase]))
                             action.publish(Int32(data=8))
-                        node.create_subscription(PoseStamped,'/move_base_simple/goal',lambda _:send_review(3.),10)
+                        def triggered(_):
+                            if continuous:
+                                self.assertIn('hold_start',state)
+                                self.assertGreaterEqual(time.monotonic()-state['hold_start'],.6)
+                            send_review(3.)
+                        node.create_subscription(PoseStamped,'/move_base_simple/goal',triggered,10)
                         def reviewed(msg):
                             reviews.append(msg); review_ack.publish(Int32(data=msg.candidate_id))
                         node.create_subscription(ScoredReviewResult,PREFIX+'scored_review_result',reviewed,10)

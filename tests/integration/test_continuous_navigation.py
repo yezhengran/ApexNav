@@ -60,6 +60,8 @@ STREAM_CHILD=STREAM_CHILD.replace('self.x+=self.v*(now-self.last);',
 STREAM_CHILD=STREAM_CHILD.replace('pose(x=io.x,sequence=int(now*10),mono=now)',
     'pose(x=io.x,angle=math.degrees(io.yaw),sequence=int(now*10),mono=now)')
 STREAM_CHILD=STREAM_CHILD.replace("sys.argv[2]=='navigation'", "sys.argv[2] in ('navigation','turn-recover','turn-blocked')")
+DEFERRED_CHILD=STREAM_CHILD.replace("'--continuous',", "'--continuous','--defer-can-until-hold',").replace(
+    'IO.instance=self;', "open(sys.argv[1]+'/opened','x').close(); IO.instance=self;")
 
 
 class ContinuousNavigationROS(unittest.TestCase):
@@ -112,7 +114,10 @@ class ContinuousNavigationROS(unittest.TestCase):
                     until=time.monotonic()+5
                     while not future.done() and time.monotonic()<until:rclpy.spin_once(node,timeout_sec=.01)
                     self.assertTrue(future.done());self.assertTrue(future.result().accepted,future.result().reason)
-                apply();spin(.3);trigger.publish(PoseStamped());spin(.8)
+                apply();spin(.5)
+                self.assertTrue(any(r.episode_token==42 and r.mode==0 and
+                                    r.reason=='waiting_for_trigger' for r in routes))
+                trigger.publish(PoseStamped());spin(.8)
                 scan_routes=[r for r in routes if r.mode==2]
                 self.assertTrue(scan_routes)
                 first=scan_routes[-1]
@@ -155,6 +160,65 @@ class ContinuousNavigationROS(unittest.TestCase):
             finally:
                 node.destroy_node();rclpy.shutdown();terminate(child)
                 log.flush()
+
+    def deferred(self, fault=None):
+        rclpy.init();node=rclpy.create_node('deferred_start_test')
+        routes=node.create_publisher(ContinuousRoute,PREFIX+'route',1)
+        beat=node.create_publisher(String,PREFIX+'heartbeat',1)
+        stop=node.create_publisher(Empty,PREFIX+'stop',10)
+        statuses=[];node.create_subscription(ContinuousStatus,PREFIX+'continuous_status',statuses.append,10)
+        with tempfile.TemporaryDirectory() as directory:
+            run=Path(directory)/'run'
+            with (run.parent/'child.log').open('w+') as log:
+                child=subprocess.Popen([sys.executable,'-c',DEFERRED_CHILD,str(run),'ok'],
+                    cwd=ROOT,stdout=log,stderr=log)
+                try:
+                    deadline=time.monotonic()+8
+                    while not (run/'standby.json').exists() and time.monotonic()<deadline and child.poll() is None:
+                        rclpy.spin_once(node,timeout_sec=.02)
+                    self.assertTrue((run/'standby.json').exists())
+                    start=time.monotonic();released=None
+                    while child.poll() is None and time.monotonic()-start<8:
+                        now=node.get_clock().now();elapsed=time.monotonic()-start
+                        if elapsed<.5:
+                            self.assertFalse((run/'opened').exists())
+                        else:
+                            if fault=='stop':
+                                stop.publish(Empty());rclpy.spin_once(node,timeout_sec=.02);continue
+                            if any(s.stopped and s.route_id==1 and s.episode_token==42 for s in statuses):
+                                released=released or elapsed
+                            moving=fault=='early-motion' or released is not None
+                            routes.publish(ContinuousRoute(header=Header(stamp=now.to_msg(),frame_id='world'),
+                                episode_token=43 if fault=='foreign' else 42,route_id=2 if moving else 1,
+                                mode=1 if moving else 0,reason='navigation' if moving else 'waiting_for_trigger',
+                                points=[Point(),Point(x=1.)] if moving else []))
+                            beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=now.nanoseconds))))
+                            if released is not None and elapsed-released>.6:stop.publish(Empty())
+                        rclpy.spin_once(node,timeout_sec=.02)
+                    log.flush();log.seek(0);detail=log.read()[-2500:]
+                    self.assertIsNotNone(child.poll(),detail)
+                    report=json.loads((run/'summary.json').read_text())
+                    if fault:
+                        self.assertFalse((run/'opened').exists(),detail)
+                        self.assertFalse((run/'ready.json').exists())
+                        self.assertFalse(report['completed'])
+                        self.assertIn('Cancelled' if fault=='stop' else 'Unexpected route',report['error'])
+                    else:
+                        self.assertTrue(report['completed'],detail)
+                        self.assertGreaterEqual(released,2.5)
+                        self.assertTrue(report['final_stop']['stationary_feedback_verified'])
+                        events=json.loads((run/'can-events.json').read_text())
+                        self.assertTrue(any(e['v']>0 for e in events))
+                        self.assertEqual(events[-1]['v'],0.)
+                finally:
+                    if child.poll() is None:child.terminate();child.wait(timeout=4)
+                    node.destroy_node();rclpy.shutdown()
+
+    def test_deferred_can_opens_only_after_first_applied_observation(self):self.deferred()
+
+    def test_preflight_stop_or_bad_route_never_opens_can(self):
+        for fault in ('stop','early-motion','foreign'):
+            with self.subTest(fault=fault):self.deferred(fault)
 
     def stream(self, fault):
         rclpy.init();node=rclpy.create_node('continuous_executor_test')

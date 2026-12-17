@@ -134,6 +134,9 @@ class TestProtocol(unittest.TestCase):
                     else:
                         with self.assertRaises(probe.StopProbe):
                             can_io.receive(0)
+                        self.assertFalse(can_io.feedback.latest)
+                        if age > .10:
+                            self.assertEqual(can_io.events[-1]['direction'],'rx_expired')
 
 
 class TestDistance(unittest.TestCase):
@@ -199,6 +202,52 @@ class FakeCan:
 
 
 class TestProbeLifecycle(unittest.TestCase):
+    def test_stop_catches_up_to_live_feedback_instead_of_losing_one_frame_per_tick(self):
+        clock=Clock()
+        can=FakeCan(clock)
+        # 200 Hz bus versus 50 Hz zero commands. The first 120 ms stall
+        # leaves a queue which a one-frame-per-tick reader cannot escape.
+        next_frame=-.12
+        def receive(wait=probe.PERIOD):
+            nonlocal next_frame
+            if next_frame>clock.now:
+                clock.sleep(min(wait,next_frame-clock.now))
+            while next_frame<=clock.now:
+                stamp=next_frame
+                next_frame+=.005
+                if clock.now-stamp>.1:raise probe.QueuedCanFrame('queued')
+                healthy(can.feedback,stamp)
+        can.receive=receive
+        with patch.object(probe,'time',clock):
+            report=probe.stop_and_check(can)
+        self.assertTrue(report['stationary_feedback_verified'],report)
+        self.assertGreater(report['expired_frames_during_stop'],0)
+        self.assertLess(report['zero_command_duration_s'],1.2)
+        self.assertTrue(all(event==(0x111,bytes(8)) for event in can.events))
+
+    def test_expired_only_bus_cannot_confirm_stop_or_starve_zeros(self):
+        clock=Clock();can=FakeCan(clock)
+        healthy(can.feedback,clock.now)
+        can.receive=Mock(side_effect=probe.QueuedCanFrame('queued'))
+        with patch.object(probe,'time',clock):
+            report=probe.stop_and_check(can)
+        self.assertFalse(report['stationary_feedback_verified'])
+        self.assertGreaterEqual(len(can.events),149)
+        self.assertLessEqual(can.receive.call_count,len(can.events)*64)
+        self.assertLess(clock.now,probe.STOP_TIMEOUT_S+.03)
+        self.assertTrue(all(event==(0x111,bytes(8)) for event in can.events))
+
+    def test_pre_stop_feedback_cannot_start_the_stillness_timer(self):
+        clock=Clock();can=FakeCan(clock)
+        healthy(can.feedback,-.01)
+        def receive(wait):
+            if clock.now>=.2:healthy(can.feedback,clock.now)
+            if clock.now>=.4:can.feedback.latest[0x221]=(10,0,0,0),clock.now
+        can.receive=receive
+        with patch.object(probe,'time',clock), patch.object(probe,'STOP_TIMEOUT_S',.38):
+            report=probe.stop_and_check(can)
+        self.assertFalse(report['stationary_feedback_verified'])
+
     def run_fake(self, fault=None):
         clock = Clock()
         can = FakeCan(clock, fault)

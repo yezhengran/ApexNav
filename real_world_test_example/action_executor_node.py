@@ -164,6 +164,8 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
     p.add_argument('--continuous', action='store_true')
+    p.add_argument('--defer-can-until-hold', action='store_true',
+                   help='Wait for the task planner to accept observation zero before opening CAN')
     p.add_argument('--navigation-session', action='store_true',
                    help='Explicit bounded whole-task profile: at most 64 actions, 6 m, 720 degrees, 840 s')
     p.add_argument('--motion-profile', choices=tuple(MOTION_TOLERANCES), default='strict')
@@ -194,12 +196,54 @@ def arguments(argv=None):
         p.error('Navigation tolerance requires front150 laser localization and collision checking')
     if args.continuous and (not args.navigation_session or args.collision_source != 'lidar-plane' or args.scan_profile != 'front150'):
         p.error('Continuous execution requires the bounded front150 navigation session')
+    if args.defer_can_until_hold and not args.continuous:
+        p.error('Deferred CAN startup needs a continuous planner')
     limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
     if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
             and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
             and 0 <= args.initial_clearance_m <= .4):
         p.error('Finite action/session limits exceeded')
     return args
+
+
+def wait_initial_hold(node, args, cancelled):
+    """Keep the CAN socket closed through model startup and first inference."""
+    from plan_env.msg import ContinuousRoute
+    topic = '/real_world/objectnav/route'
+    received = threading.Event()
+    state = dict(error=None, stamp=None)
+
+    def route(msg):
+        if not msg.episode_token:
+            return  # Initial observation not yet applied by the mapper.
+        if (msg.episode_token != args.task_token or msg.header.frame_id != 'world'
+                or msg.mode != 0):
+            state['error'] = 'Unexpected route before initial stationary handshake'
+        elif msg.reason == 'waiting_for_trigger':
+            state['stamp'] = msg.header.stamp.sec*10**9 + msg.header.stamp.nanosec
+        else:
+            return
+        received.set()
+
+    sub = node.create_subscription(ContinuousRoute, topic, route, 1)
+    try:
+        (args.output/'standby.json').write_text(json.dumps(dict(
+            task_token=args.task_token, can_open=False, stamp_ns=time.time_ns()))+'\n')
+        deadline = time.monotonic()+60.
+        while not cancelled():
+            if time.monotonic() >= deadline:
+                raise StopProbe('Initial stationary route timeout')
+            if not received.wait(.05):
+                continue
+            if state['error']:
+                raise StopProbe(state['error'])
+            if (node.count_publishers(topic) != 1 or
+                    not 0 <= time.time_ns()-state['stamp'] <= 300_000_000):
+                raise StopProbe('Stale or ambiguous initial stationary route')
+            return
+        raise StopProbe('Cancelled before opening CAN')
+    finally:
+        node.destroy_subscription(sub)
 
 
 def main(argv=None):
@@ -248,8 +292,6 @@ def main(argv=None):
             continuous_padding=args.continuous_padding)
         report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
         sensors.start()
-        io = ActionCanIO()
-        io.feedback.motion_profile = args.motion_profile
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, lambda *_: stop_event.set())
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
@@ -275,12 +317,21 @@ def main(argv=None):
         def cancelled():
             return (stop_event.is_set() or not rclpy.ok() or not executor_thread.is_alive()
                     or time.monotonic()-started >= args.seconds)
-        while time.monotonic()-started < 2.:
+        if args.defer_can_until_hold:
+            wait_initial_hold(node, args, cancelled)
+            report['initial_hold_wait_s'] = time.monotonic()-started
+            can.validate_interface(interface_info())
+        if cancelled(): raise StopProbe('Cancelled before opening CAN')
+        io = ActionCanIO()
+        io.feedback.motion_profile = args.motion_profile
+        passive_start = time.monotonic()
+        while time.monotonic()-passive_start < 2.:
             if cancelled(): raise StopProbe('Cancelled before enable')
             io.receive(.02)
         io.feedback.check(time.monotonic(), stationary=True)
         pose = sensors.pose(); validate_pose(pose, time.monotonic())
         sensors.check(pose, (0, 0))  # Unknown floor rejects even BEFORE enable.
+        if cancelled(): raise StopProbe('Cancelled before enable')
         io.send(0x111, motion_payload(0, 0))
         if io.feedback.latest[0x211][0][1] == 0:
             io.send(0x421, bytes([1])+bytes(7))

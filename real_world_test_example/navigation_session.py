@@ -125,14 +125,15 @@ def ros_run(args):
             '--allow-diagnostic-calibration','--output',root/'camera-bridge','--seconds',865))
         # Check idle command processes before starting our own planner.
         children.launch('executor', module('action_executor_node','--execute','--navigation-session',
-            *(['--continuous'] if args.control_mode == 'continuous' else []),
+            *(['--continuous','--defer-can-until-hold'] if args.control_mode == 'continuous' else []),
             '--motion-profile',args.tolerance_profile,
             '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
             '--collision-source','lidar-plane','--scan-profile','front150',
             '--laser-self-mask',args.laser_self_mask,'--initial-clearance-m',.4,'--padding',.08,
             '--max-actions',LIMITS['max_actions'],'--max-forward-m',LIMITS['max_forward_m'],
             '--max-turn-deg',LIMITS['max_turn_deg'],'--seconds',LIMITS['executor_seconds']))
-        wait_file(root/'executor/ready.json', children, ['executor','laser-bridge','camera-bridge'], 10)
+        marker = 'standby.json' if args.control_mode == 'continuous' else 'ready.json'
+        wait_file(root/'executor'/marker, children, ['executor','laser-bridge','camera-bridge'], 10)
         from .laser_self_mask import LaserSelfMask
         mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
         inflation=max(mask.left_extent_m,mask.right_extent_m)+.08 if args.control_mode=='continuous' else .35
