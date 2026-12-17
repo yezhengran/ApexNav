@@ -9,7 +9,8 @@ import time
 
 import numpy as np
 
-from .laser_registration import LocalizationRejected, BidirectionalConsistencyRejected, register_pair, scan_cloud, POLICIES
+from .laser_registration import (BidirectionalConsistencyRejected, LocalizationRejected,
+    NumericalConvergenceRejected, POLICIES, register_pair, scan_cloud)
 from .laser_sector import beam_mask
 
 
@@ -103,8 +104,10 @@ class LaserTracker:
                 try:
                     delta, quality = register_pair(current, self.key_cloud,
                         initial=np.linalg.inv(self.key_pose)@self.pose, **options)
-                except BidirectionalConsistencyRejected as exc:
+                except (BidirectionalConsistencyRejected, NumericalConvergenceRejected) as exc:
                     if self.registration_profile != 'front150_navigation' or self.key_index >= self.sequence:
+                        raise
+                    if isinstance(exc, NumericalConvergenceRejected) and not self.allow_resolution_fallback:
                         raise
                     # One alternative reference within this fresh frame, before
                     # invalidation. No failed transform, CAN prior, looser gate
@@ -113,9 +116,12 @@ class LaserTracker:
                         delta, quality = register_pair(current, self.previous, **options)
                     except LocalizationRejected as adjacent_error:
                         raise LocalizationRejected(f'{exc}; adjacent reference also rejected: {adjacent_error}') from adjacent_error
+                    details = exc.diagnostics if isinstance(exc, BidirectionalConsistencyRejected) else dict(
+                        iterations_per_fit=policy.iterations)
                     quality = dict(quality, reference_fallback=dict(
+                        rejection_type=type(exc).__name__,
                         reason=str(exc), rejected_keyframe_index=self.key_index,
-                        accepted_reference_index=self.sequence, **exc.diagnostics))
+                        accepted_reference_index=self.sequence, **details))
                     next_pose = self.pose@delta
                     next_yaw = self.yaw+math.atan2(delta[1, 0], delta[0, 0])
                     reanchored = True

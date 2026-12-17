@@ -10,17 +10,18 @@ from unittest.mock import patch
 
 import numpy as np
 
-from real_world_test_example.laser_registration import Cloud, LocalizationRejected, BidirectionalConsistencyRejected, POLICIES, transform
+from real_world_test_example.laser_registration import (BidirectionalConsistencyRejected, Cloud,
+    LocalizationRejected, NumericalConvergenceRejected, POLICIES, transform)
 from real_world_test_example.laser_tracking import LaserTracker, LiveLaserStream
 from real_world_test_example import replay_laser_pose
 from tests.unit.test_record_static_sensors import fixture, encode
 
 
 class LaserTrackingTests(unittest.TestCase):
-    def reference_tracker(self, profile='front150_navigation', frames=2):
+    def reference_tracker(self, profile='front150_navigation', frames=2, resolution=False):
         tracker=LaserTracker(fixture()[0],keyframes=True,max_keyframe_scans=10,
             scan_profile='front150',laser_mount=dict(parent_frame='base_link',yaw_rad=0.),
-            registration_profile=profile)
+            registration_profile=profile,allow_resolution_fallback=resolution)
         with (patch('real_world_test_example.laser_tracking.scan_cloud',side_effect=lambda *a,**k:object()),
               patch('real_world_test_example.laser_tracking.register_pair',return_value=(transform(.01,0,.01),{}))):
             for row in fixture()[1:1+frames]:tracker.update(row,row['receive_monotonic_s'])
@@ -38,6 +39,42 @@ class LaserTrackingTests(unittest.TestCase):
         self.assertEqual(fit.call_args.kwargs['quality_profile'],'front150_navigation')
         self.assertEqual(result['keyframe_index'],2)
         self.assertEqual(result['quality']['reference_fallback']['accepted_reference_index'],1)
+
+    def test_iteration_cap_references_adjacent_scan_only_after_numerical_fallback(self):
+        tracker = self.reference_tracker(resolution=True)
+        before, previous = tracker.pose.copy(), tracker.previous
+        row, delta = fixture()[3], transform(.006, -.002, .003)
+        with (patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
+              patch('real_world_test_example.laser_tracking.register_pair',
+                    side_effect=[NumericalConvergenceRejected('cap'), (delta, dict(inliers=57))]) as fit):
+            result = tracker.update(row, row['receive_monotonic_s'])
+        self.assertEqual(fit.call_count, 2)
+        self.assertIs(fit.call_args.args[1], previous)
+        self.assertNotIn('initial', fit.call_args.kwargs)
+        self.assertEqual(fit.call_args.kwargs['quality_profile'], 'front150_navigation')
+        self.assertTrue(fit.call_args.kwargs['allow_resolution_fallback'])
+        np.testing.assert_allclose(tracker.pose, before @ delta)
+        self.assertEqual(result['keyframe_index'], 2)
+        self.assertEqual(result['quality']['inliers'], 57)
+        diagnostic = result['quality']['reference_fallback']
+        self.assertEqual(diagnostic['rejection_type'], 'NumericalConvergenceRejected')
+        self.assertEqual((diagnostic['rejected_keyframe_index'], diagnostic['accepted_reference_index']), (0,1))
+
+    def test_iteration_cap_preserves_other_profiles_and_latches_failed_adjacent_fit(self):
+        for kind in ('disabled', 'legacy', 'same_reference', 'second_failure'):
+            tracker = self.reference_tracker('front150_relaxed' if kind=='legacy' else 'front150_navigation',
+                frames=1 if kind=='same_reference' else 2, resolution=kind!='disabled')
+            row = fixture()[tracker.sequence+2]
+            before, key = tracker.pose.copy(), tracker.key_cloud
+            with (self.subTest(kind=kind),patch('real_world_test_example.laser_tracking.scan_cloud',return_value=object()),
+                  patch('real_world_test_example.laser_tracking.register_pair',
+                        side_effect=NumericalConvergenceRejected('cap')) as fit):
+                with self.assertRaisesRegex(LocalizationRejected, 'cap'):
+                    tracker.update(row,row['receive_monotonic_s'])
+                self.assertEqual(fit.call_count, 2 if kind=='second_failure' else 1)
+                self.assertIs(tracker.key_cloud, key)
+                np.testing.assert_array_equal(tracker.pose, before)
+                with self.assertRaises(LocalizationRejected): tracker.sample(row['receive_monotonic_s'])
 
     def test_failed_alternative_does_not_change_reference_pose_or_unlatch(self):
         tracker=self.reference_tracker();before=tracker.pose.copy();reference=tracker.key_cloud
