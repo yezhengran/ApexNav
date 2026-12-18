@@ -138,7 +138,8 @@ class Follower:
                 or pose['sequence'] < self.previous_pose['sequence']):
             raise StopProbe('Continuous navigation requires the same live localization session')
 
-    def command(self, route, pose, now, wall_ns, heartbeat_ns, *, braked=False):
+    def account_tick(self, now, *, braked=False):
+        """Charge the last command even when a new pose could not be read."""
         self.tracking_point = None
         dt = now-self.previous_tick
         if not 0 <= dt <= (.2 if braked else .1):
@@ -148,6 +149,10 @@ class Follower:
         # and the executor switches to zero instead of accepting a new pose.
         self.command_distance += abs(self.previous_command[0])*dt
         self.command_turn += abs(self.previous_command[1])*dt
+        return dt
+
+    def command(self, route, pose, now, wall_ns, heartbeat_ns, *, braked=False):
+        dt=self.account_tick(now,braked=braked)
         self.validate(pose, now)
         if pose['source'] == 'rgbd':
             # Leave a control tick before the independent hard 250 ms scan

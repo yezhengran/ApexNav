@@ -178,6 +178,7 @@ def run_stream(node, args, io, sensors, cancelled):
     last_block = None
     last_block_reason = None
     pose_wait = PoseBacklogWait()
+    receiver_wait_ticks = 0
     recovery = VisualRecovery() if args.visual_recovery else None
     settling = (SettlingHold() if args.localization_source == 'rgbd' and args.smooth_tracking
                 and args.dynamic_obstacles else None)
@@ -192,11 +193,12 @@ def run_stream(node, args, io, sensors, cancelled):
                 if state['error']: raise StopProbe(state['error'])
                 io.receive(0)
                 io.feedback.check(time.monotonic(), commanded=True)
-                pose = sensors.pose()
-                inputs_ready = time.monotonic()
+                pose = None
                 current_route = state['route']
-                waiting_for_pose = bool(pose.get('selection_hold'))
                 try:
+                    pose = sensors.pose()
+                    inputs_ready = time.monotonic()
+                    waiting_for_pose = bool(pose.get('selection_hold'))
                     command = follower.command(current_route, pose, time.monotonic(), time.time_ns(),
                                                state['heartbeat'], braked=watchdog.inhibited)
                     if waiting_for_pose: command = (0, 0)
@@ -208,6 +210,15 @@ def run_stream(node, args, io, sensors, cancelled):
                     command = (0, 0)
                 except PoseTimingError as exc:
                     pose_wait.hold(exc, tick)
+                    if pose is None:
+                        if not follower.grid_only or recovery is None: raise
+                        inputs_ready = time.monotonic()
+                        follower.account_tick(inputs_ready,braked=watchdog.inhibited)
+                        # The last accepted pose is for reporting only. Never
+                        # drive or count it as a fresh stationary observation.
+                        pose = follower.previous_pose
+                        receiver_wait_ticks += 1
+                        recovery.interrupt(tick,pose)
                     waiting_for_pose = True
                     command = (0, 0)
                 zero_only = settling is not None and settling.required(
@@ -234,6 +245,12 @@ def run_stream(node, args, io, sensors, cancelled):
                     except GridTimingError as exc:
                         if recovery is None: raise
                         recovery.grid_timeout(tick,pose,exc,'footprint')
+                        waiting_for_pose = recovering = True
+                        command = (0, 0)
+                    except PoseTimingError as exc:
+                        if not follower.grid_only or recovery is None: raise
+                        pose_wait.hold(exc,tick)
+                        recovery.interrupt(tick,pose)
                         waiting_for_pose = recovering = True
                         command = (0, 0)
                     except CollisionBlocked as exc:
@@ -326,6 +343,7 @@ def run_stream(node, args, io, sensors, cancelled):
             visual_resumes=recovery.completed if recovery else 0,
             grid_holds=recovery.grid_count if recovery else 0,
             grid_replans=recovery.grid_completed if recovery else 0,
+            receiver_wait_ticks=receiver_wait_ticks,
             grid_events=recovery.grid_events if recovery else [],
             early_brakes=watchdog.brake_count, slow_ticks=slow_ticks,
             blocked_reason=last_block, last_collision_reason=last_block_reason,

@@ -89,10 +89,10 @@ RECOVERY_CHILD=SETTLING_CHILD.replace("'--continuous',", "'--continuous','--visu
 DEFERRED_CHILD=STREAM_CHILD.replace("'--continuous',", "'--continuous','--defer-can-until-hold',").replace(
     'IO.instance=self;', "open(sys.argv[1]+'/opened','x').close(); IO.instance=self;")
 
-# Keep visual pose, heartbeat and CAN healthy. Delay only the occupancy input,
-# either at the controller's first check or at the final footprint check.
+# Delay the grid at each check. The combined fault also reproduces the
+# receiver exception during the map pause observed in physical run 019.
 GRID_CHILD=RECOVERY_CHILD.replace(
-    "'visual-delay','no-replan'", "'visual-delay','no-replan','grid-delay','grid-edge'").replace(
+    "'visual-delay','no-replan'", "'visual-delay','no-replan','grid-delay','grid-edge','grid-and-pose'").replace(
     "'--continuous',", "'--continuous','--defer-can-until-hold','--scan-profile','rgbd_grid',"
     "'--collision-source','rgbd-grid','--initial-clearance-m','.4','--padding','.08',").replace(
     "def start(self):pass","def start(self,node):pass").replace(
@@ -100,7 +100,10 @@ GRID_CHILD=RECOVERY_CHILD.replace(
 rgbd_grid_navigation.GridSensors=Sensors
 node.ActionCanIO=IO;""").replace(
     "        if io.x>.006 and not hasattr(self,'freeze'):", """        p.update(scan_profile='rgbd_grid')
-        if sys.argv[2]=='grid-delay' and io.x>.006 and not hasattr(self,'freeze'):""").replace(
+        if sys.argv[2]=='grid-and-pose' and hasattr(self,'freeze') and .70<now-self.freeze<.95:
+            from real_world_test_example.action_execution import PoseTimingError
+            raise PoseTimingError(p,.516,.5)
+        if sys.argv[2] in ('grid-delay','grid-and-pose') and io.x>.006 and not hasattr(self,'freeze'):""").replace(
     "return dict(self.frozen)", "return dict(p,collision_stamp_s=self.frozen['collision_stamp_s'])").replace(
     "        self.check(pose,cmd)", """        if sys.argv[2]=='grid-edge' and IO.instance.x>.006 and not hasattr(self,'late'):
             self.late=True
@@ -400,7 +403,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                     script = STREAM_CHILD
                     if fault == 'settling':
                         script = SETTLING_CHILD
-                    grid_fault=fault in ('grid-delay','grid-edge')
+                    grid_fault=fault in ('grid-delay','grid-edge','grid-and-pose')
                     recover = grid_fault or fault in ('visual-delay','no-replan','control-delay')
                     if recover:
                         script = GRID_CHILD if grid_fault else RECOVERY_CHILD
@@ -468,6 +471,9 @@ class ContinuousNavigationROS(unittest.TestCase):
                             if grid_fault:
                                 m=json.loads((run/'continuous-metrics.json').read_text())
                                 self.assertEqual((m['grid_holds'],m['grid_replans']),(1,1))
+                                if fault=='grid-and-pose':
+                                    self.assertGreaterEqual(m['receiver_wait_ticks'],5)
+                                    self.assertEqual((m['visual_holds'],m['visual_resumes']),(1,1))
                                 event=m['grid_events'][0]
                                 self.assertEqual(event['stage'],'footprint' if fault=='grid-edge' else 'follower')
                                 self.assertGreater(event['new_stamp_s'],event['expired_stamp_s'])
@@ -542,6 +548,7 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_visual_delay_resumes_only_on_new_planner_revision(self):self.stream('visual-delay')
     def test_grid_delay_preserves_pose_but_requires_new_plan(self):self.stream('grid-delay')
     def test_grid_expires_at_last_footprint_check(self):self.stream('grid-edge')
+    def test_pose_receiver_expires_while_waiting_for_map(self):self.stream('grid-and-pose')
     def test_slow_control_brakes_then_resumes_only_after_replanning(self):self.stream('control-delay')
     def test_visual_delay_without_replan_exits_at_zero(self):self.stream('no-replan')
     def test_smooth_tracking_records_routes_and_limits_forward_steering(self):self.stream('smooth')

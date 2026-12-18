@@ -164,3 +164,18 @@ class GridMode(unittest.TestCase):
         with self.assertRaises(CollisionBlocked):
             check_starting_footprint(io,sensors,lambda:False,True)
         io.send.assert_not_called()
+
+    def test_passive_grid_wait_handles_late_pose_but_rejects_bad_time(self):
+        p=dict(visual(time.monotonic(),time.time()),visual_recovery=True)
+        io,sensors=Mock(),Mock()
+        sensors.pose.side_effect=[p,PoseTimingError(p,.516,.5),p]
+        sensors.check.side_effect=[GridTimingError(p,99.5,100.),None]
+        check_starting_footprint(io,sensors,lambda:False,True)
+        self.assertEqual(io.receive.call_count,2)
+        self.assertEqual(sensors.check.call_count,2)
+        for enabled,age in ((False,.516),(True,-.1),(True,float('nan')),(True,2.1)):
+            sensors.pose.side_effect=PoseTimingError(p,age,.5)
+            with self.assertRaises(PoseTimingError):
+                check_starting_footprint(io,sensors,lambda:False,enabled)
+        self.assertEqual(io.receive.call_count,2)
+        io.send.assert_not_called()

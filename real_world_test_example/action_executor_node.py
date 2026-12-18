@@ -17,7 +17,7 @@ import threading
 import time
 
 from . import tracer_move_10cm as can
-from .action_execution import (ActionGuard, StopProbe, GridTimingError, MOTION_TOLERANCES,
+from .action_execution import (ActionGuard, StopProbe, GridTimingError, PoseTimingError, PoseBacklogWait, MOTION_TOLERANCES,
     motion_payload, validate_pose, validate_request)
 from .environment_pose import relative_motion
 
@@ -265,16 +265,19 @@ def arguments(argv=None):
 def check_starting_footprint(io, sensors, cancelled, allow_grid_wait):
     """A late first map may recover while CAN is still passive."""
     deadline=time.monotonic()+3.
+    pose_wait=PoseBacklogWait()
     while True:
         if cancelled(): raise StopProbe('Cancelled before enable')
         io.feedback.check(time.monotonic(),stationary=True)
-        pose=sensors.pose()
-        validate_pose(pose,time.monotonic())
         try:
+            pose=sensors.pose()
+            validate_pose(pose,time.monotonic())
             sensors.check(pose,(0,0))
             return
-        except GridTimingError as exc:
+        except PoseTimingError as exc:
             if not allow_grid_wait or not exc.transient or time.monotonic()>=deadline: raise
+            if not isinstance(exc,GridTimingError):
+                pose_wait.hold(exc,time.monotonic())
             io.receive(.02)
 
 
