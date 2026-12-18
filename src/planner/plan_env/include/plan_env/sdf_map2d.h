@@ -286,13 +286,16 @@ inline void SDFMap2D::inflatePoint(
   pts.clear();
   Eigen::Vector2d pt_pos;
   indexToPos(pt, pt_pos);
+  // Six 5 cm steps can round just above 0.30 after world coordinate
+  // subtraction. Include the exact boundary on both sides in soft mode.
+  const double radius = mp_->obstacles_inflation_ + (softInflation() ? 1e-12 : 0.);
   // Generate all points within the inflation radius
   for (int x = -step; x <= step; ++x)
     for (int y = -step; y <= step; ++y) {
       Eigen::Vector2i inf_pt = Eigen::Vector2i(pt(0) + x, pt(1) + y);
       Eigen::Vector2d inf_pos;
       indexToPos(inf_pt, inf_pos);
-      if ((inf_pos - pt_pos).norm() > mp_->obstacles_inflation_)
+      if ((inf_pos - pt_pos).norm() > radius)
         continue;
       if (!isInMap(inf_pt))
         continue;

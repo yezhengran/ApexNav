@@ -28,10 +28,14 @@ class RgbdMappingROS(unittest.TestCase):
     def test_height20_floor_unknown_obstacle_and_occlusion(self):
         self.floor_sequence(True)
 
-    def floor_sequence(self,height20):
+    def test_soft_radius_includes_six_cells_in_both_directions(self):
+        self.floor_sequence(True,soft=True)
+
+    def floor_sequence(self,height20,soft=False):
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 *(['height_policy:=floor20'] if height20 else []),
+                *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                 'measured_approach:=true','stabilize_approach:=true','turn_replan:=true',
                 'fx_:=128.0','fy_:=128.0','cx_:=64.0','cy_:=64.0'],
@@ -45,6 +49,11 @@ class RgbdMappingROS(unittest.TestCase):
                 heartbeats=[]
                 node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',heartbeats.append,10)
                 from real_world_test_example.rgbd_grid_navigation import GridSensors
+                inflated=[]
+                if soft:
+                    node.create_subscription(OccupancyGrid,'/grid_map/inflated_grid',
+                        lambda m:inflated.append(grid_from_message(m)),
+                        QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
                 guard=GridSensors('/tmp',measured_unknown=height20)
                 guard.start(node)
                 node.create_subscription(OccupancyGrid,'/grid_map/occupancy_grid',
@@ -119,6 +128,20 @@ class RgbdMappingROS(unittest.TestCase):
                 # A dense 21 cm surface populates the occupied layer.
                 g=publish(np.full_like(frame,round(.55/4.99*65535)))
                 self.assertEqual(state(.12),100)
+                if soft:
+                    end=time.monotonic()+2
+                    while not inflated or inflated[-1]['stamp_ns']!=g['stamp_ns']:
+                        self.assertLess(time.monotonic(),end)
+                        spin(.02)
+                    # Every occupied cell contributes an inclusive six-cell disc.
+                    wall=g['grid']==100
+                    expected=np.zeros_like(wall)
+                    for i in range(-6,7):
+                        for j in range(-6,7):
+                            if i*i+j*j<=36:
+                                expected |= np.roll(wall,(i,j),axis=(0,1))
+                    np.testing.assert_array_equal(inflated[-1]['grid']==100,expected)
+                    return
 
                 # Two walls at distinct heights project to the same XY rays.
                 # The unmeasured gap behind the first must remain unknown.

@@ -25,12 +25,17 @@ LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=720.,
               max_linear_m_s=.03, max_angular_rad_s=.1)
 
 
-def tolerance_config(profile, grid=False):
+def grid_inflation(soft):
+    from .rgbd_grid_navigation import INFLATION, HARD_INFLATION
+    return INFLATION if soft else HARD_INFLATION
+
+
+def tolerance_config(profile, grid=False, soft=False):
     if grid:
-        from .rgbd_grid_navigation import MARGIN, INFLATION
+        from .rgbd_grid_navigation import MARGIN
         return dict(motion_profile=profile,motion_tolerance=asdict(MOTION_TOLERANCES[profile]),
             registration_profile=None,registration_policy=None,body_clearance_m=MARGIN,
-            grid_inflation_m=INFLATION,initial_front_m=.6,initial_sides_rear_m=.4)
+            grid_inflation_m=grid_inflation(soft),initial_front_m=.6,initial_sides_rear_m=.4)
     registration = 'front150_navigation' if profile == 'navigation' else 'front150_relaxed'
     return dict(motion_profile=profile, motion_tolerance=asdict(MOTION_TOLERANCES[profile]),
         registration_profile=registration, registration_policy=asdict(POLICIES[registration]))
@@ -261,8 +266,7 @@ def ros_run(args):
         marker = 'standby.json' if args.control_mode == 'continuous' else 'ready.json'
         wait_file(root/'executor'/marker, children, ['executor',*bridges], 10)
         if args.rgbd_only:
-            from .rgbd_grid_navigation import INFLATION
-            inflation=INFLATION
+            inflation=grid_inflation(args.soft_inflation)
         else:
             from .laser_self_mask import LaserSelfMask
             mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
@@ -322,7 +326,7 @@ def ros_run(args):
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
-            **tolerance_config(args.tolerance_profile,args.rgbd_only))
+            **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
         for sig, handler in old.items(): signal.signal(sig,handler)
     print(json.dumps(report), flush=True)
@@ -402,7 +406,7 @@ def host_run(args):
         limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target,
         rgbd_only=args.rgbd_only, scan_profile='rgbd_grid' if args.rgbd_only else 'front150',
         occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
-        **tolerance_config(args.tolerance_profile,args.rgbd_only),
+        **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation),
         cloud_review=True, budget_ledger=str(args.budget_ledger), shared_objectnav=True)
     (args.output/'source.json').write_text(json.dumps(source,ensure_ascii=False,indent=2)+'\n')
     old = {}
@@ -487,7 +491,7 @@ def main(argv=None):
     if not args.execute:
         print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=LIMITS,control_mode=args.control_mode,
             navigation_style=args.navigation_style,
-            **tolerance_config(args.tolerance_profile,args.rgbd_only),
+            **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation),
             workflow=('RGB-D occupancy, turn and replan, camera-only perception' if args.rgbd_only else
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,

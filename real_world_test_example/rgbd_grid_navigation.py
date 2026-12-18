@@ -15,7 +15,10 @@ from .sensor_geometry import CameraMount
 
 # Installed body including protruding supports, in base_link.
 LEFT, RIGHT, MARGIN = .435, .365, .08
-INFLATION = max(LEFT, RIGHT)+MARGIN
+# Preference radius is independent of the swept-body check. Keep the
+# original body-sized exclusion for the explicit hard-inflation profile.
+INFLATION = .30
+HARD_INFLATION = max(LEFT, RIGHT)+MARGIN
 TOPIC = '/grid_map/occupancy_grid'
 CLEARANCE_TOPIC = '/grid_map/rgbd_clearance'
 

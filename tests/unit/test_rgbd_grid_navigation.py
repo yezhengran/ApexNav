@@ -52,12 +52,15 @@ class GridMode(unittest.TestCase):
         data=np.zeros((400,400),dtype=np.int8)
         guard.current=dict(grid=data,stamp_ns=time.time_ns())
         p=visual(time.monotonic(),time.time())
-        data[200,209]=100  # 45 cm ahead, inside the preference band, outside the body.
-        self.assertLess(.45,INFLATION)
+        # Rear obstacle is six cells from the base cell, outside the
+        # padded back edge. Forward motion moves away from the obstacle.
+        p['xy_m']=[.049,0.]
+        data[200,194]=100
+        self.assertAlmostEqual(6*.05,INFLATION)
         guard.check(p,(30,0))
         guard.node.count_publishers.assert_called_with('/grid_map/rgbd_clearance')
         for state in (50,100):
-            data[200,206]=state  # 30 cm ahead, intersects the projected front.
+            data[200,207]=state  # 30.1 cm ahead, intersects the projected front.
             with self.assertRaises(CollisionBlocked):guard.check(p,(30,0))
 
     def test_observed_low_object_cannot_use_blind_area_exception(self):
@@ -80,7 +83,13 @@ class GridMode(unittest.TestCase):
         cmd=session.acquisition_command(a)
         self.assertIn('real_world_test_example.rgbd_grid_navigation',cmd)
         self.assertFalse(any('laser' in s or 'lidar' in s for s in cmd))
-        self.assertAlmostEqual(INFLATION,.515)
+        self.assertAlmostEqual(INFLATION,.30)
+        for flags,expected in [([], .30),(['--no-soft-inflation'], .515),
+                               (['--height-policy','legacy'], .515)]:
+            profile=session.arguments(['--rgbd-only',*flags])
+            config=session.tolerance_config(profile.tolerance_profile,True,profile.soft_inflation)
+            self.assertAlmostEqual(config['grid_inflation_m'],expected)
+            self.assertAlmostEqual(config['body_clearance_m'],.08)
         old=session.arguments(['--no-rgbd-only','--output','test'])
         self.assertIn('real_world_test_example.lidar_navigation',session.acquisition_command(old))
         for flags in (['--laser-self-mask','old'],['--localization-source','lidar'],['--rgbd-assist']):
