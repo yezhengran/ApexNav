@@ -211,8 +211,8 @@ def arguments(argv=None):
     p.add_argument('--sensor-directory', type=Path)
     p.add_argument('--calibration', type=Path)
     p.add_argument('--laser-self-mask', type=Path)
-    p.add_argument('--collision-source', choices=('rgbd-lidar','lidar-plane'), default='lidar-plane')
-    p.add_argument('--scan-profile', choices=('front150','full'), default='front150')
+    p.add_argument('--collision-source', choices=('rgbd-lidar','lidar-plane','rgbd-grid'), default='lidar-plane')
+    p.add_argument('--scan-profile', choices=('front150','full','rgbd_grid'), default='front150')
     p.add_argument('--initial-clearance-m', type=float, default=0.,
                    help='Explicit operator-checked clearance around the starting body, laser-plane mode only')
     p.add_argument('--output', type=Path)
@@ -226,17 +226,25 @@ def arguments(argv=None):
     args.continuous_padding = .02 if args.continuous and args.motion_profile == 'navigation' else .04
     if args.localization_source == 'rgbd':
         if not args.continuous or args.motion_profile != 'navigation':
-            p.error('Direct visual pose requires continuous navigation with laser collision checks')
+            p.error('Direct visual pose requires continuous navigation')
         args.continuous_padding = .04
     if args.execute and (not args.task_token or args.task_token <= 0 or any(v is None for v in
                         (args.sensor_directory, args.output))
                         or (args.collision_source == 'rgbd-lidar' and args.calibration is None)):
         p.error('--execute needs token, sensor directory, new output and camera calibration for RGB-D collision')
-    if args.initial_clearance_m and args.collision_source != 'lidar-plane':
+    grid=args.collision_source=='rgbd-grid'
+    if grid or args.scan_profile=='rgbd_grid':
+        if not (grid and args.scan_profile=='rgbd_grid' and args.localization_source=='rgbd'
+                and args.continuous and args.navigation_session and args.smooth_tracking
+                and args.defer_can_until_hold and args.motion_profile=='navigation' and args.dynamic_obstacles
+                and args.initial_clearance_m==.4 and args.padding==.08 and args.laser_self_mask is None):
+            p.error('RGB-D grid requires a dedicated camera-only session with inspected clearance')
+        args.continuous_padding=args.padding
+    if args.initial_clearance_m and not grid and args.collision_source != 'lidar-plane':
         p.error('Starting clearance only applies to explicit laser-plane mode')
-    if args.motion_profile == 'navigation' and (args.scan_profile != 'front150' or args.collision_source != 'lidar-plane'):
+    if not grid and args.motion_profile == 'navigation' and (args.scan_profile != 'front150' or args.collision_source != 'lidar-plane'):
         p.error('Navigation tolerance requires front150 laser localization and collision checking')
-    if args.continuous and (not args.navigation_session or args.collision_source != 'lidar-plane' or args.scan_profile != 'front150'):
+    if not grid and args.continuous and (not args.navigation_session or args.collision_source != 'lidar-plane' or args.scan_profile != 'front150'):
         p.error('Continuous execution requires the bounded front150 navigation session')
     if args.defer_can_until_hold and not args.continuous:
         p.error('Deferred CAN startup needs a continuous planner')
@@ -302,7 +310,7 @@ def main(argv=None):
             dynamic_obstacles=args.dynamic_obstacles,
             action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
             max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
-            requires_observed_floor=args.collision_source=='rgbd-lidar',
+            requires_observed_floor=args.collision_source!='lidar-plane',
             collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
             scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
             motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
@@ -337,18 +345,24 @@ def main(argv=None):
         can_lock = (Path(tempfile.gettempdir())/'apexnav-tracer-can0.lock').open('a')
         fcntl.flock(can_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         can.validate_interface(interface_info()); require_idle_commands()
-        sensors = ActionSensors(args.sensor_directory, args.calibration,
-            allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
-            self_mask=args.laser_self_mask, collision_source=args.collision_source,
-            initial_clearance=args.initial_clearance_m, scan_profile=args.scan_profile,
-            continuous_padding=args.continuous_padding, localization_source=args.localization_source,
-            dynamic_obstacles=args.dynamic_obstacles)
-        report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
-        sensors.start()
+        if args.collision_source!='rgbd-grid':
+            sensors = ActionSensors(args.sensor_directory, args.calibration,
+                allow_diagnostic=args.allow_diagnostic_calibration, padding=args.padding,
+                self_mask=args.laser_self_mask, collision_source=args.collision_source,
+                initial_clearance=args.initial_clearance_m, scan_profile=args.scan_profile,
+                continuous_padding=args.continuous_padding, localization_source=args.localization_source,
+                dynamic_obstacles=args.dynamic_obstacles)
+            report['laser_self_mask_sha256'] = sensors.self_mask.sha256 if sensors.self_mask is not None else None
+            sensors.start()
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, lambda *_: stop_event.set())
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         node = rclpy.create_node('environment_action_executor')
+        if args.collision_source=='rgbd-grid':
+            from .rgbd_grid_navigation import GridSensors
+            sensors=GridSensors(args.sensor_directory)
+            sensors.start(node)
+            report['initial_front_clearance_m']=.6
         pub = node.create_publisher(String, '/real_world/objectnav/action_receipt', 10)
         def request(msg):
             try:

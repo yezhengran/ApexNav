@@ -32,6 +32,7 @@ def generate_launch_description():
     clearing_arg = DeclareLaunchArgument('dynamic_depth', default_value='false', choices=['true','false'])
     ground_arg = DeclareLaunchArgument('ground_free', default_value='false', choices=['true','false'])
     measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
+    reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     odom_age_arg = DeclareLaunchArgument('odom_max_age_ms', default_value='250', choices=['250','400'])
     visual_recovery_arg = DeclareLaunchArgument('visual_recovery', default_value='false', choices=['true','false'])
@@ -102,6 +103,7 @@ def generate_launch_description():
                 'map_ros/dynamic_depth': ParameterValue(LaunchConfiguration('dynamic_depth'), value_type=bool),
                 'map_ros/ground_free': ParameterValue(LaunchConfiguration('ground_free'), value_type=bool),
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
+                'navigation.turn_replan': ParameterValue(LaunchConfiguration('turn_replan'), value_type=bool),
                 'map_ros/publish_occupancy_grid': True,
                 'map_ros/cx': LaunchConfiguration('cx_'),
                 'map_ros/cy': LaunchConfiguration('cy_'),
@@ -192,6 +194,7 @@ def generate_launch_description():
         clearing_arg,
         ground_arg,
         measured_arg,
+        reroute_arg,
         map_size_x_arg,
         map_size_y_arg,
         odometry_topic_arg,

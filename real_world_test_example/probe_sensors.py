@@ -35,7 +35,11 @@ class ProbeSensors:
                  max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None,
                  assist_mount=None, adaptive_keyframes=False, visual_mount=None, select_frames=False,
                  visual_recovery=False, rgbd_interval_ms=100, robust_visual=False):
-        if scan_profile not in ('full', 'front150'):
+        self.grid_only = scan_profile=='rgbd_grid'
+        if self.grid_only and (not navigation or visual_mount is None or not select_frames or
+                               assist_mount is not None or adaptive_keyframes or registration_profile):
+            raise ValueError('Camera-only collection requires adaptive visual navigation')
+        if scan_profile not in ('full', 'front150', 'rgbd_grid'):
             raise ValueError('Unknown laser scan profile')
         self.registration_profile = registration_profile or ('front150_relaxed' if scan_profile == 'front150' else 'strict')
         if self.registration_profile not in POLICIES:
@@ -69,10 +73,11 @@ class ProbeSensors:
         self.laser_skips = []
         self.visual_skips = []
         self.selection_hold = False
-        if select_frames and (not navigation or self.registration_profile != 'front150_navigation'):
+        if self.grid_only: self.registration_profile=None
+        if select_frames and not self.grid_only and (not navigation or self.registration_profile != 'front150_navigation'):
             raise ValueError('Frame selection requires front150 navigation')
         if visual_mount is not None:
-            if (not navigation or scan_profile != 'front150' or assist_mount is not None
+            if not self.grid_only and (not navigation or scan_profile != 'front150' or assist_mount is not None
                     or adaptive_keyframes or self.registration_profile != 'front150_navigation'):
                 raise ValueError('Direct visual odometry needs independent front150 collision scans')
             from .rgbd_odometry import RgbdOdometry
@@ -83,7 +88,7 @@ class ProbeSensors:
             from .rgbd_assist import CameraMotion, SparsePoseAssist
             self.camera_motion = CameraMotion(assist_mount)
             self.pose_assist = SparsePoseAssist()
-        if self.revolution or scan_profile != 'full':
+        if not self.grid_only and (self.revolution or scan_profile != 'full'):
             from .environment_pose import BasePose
             mount = json.loads((Path(__file__).parent/'config/tracer_mini_laser_estimated.json').read_text())
             self.laser_mount = mount
@@ -200,11 +205,11 @@ class ProbeSensors:
             return
         self.selection_hold = False
         ready = time.monotonic()
-        pose.update(localization_mode='rgbd_direct', scan_profile='front150',
+        pose.update(localization_mode='rgbd_direct', scan_profile=self.scan_profile,
                     adaptive_visual=self.select_frames,
                     visual_recovery=self.visual_recovery, robust_visual=self.robust_visual,
                     processing_seconds=ready-start, ready_age_s=ready-pose['exposure_monotonic_s'],
-                    drive_axle_offset_m=self.laser_mount['drive_axle_offset_m'])
+                    drive_axle_offset_m=pose['drive_axle_offset_m'] if self.grid_only else self.laser_mount['drive_axle_offset_m'])
         self.base_poses.append(pose)
         if pose['matched']:
             self._publish_visual('tracking')
@@ -242,6 +247,7 @@ class ProbeSensors:
         return binary, expected
 
     def start_laser(self):
+        if self.grid_only: raise RuntimeError('No laser in camera-only mode')
         if self.laser is not None: raise RuntimeError('No repeated laser start')
         binary, _ = self.validate_laser_binary()
         self.laser_log = (self.output/'laser-stderr.log').open('w')
@@ -405,13 +411,13 @@ class ProbeSensors:
         (self.output/'frames.json').write_text(json.dumps(frames, indent=2)+'\n')
         (self.output/'camera-gaps.json').write_text(json.dumps(self.camera_gaps, indent=2)+'\n')
         (self.output/'laser-poses.json').write_text(json.dumps(poses, indent=2)+'\n')
-        if self.base_converter is not None:
+        if self.base_converter is not None or self.grid_only:
             (self.output/'base-poses.json').write_text(json.dumps(self.base_poses, indent=2)+'\n')
         (self.output/'frame-selection.json').write_text(json.dumps(dict(
             visual=self.visual_skips,laser=self.laser_skips),indent=2)+'\n')
         tracked = (len(self.base_poses) >= 2 and len(self.base_poses)+len(self.visual_skips) == self.camera_inputs
                    if self.visual is not None else len(poses)+len(self.laser_skips) == self.scan_count)
-        return dict(completed=not errors and len(frames) >= 5 and tracked and summary is not None,
+        return dict(completed=not errors and len(frames) >= 5 and tracked and (self.grid_only or summary is not None),
                     camera_inputs=self.camera_inputs, rgbd_interval_ms=self.rgbd_interval_ms,
                     visual_recovery=self.visual_recovery,
                     select_frames=self.select_frames, laser_skipped=len(self.laser_skips),

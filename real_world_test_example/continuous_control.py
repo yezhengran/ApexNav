@@ -61,7 +61,8 @@ def lookahead(points, xy, distance=.30, *, extend=False):
 class Follower:
     """50 Hz streaming controller, independent of semantic observation cadence."""
     def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=4*math.pi,
-                 alternative_turns=False, smooth_tracking=False):
+                 alternative_turns=False, smooth_tracking=False, grid_only=False):
+        self.grid_only=grid_only
         self.token, self.origin, self.previous_pose = token, deepcopy(pose), deepcopy(pose)
         self.previous_tick = self.progress_time = now
         self.progress_pose = deepcopy(pose)
@@ -130,9 +131,10 @@ class Follower:
 
     def validate(self, pose, now):
         validate_pose(pose, now)
-        if (pose['source'] != self.origin['source'] or pose.get('session_id') != self.origin.get('session_id')
+        if ((self.grid_only and pose['source']!='rgbd') or pose['source'] != self.origin['source']
+                or pose.get('session_id') != self.origin.get('session_id')
                 or (pose['source'] == 'rgbd' and (pose.get('localization_mode') != 'rgbd_direct'
-                    or not pose.get('session_id') or pose.get('scan_profile') != 'front150'))
+                    or not pose.get('session_id') or pose.get('scan_profile') != ('rgbd_grid' if self.grid_only else 'front150')))
                 or pose['sequence'] < self.previous_pose['sequence']):
             raise StopProbe('Continuous navigation requires the same live localization session')
 
@@ -152,10 +154,11 @@ class Follower:
             # expiry. A fresh camera frame must never mask a late laser pair.
             stamp = pose.get('collision_stamp_s')
             if stamp is None:
-                raise StopProbe('Direct RGB-D requires a paired collision scan')
+                raise StopProbe('Direct RGB-D requires a paired collision map or scan')
             age = wall_ns*1e-9-stamp
-            if not 0 <= age <= .23:
-                raise PoseTimingError(pose, age, .23)
+            limit=.4 if self.grid_only else .23
+            if not 0 <= age <= limit:
+                raise PoseTimingError(pose, age, limit)
         if pose['sequence'] != self.previous_pose['sequence']:
             delta = relative_motion(self.previous_pose, pose)
             if delta['drive_axle_displacement_m'] > .12 or abs(delta['yaw_rad']) > math.radians(10):

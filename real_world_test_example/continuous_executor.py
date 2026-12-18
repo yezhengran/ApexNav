@@ -141,7 +141,8 @@ def run_stream(node, args, io, sensors, cancelled):
     pub = node.create_publisher(ContinuousStatus, '/real_world/objectnav/continuous_status', 1)
     follower = Follower(args.task_token, sensors.pose(), time.monotonic(),
         distance_limit=args.max_forward_m, turn_limit=math.radians(args.max_turn_deg),
-        alternative_turns=args.motion_profile == 'navigation', smooth_tracking=args.smooth_tracking)
+        alternative_turns=args.motion_profile == 'navigation' and getattr(args,'collision_source',None)!='rgbd-grid',
+        smooth_tracking=args.smooth_tracking, grid_only=getattr(args,'collision_source',None)=='rgbd-grid')
     watchdog = CommandWatchdog(io, early_brake=args.visual_recovery)
     watchdog.start()
     zero_since = zero_pose = None

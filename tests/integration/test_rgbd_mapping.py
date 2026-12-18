@@ -26,7 +26,7 @@ class RgbdMappingROS(unittest.TestCase):
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
-                'measured_approach:=true','stabilize_approach:=true',
+                'measured_approach:=true','stabilize_approach:=true','turn_replan:=true',
                 'fx_:=128.0','fy_:=128.0','cx_:=64.0','cy_:=64.0'],
                 stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             rclpy.init()
@@ -37,6 +37,9 @@ class RgbdMappingROS(unittest.TestCase):
                 grids=[]
                 heartbeats=[]
                 node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',heartbeats.append,10)
+                from real_world_test_example.rgbd_grid_navigation import GridSensors
+                guard=GridSensors('/tmp')
+                guard.start(node)
                 node.create_subscription(OccupancyGrid,'/grid_map/occupancy_grid',
                     lambda m: grids.append(grid_from_message(m)),
                     QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -74,6 +77,14 @@ class RgbdMappingROS(unittest.TestCase):
                 self.assertEqual(state(.12),-1)
                 self.assertEqual(state(-.22),-1)
                 self.assertEqual(state(.62),-1)
+                for _ in range(3):
+                    stamp=node.get_clock().now().to_msg()
+                    od.header.stamp=img.header.stamp=stamp
+                    pose.publish(od)
+                    depth.publish(img)
+                    spin(.18)
+                self.assertGreaterEqual(len(grids),3)
+                self.assertEqual(guard.grid()['stamp_ns'],grids[-1]['stamp_ns'])
             finally:
                 node.destroy_node()
                 rclpy.shutdown()

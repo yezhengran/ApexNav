@@ -124,7 +124,8 @@ class TestMotionAid(TestCase):
                 data=json.loads(out.getvalue())
                 self.assertEqual(data['occupancy_source'],source)
                 self.assertEqual(data['rgbd_assist'],assisted)
-                self.assertEqual(data['collision_source'],'lidar-plane')
+                expected='rgbd-grid' if source=='rgbd' and not assisted else 'lidar-plane'
+                self.assertEqual(data['collision_source'],expected)
                 self.assertFalse(data['opens_device'])
 
     def test_recorder_keeps_raw_registration_separate_from_shared_body_history(self):

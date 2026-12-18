@@ -26,6 +26,7 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <exploration_manager/active_view.h>
 #include <exploration_manager/approach_stability.h>
+#include <exploration_manager/frontier_recovery.h>
 #include <plan_env/msg/review_evidence.hpp>
 #include <plan_env/msg/continuous_route.hpp>
 #include <plan_env/msg/continuous_status.hpp>
@@ -149,6 +150,9 @@ private:
   bool measured_approach_ = false, terminal_route_ = false, approach_wait_ = false;
   std::chrono::steady_clock::time_point wait_since_{};
   int planMeasuredApproach(const Vector2d& base, double yaw);
+  bool turn_replan_=false, fallback_path_=false;
+  FrontierRecovery recovery_;
+  int validatePhysicalRoute(int result);
   ApproachStability approach_;
   bool approachStillClear(const vector<Vector2d>& path) const;
   bool confirmedTarget(int id) const;

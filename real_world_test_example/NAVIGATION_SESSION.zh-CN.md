@@ -3,21 +3,44 @@
 `navigation_session`运行已有的 `objectnav_node --navigate` 与共享 Q8-C2 状态机。
 保留原融合、条件 Qwen、Top5 和主动再观测。实机取消 400 步后退化规则，失败不自动重启。
 
-## RGB-D 定位、规划地图和雷达避障
+## 纯 RGB-D 定位、建图和避障
 
-两个开关可独立使用。以下命令只打印计划，不启动设备。
+第 017 轮结束后，默认预览改用相机占据图检查障碍。只做离线预览可运行
 
 ```bash
-/usr/bin/python3 -m real_world_test_example.navigation_session --localization-source rgbd --occupancy-source rgbd --navigation-style smooth
+/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-only --robust-visual
+```
+
+实机运行需显式指定 `--rgbd-only`，不传 `--laser-self-mask` 或 `--rgbd-assist`。
+使用 `outputs/build/fav-depth-frontier-20261218/install/setup.bash`。预览中的
+`collision_source` 为 `rgbd-grid`，`registration_profile` 为空。进程不启动激光、读取雷达回波或等待雷达心跳。
+此模式同时开启单帧地面补图、实测停靠和受阻转向重规划。
+
+- 规划使用估计整机左右半宽 43.5 和 36.5 cm，取大值加 8 cm，膨胀半径为 51.5 cm。
+  执行器按整机长宽各侧加 8 cm，在同一张原始占据图上检查未来 0.6 秒的车身扫掠范围。
+  这两次检查各自从原始栅格计算，不叠加膨胀。8 cm 是配置余量，受标定及 5 cm 栅格误差影响。
+- 相机在前方，无法实时覆盖车后和近地盲区。启动前须核实整机前方 60 cm、侧后方 40 cm
+  的初始空隙和支架外廓，避开台阶、散线与低矮杂物，保持看护。只有经确认的固定起始区域
+  可以补足未知格，已测障碍始终优先。起步后不随车移动这片区域。
+- 只接受同一视觉坐标系、单一来源且不超过 400 ms 的地图。定位或地图中断时先保持零速。
+  检测到路径受阻时，撤销旧路线并排除其终点附近 55 cm，重新搜索已知可通行区域边缘。
+  优先转向其他前沿。若没有替代前沿且当前位置可通行，可原地回看约 150° 一次。
+  转向仍须通过车身检查，无法转身时停车，不倒车。
+
+### 保留的历史模式
+
+第 017 轮原配置可用下列命令预览，不启动设备。保留传入旧雷达掩码的历史运行方式。
+
+```bash
+/usr/bin/python3 -m real_world_test_example.navigation_session --no-rgbd-only --ground-free --measured-approach --robust-visual
 ```
 
 | 选项 | 对导航的影响 |
 | --- | --- |
-| 默认连续平滑自适应档 | RGB-D 直接定位、建图、找物，前方 150° 雷达仅作近场避障 |
+| `--no-rgbd-only` 连续平滑自适应档 | RGB-D 直接定位、建图、找物，前方 150° 雷达作近场避障 |
 | `--localization-source lidar --occupancy-source rgbd` | 可选雷达定位，深度相机提供规划地图 |
 | `--rgbd-assist` | 雷达点少时，加入 RGB-D 相邻帧测得的车身运动增量 |
-| `--localization-source rgbd --occupancy-source rgbd` | RGB-D 独立估计车身位姿与建图，雷达仅提供近场碰撞检查 |
-| `--occupancy-source rgbd` | 规划、前沿搜索和地图导出使用相机深度，近场碰撞检查仍读取雷达 |
+| `--no-rgbd-only --localization-source rgbd --occupancy-source rgbd` | RGB-D 估计车身位姿与建图，雷达仅提供近场碰撞检查 |
 | `--occupancy-source laser_front150` | 使用原雷达规划地图，可以同时启用视觉辅助 |
 
 旧的严格、离散、classic 档未显式指定传感器时沿用雷达定位和雷达地图。
@@ -45,7 +68,7 @@
 
 ### 单帧地面补图和盆栽停靠
 
-第 017 轮在连续平滑、自适应 RGB-D 直接定位档上增加两个独立选项，默认关闭以保留旧版对照。
+第 017 轮在连续平滑、自适应 RGB-D 直接定位档上增加两个独立选项，历史模式默认关闭，纯 RGB-D 模式同时启用。
 下面的预览不会启动设备。
 
 ```bash

@@ -25,7 +25,12 @@ LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=720.,
               max_linear_m_s=.03, max_angular_rad_s=.1)
 
 
-def tolerance_config(profile):
+def tolerance_config(profile, grid=False):
+    if grid:
+        from .rgbd_grid_navigation import MARGIN, INFLATION
+        return dict(motion_profile=profile,motion_tolerance=asdict(MOTION_TOLERANCES[profile]),
+            registration_profile=None,registration_policy=None,body_clearance_m=MARGIN,
+            grid_inflation_m=INFLATION,initial_front_m=.6,initial_sides_rear_m=.4)
     registration = 'front150_navigation' if profile == 'navigation' else 'front150_relaxed'
     return dict(motion_profile=profile, motion_tolerance=asdict(MOTION_TOLERANCES[profile]),
         registration_profile=registration, registration_policy=asdict(POLICIES[registration]))
@@ -41,6 +46,8 @@ def planning_radius(mask, args):
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
+    p.add_argument('--rgbd-only', action=argparse.BooleanOptionalAction, default=None,
+                   help='Use live RGB-D occupancy for planning and clearance, without opening the laser')
     p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
     p.add_argument('--measured-approach', action='store_true', help='Plan and verify a 50 cm front-to-object gap')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
@@ -91,9 +98,18 @@ def arguments(argv=None):
     if args.localization_source == 'rgbd' and (not supports_smooth or args.rgbd_assist
                                                 or args.occupancy_source != 'rgbd'):
         p.error('Direct RGB-D requires continuous navigation and RGB-D occupancy without --rgbd-assist')
-    if args.execute and (not args.cloud_review or any(getattr(args, k) is None for k in
-            ('output','calibration','laser_self_mask','budget_ledger','overlay'))):
-        p.error('Execution needs new output, calibration, self-mask, existing task ledger, overlay and cloud-review consent')
+    if args.rgbd_only is None:
+        args.rgbd_only=(args.localization_source=='rgbd' and args.scene_policy=='adaptive'
+                        and args.laser_self_mask is None)
+        if args.execute and args.rgbd_only:
+            p.error('Explicit --rgbd-only required for camera-only motion after checking the blind area')
+    if args.rgbd_only:
+        if args.laser_self_mask or args.rgbd_assist:
+            p.error('Camera-only navigation cannot use a laser mask or laser pose assistance')
+        args.ground_free=args.measured_approach=True
+    if args.execute and (not args.cloud_review or (not args.rgbd_only and not args.laser_self_mask) or
+            any(getattr(args,k) is None for k in ('output','calibration','budget_ledger','overlay'))):
+        p.error('Execution needs output, calibration, ledger, overlay, review consent and a mask for laser modes')
     if args.ros_child and (not args.execute or not args.task_token or args.task_token <= 0):
         p.error('ROS child needs explicit execution and shared positive token')
     args.odom_max_age_ms = odometry_age_ms(args.localization_source, args.scene_policy == 'adaptive')
@@ -148,6 +164,21 @@ def module(name, *args):
     return [sys.executable, '-m', 'real_world_test_example.'+name, *map(str,args)]
 
 
+def acquisition_command(args):
+    common=[*(['--visual-recovery'] if args.visual_recovery else []),
+            '--rgbd-interval-ms',args.rgbd_interval_ms,
+            *(['--robust-visual'] if args.robust_visual else []),'--output',args.output/'sensors']
+    if args.rgbd_only:
+        return module('rgbd_grid_navigation','--record','--calibration',args.calibration,*common)
+    visual=args.localization_source=='rgbd'
+    return module('lidar_navigation','--record','--scans',9000,*common,
+        *(['--select-frames'] if args.scene_policy == 'adaptive' else []),
+        *(['--adaptive-keyframes'] if not visual and args.navigation_style == 'smooth' else []),
+        *(['--visual-calibration',args.calibration,'--allow-diagnostic-calibration'] if visual else []),
+        *(['--assist-calibration',args.calibration,'--allow-diagnostic-calibration'] if args.rgbd_assist else []),
+        '--registration-profile',tolerance_config(args.tolerance_profile)['registration_profile'],'--with-camera')
+
+
 def wait_file(path, children, required, seconds):
     end = time.monotonic()+seconds
     while not path.is_file():
@@ -195,20 +226,26 @@ def ros_run(args):
             *(['--smooth-tracking'] if args.navigation_style == 'smooth' else []),
             '--motion-profile',args.tolerance_profile,
             '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
-            '--collision-source','lidar-plane','--scan-profile','front150',
-            '--laser-self-mask',args.laser_self_mask,'--initial-clearance-m',.4,'--padding',.08,
+            *(['--collision-source','rgbd-grid','--scan-profile','rgbd_grid'] if args.rgbd_only else
+              ['--collision-source','lidar-plane','--scan-profile','front150','--laser-self-mask',args.laser_self_mask]),
+            '--initial-clearance-m',.4,'--padding',.08,
             '--max-actions',LIMITS['max_actions'],'--max-forward-m',LIMITS['max_forward_m'],
             '--max-turn-deg',LIMITS['max_turn_deg'],'--seconds',LIMITS['executor_seconds']))
         marker = 'standby.json' if args.control_mode == 'continuous' else 'ready.json'
         wait_file(root/'executor'/marker, children, ['executor',*bridges], 10)
-        from .laser_self_mask import LaserSelfMask
-        mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
-        inflation=planning_radius(mask, args)
+        if args.rgbd_only:
+            from .rgbd_grid_navigation import INFLATION
+            inflation=INFLATION
+        else:
+            from .laser_self_mask import LaserSelfMask
+            mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
+            inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
             *(['visual_recovery:=true'] if args.visual_recovery else []),
             *(['dynamic_depth:=true'] if depth_clearing else []),
             *(['ground_free:=true'] if args.ground_free else []),
             *(['measured_approach:=true'] if args.measured_approach else []),
+            *(['turn_replan:=true'] if args.rgbd_only else []),
             *([f'odom_max_age_ms:={args.odom_max_age_ms}'] if visual and adaptive else []),
             f'stabilize_approach:={str(args.navigation_style == "smooth").lower()}',
             f'occupancy_source:={args.occupancy_source}',
@@ -218,6 +255,7 @@ def ros_run(args):
             *(['--require-dynamic-depth'] if depth_clearing else []),
             *(['--require-ground-free'] if args.ground_free else []),
             *(['--require-measured-approach'] if args.measured_approach else []),
+            *(['--require-turn-replan'] if args.rgbd_only else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
             *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
             '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
@@ -245,12 +283,13 @@ def ros_run(args):
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
+            rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
-            **tolerance_config(args.tolerance_profile))
+            **tolerance_config(args.tolerance_profile,args.rgbd_only))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report), flush=True)
     return 0 if error is None else 1
@@ -266,14 +305,17 @@ def host_run(args):
     lock = Path('/tmp/apexnav-navigation-session.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     for key in ('output','calibration','laser_self_mask','budget_ledger','overlay'):
+        if getattr(args,key) is None: continue
         setattr(args,key,getattr(args,key).resolve())
     for path in (args.output,args.calibration,args.laser_self_mask,args.budget_ledger,args.overlay):
+        if path is None: continue
         container_path(path)  # Refuse paths that cannot be the same bind-mounted file.
     args.output.mkdir(parents=True,exist_ok=False)
     children = Children(args.output); started = time.monotonic(); error = None
     token = args.task_token or time.time_ns()
     files = [*list((ROOT/'real_world_test_example').glob('*.py')),
-        ROOT/'real_world_test_example/urg_capture.c',
+        ROOT/'src/planner/exploration_manager/include/exploration_manager/frontier_recovery.h',
+        ROOT/'src/planner/exploration_manager/config/tracer_mini.yaml',
         ROOT/'src/planner/exploration_manager/src/exploration_fsm.cpp',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/exploration_fsm.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/approach_stability.h',
@@ -285,9 +327,11 @@ def host_run(args):
         ROOT/'src/planner/plan_env/msg/ContinuousRoute.msg',
         ROOT/'src/planner/plan_env/msg/ContinuousStatus.msg',
         ROOT/'src/planner/exploration_manager/launch/objectnav_physical.launch.py',
-        args.calibration,args.laser_self_mask,args.overlay,
-        args.overlay.parent/'exploration_manager/lib/exploration_manager/exploration_node',
-        ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture_navigation.json']
+        args.calibration,args.overlay,
+        args.overlay.parent/'exploration_manager/lib/exploration_manager/exploration_node']
+    if not args.rgbd_only:
+        files.extend([args.laser_self_mask,ROOT/'real_world_test_example/urg_capture.c',
+            ROOT/'experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture_navigation.json'])
     if args.scene_policy == 'adaptive' and args.occupancy_source == 'rgbd':
         lib = args.overlay.parent/'plan_env/lib/libplan_env_lib.so'
         launch = args.overlay.parent/'exploration_manager/share/exploration_manager/launch/objectnav_physical.launch.py'
@@ -297,7 +341,8 @@ def host_run(args):
             raise RuntimeError('Use the visual odometry 400 ms overlay before starting sensors')
         if args.visual_recovery and 'navigation.visual_recovery' not in launch.read_text():
             raise RuntimeError('Use the visual recovery overlay before starting sensors')
-        if ((args.ground_free and 'map_ros/ground_free' not in launch.read_text()) or
+        if ((args.rgbd_only and 'navigation.turn_replan' not in launch.read_text()) or
+                (args.ground_free and 'map_ros/ground_free' not in launch.read_text()) or
                 (args.measured_approach and 'navigation.measured_approach' not in launch.read_text())):
             raise RuntimeError('Use a matching floor mapping / measured approach overlay before starting sensors')
         files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
@@ -307,9 +352,10 @@ def host_run(args):
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
-        limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target, scan_profile='front150',
+        limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target,
+        rgbd_only=args.rgbd_only, scan_profile='rgbd_grid' if args.rgbd_only else 'front150',
         occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
-        **tolerance_config(args.tolerance_profile),
+        **tolerance_config(args.tolerance_profile,args.rgbd_only),
         cloud_review=True, budget_ledger=str(args.budget_ledger), shared_objectnav=True)
     (args.output/'source.json').write_text(json.dumps(source,ensure_ascii=False,indent=2)+'\n')
     old = {}
@@ -317,23 +363,16 @@ def host_run(args):
     try:
         for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,interrupted)
         visual = args.localization_source == 'rgbd'
-        sensors = children.launch('sensors', module('lidar_navigation','--record','--scans',9000,
-            *(['--visual-recovery'] if args.visual_recovery else []), '--rgbd-interval-ms',args.rgbd_interval_ms,
-            *(['--robust-visual'] if args.robust_visual else []),
-            *(['--select-frames'] if args.scene_policy == 'adaptive' else []),
-            *(['--adaptive-keyframes'] if not visual and args.navigation_style == 'smooth' else []),
-            *(['--visual-calibration',args.calibration,'--allow-diagnostic-calibration'] if visual else []),
-            *(['--assist-calibration',args.calibration,'--allow-diagnostic-calibration'] if args.rgbd_assist else []),
-            '--registration-profile',tolerance_config(args.tolerance_profile)['registration_profile'],
-            '--with-camera','--output',args.output/'sensors'))
+        children.launch('sensors',acquisition_command(args))
         wait_file(args.output/'sensors/frames/0000.npz',children,['sensors'],8)
-        wait_file(args.output/'sensors/laser-scan.json',children,['sensors'],5)
+        if not args.rgbd_only: wait_file(args.output/'sensors/laser-scan.json',children,['sensors'],5)
         if visual:
             wait_file(args.output/'sensors/environment-pose.json',children,['sensors'],5)
             if (read_json(args.output/'sensors/environment-pose.json')['state'] != 'tracking'
-                    or read_json(args.output/'sensors/laser-scan.json')['state'] != 'scanning'):
+                    or (not args.rgbd_only and read_json(args.output/'sensors/laser-scan.json')['state'] != 'scanning')):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--ground-free'] if args.ground_free else []),
             *(['--measured-approach'] if args.measured_approach else []),
             '--visual-recovery' if args.visual_recovery else '--no-visual-recovery',
@@ -346,6 +385,7 @@ def host_run(args):
             '--tolerance-profile',args.tolerance_profile,'--control-mode',args.control_mode,
             '--target',args.target,'--detector-text',args.detector_text]
         for flag in ('output','calibration','laser-self-mask','budget-ledger','overlay'):
+            if flag=='laser-self-mask' and args.rgbd_only: continue
             child_args.extend(['--'+flag,str(container_path(getattr(args,flag.replace('-','_'))))])
         command = ('source /opt/ros/jazzy/setup.bash && source '+shlex.quote(str(container_path(args.overlay)))+
             ' && cd /workspace/ApexNav && export ROS_DOMAIN_ID=197 ROS_LOG_DIR=/tmp/apexnav-navigation-session'
@@ -381,7 +421,7 @@ def host_run(args):
         children.stop('sensors',timeout=12)
         report = dict(error=error, seconds=time.monotonic()-started, children=children.exits,
             ros=read_json(args.output/'ros/summary.json'),
-            laser_stop=read_json(args.output/'sensors/laser-stop.json'))
+            laser_stop=None if args.rgbd_only else read_json(args.output/'sensors/laser-stop.json'))
         (args.output/'session.json').write_text(json.dumps(report,indent=2)+'\n')
         for sig, handler in old.items(): signal.signal(sig,handler)
         lock.close()
@@ -398,13 +438,15 @@ def main(argv=None):
     if not args.execute:
         print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=LIMITS,control_mode=args.control_mode,
             navigation_style=args.navigation_style,
-            **tolerance_config(args.tolerance_profile),
-            workflow='shared ObjectNav FSM, front150 collision checks, RGB-D target perception',
+            **tolerance_config(args.tolerance_profile,args.rgbd_only),
+            workflow=('RGB-D occupancy, turn and replan, camera-only perception' if args.rgbd_only else
+                      'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
-            occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist, collision_source='lidar-plane',
+            occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist, rgbd_only=args.rgbd_only,
+            collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             retains=['RGB-D frames/video','occupancy snapshots','trajectory','decisions','CAN receipts']),ensure_ascii=False))
         return 0
     if args.ros_child:

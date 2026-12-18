@@ -22,7 +22,7 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertEqual(preview['limits'],session.LIMITS)
         for flag in flags:
             key=flag[2:].replace('-','_')
-            self.assertFalse(getattr(session.arguments([]),key))
+            self.assertFalse(getattr(session.arguments(['--no-rgbd-only']),key))
             self.assertTrue(preview[key])
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 session.arguments([flag,'--localization-source','lidar'])
@@ -49,7 +49,8 @@ class NavigationSessionTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): arguments(['--continuous'])
         self.assertTrue(arguments(['--continuous','--navigation-session']).continuous)
         self.assertEqual(json.loads(out.getvalue())['motion_profile'],'navigation')
-        self.assertEqual(json.loads(out.getvalue())['registration_profile'],'front150_navigation')
+        self.assertIsNone(json.loads(out.getvalue())['registration_profile'])
+        self.assertEqual(json.loads(out.getvalue())['collision_source'],'rgbd-grid')
 
     def test_precision_profiles_are_explicit_and_do_not_expand_session_budgets(self):
         self.assertEqual(session.arguments([]).tolerance_profile,'navigation')

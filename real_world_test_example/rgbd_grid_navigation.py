@@ -1,0 +1,140 @@
+"""Camera-only acquisition and clearance checks on the live ROS occupancy grid."""
+import argparse
+import json
+from pathlib import Path
+import signal
+import threading
+import time
+
+import numpy as np
+
+from .action_execution import CollisionBlocked, ObservedFloor, StopProbe, validate_pose
+from .environment_pose import EnvironmentReceiver
+from .map_archive import grid_from_message
+from .sensor_geometry import CameraMount
+
+# Installed body including protruding supports, in base_link.
+LEFT, RIGHT, MARGIN = .435, .365, .08
+INFLATION = max(LEFT, RIGHT)+MARGIN
+TOPIC = '/grid_map/occupancy_grid'
+
+
+class GridSensors(ObservedFloor):
+    """Check the full moving footprint on the raw map, without double inflation."""
+    self_mask = None
+
+    def __init__(self,directory):
+        super().__init__(padding=MARGIN,left_extent=LEFT,right_extent=RIGHT)
+        self.receiver=EnvironmentReceiver(Path(directory)/'environment-pose.json')
+        self.current=None
+        self.error=None
+        self.node=None
+        self.started_ns=time.time_ns()
+        # Fixed operator-checked blind area at the initial pose only. Real hits
+        # always take precedence. The region never follows the moving robot.
+        self.seed=self.cells(np.stack(np.meshgrid(
+            np.arange(-.21375-.4,.21375+.6,.0125),
+            np.arange(-RIGHT-.4,LEFT+.4,.0125)),axis=-1))
+
+    def cells(self,points):
+        a=np.floor(np.asarray(points).reshape(-1,2)/self.resolution)
+        if not np.isfinite(a).all() or np.any(abs(a)>10000):
+            raise StopProbe('Invalid footprint coordinates')
+        a=np.ascontiguousarray(a,dtype=np.int32)
+        return set(map(tuple,np.unique(a.view(np.int64)).view(np.int32).reshape(-1,2).tolist()))
+
+    def start(self,node):
+        from nav_msgs.msg import OccupancyGrid
+        from rclpy.qos import QoSProfile, DurabilityPolicy
+        self.node=node
+        node.create_subscription(OccupancyGrid,TOPIC,self.receive,
+            QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+    def receive(self,msg):
+        try:
+            grid=grid_from_message(msg)
+            if (grid['frame_id']!='world' or grid['grid'].shape!=(400,400) or
+                    not np.allclose(grid['origin_xy_m'],[-10,-10]) or
+                    not np.isclose(grid['resolution_m'],self.resolution) or
+                    grid['stamp_ns']<self.started_ns or
+                    (self.current is not None and grid['stamp_ns']<=self.current['stamp_ns'])):
+                raise StopProbe('Unexpected, stale or regressed occupancy grid')
+            self.current=grid
+        except Exception as exc:
+            self.error=str(exc)
+
+    def grid(self):
+        if self.error: raise StopProbe(self.error)
+        if self.node is None or self.node.count_publishers(TOPIC)!=1 or self.current is None:
+            raise StopProbe('Expected one live RGB-D occupancy map')
+        return self.current
+
+    def pose(self):
+        self.receiver.sample()
+        p=dict(self.receiver.status)
+        if (p.get('scan_profile')!='rgbd_grid' or p.get('localization_mode')!='rgbd_direct'
+                or p.get('source')!='rgbd'):
+            raise StopProbe('Expected camera-only navigation pose')
+        p['collision_stamp_s']=self.grid()['stamp_ns']*1e-9
+        p['selection_hold']=self.receiver.snapshot.get('selection_hold',False)
+        return p
+
+    def check(self,pose,command):
+        validate_pose(pose,time.monotonic())
+        grid=self.grid()
+        if not 0<=time.time()-grid['stamp_ns']*1e-9<=.4:
+            raise StopProbe('RGB-D collision grid expired')
+        data=grid['grid']
+        for x,y in self.swept_cells(pose,command,.6):
+            if not (-200<=x<200 and -200<=y<200):
+                raise CollisionBlocked('Projected body outside occupancy grid')
+            state=data[y+200,x+200]
+            if state==100 or (state==-1 and (x,y) not in self.seed):
+                raise CollisionBlocked(f'RGB-D footprint blocked at ({x},{y}), occupancy={state}')
+
+    def checked_continuous_command(self,pose,command):
+        if pose.get('selection_hold'): return (0,0)
+        self.check(pose,command)
+        return command
+
+    def close(self):
+        self.receiver.close()
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--record',action='store_true')
+    p.add_argument('--output',type=Path)
+    p.add_argument('--calibration',type=Path)
+    p.add_argument('--rgbd-interval-ms',type=int,choices=[100,200],default=200)
+    p.add_argument('--robust-visual',action='store_true')
+    p.add_argument('--visual-recovery',action='store_true')
+    args=p.parse_args(argv)
+    if not args.record:
+        print(json.dumps(dict(starts_camera=False,starts_motion=False,uses_lidar=False)))
+        return 0
+    if not args.output or not args.calibration:
+        p.error('New output and camera calibration required')
+    from .probe_sensors import ProbeSensors
+    mount=CameraMount.from_dict(json.loads(args.calibration.read_text()),allow_diagnostic=True)
+    args.output.mkdir(parents=True,exist_ok=False)
+    sensors=ProbeSensors(args.output,navigation=True,visual_mount=mount,select_frames=True,
+        scan_profile='rgbd_grid',robust_visual=args.robust_visual,visual_recovery=args.visual_recovery,
+        rgbd_interval_ms=args.rgbd_interval_ms)
+    quit_event=threading.Event()
+    for sig in (signal.SIGINT,signal.SIGTERM):
+        signal.signal(sig,lambda *_:quit_event.set())
+    try:
+        sensors.start_camera()
+        while not quit_event.wait(.1) and time.monotonic()-sensors.started<900:
+            if sensors.camera_error or not sensors.camera_worker.is_alive():
+                raise StopProbe(sensors.camera_error or 'Camera worker exited')
+    finally:
+        report=sensors.close()
+        report['uses_lidar']=False
+        (args.output/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+    return 0 if report['completed'] else 1
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

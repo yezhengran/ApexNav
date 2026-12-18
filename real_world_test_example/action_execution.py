@@ -64,7 +64,7 @@ class PoseTimingError(StopProbe):
                    and pose.get('adaptive_visual') is True and pose.get('visual_recovery') is True
                    and limit_s in (.23, .4, .5))
         self.wait_limit_s = 2. if recover else 1.
-        self.transient = (pose.get('scan_profile') == 'front150'
+        self.transient = (pose.get('scan_profile') in ('front150','rgbd_grid')
             and ((pose.get('source') == 'lidar' and pose.get('registration_profile') == 'front150_navigation')
                  or (pose.get('source') == 'rgbd' and pose.get('localization_mode') == 'rgbd_direct'))
             and math.isfinite(age_s) and limit_s < age_s <= (2. if recover else .75))

@@ -138,7 +138,10 @@ void MapROS::init()
         "/grid_map/occupancy_grid", qos);
     inflated_grid_pub_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>(
         "/grid_map/inflated_grid", qos);
-    grid_timer_ = node_->create_wall_timer(1s, std::bind(&MapROS::publishOccupancyGrids, this));
+    const bool live_grid = rgbd_occupancy_ && node_->has_parameter("navigation.turn_replan") &&
+        node_->get_parameter("navigation.turn_replan").as_bool();
+    grid_timer_ = node_->create_wall_timer(live_grid ? 50ms : 1000ms,
+        std::bind(&MapROS::publishOccupancyGrids, this));
   }
   if (laser_occupancy_) {
     laser_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::LaserScan>>(

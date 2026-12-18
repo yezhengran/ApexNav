@@ -24,6 +24,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.visual_recovery", false);
     node_->declare_parameter("navigation.stabilize_approach", false);
     node_->declare_parameter("navigation.measured_approach", false);
+    node_->declare_parameter("navigation.turn_replan", false);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
     node_->declare_parameter("review.late_step", 350);
@@ -47,6 +48,10 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (measured_approach_ && !continuous_)
     throw std::invalid_argument("Measured approach requires continuous physical navigation");
   wait_since_ = {};
+  turn_replan_=node_->get_parameter("navigation.turn_replan").as_bool();
+  if (turn_replan_ && !measured_approach_)
+    throw std::invalid_argument("Frontier recovery requires measured physical approach");
+  recovery_={};
   approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
   continuous_scan_started_ = continuous_sample_pending_ = false;
@@ -343,6 +348,11 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
         // The motor guard already commands zero when blocked. Invalidate
         // the cached route without resetting its ten-second blockage timer.
         approach_.reset();
+        if (turn_replan_ && !active_view_.id &&
+            (continuous_route_.mode==1 || continuous_route_.mode==3)) {
+          recovery_.reject(expl_manager_->ed_->next_pos_);
+          continuousHold("obstacle_replan");
+        }
         if (continuous_route_.mode == 2) {
           if (continuous_scan_direction_ > 0) {
             // Only one reverse panorama attempt, still checked by the same
@@ -544,6 +554,7 @@ void ExplorationFSM::continuousTick()
       fd_->start_pt_=fd_->odom_pos_; fd_->start_yaw_(0)=fd_->odom_yaw_;
       continuous_face_=false;
       terminal_route_=approach_wait_=false;
+      fallback_path_=false;
       if (continuous_scan_yaw_ >= 2*M_PI-.02) { continuous_scan_yaw_=2*M_PI; continuous_scan_started_=false; continuous_scan_done_=true; }
       bool checkpoint=maybeReviewAutomatic();
       const bool prefer_target = node_->get_parameter("navigation.prefer_confirmed_target").as_bool();
@@ -570,11 +581,14 @@ void ExplorationFSM::continuousTick()
         if (continuous_route_.mode != 2) continuousMotion(2,"initial_panorama");
       } else if (!checkpoint) {
         fd_->final_result_=callActionPlanner();
+        if (turn_replan_) fd_->final_result_=validatePhysicalRoute(fd_->final_result_);
         if (!approach_wait_) wait_since_={};
         std_msgs::msg::Int32 result; result.data=fd_->final_result_; expl_state_pub_->publish(result);
         if (fd_->final_result_ != FINAL_RESULT::EXPLORE && fd_->final_result_ != FINAL_RESULT::SEARCH_OBJECT) {
           continuousHold("planner_finished"); transitState(FINISH,"continuous_result");
         } else if (approach_wait_) continuousHold("waiting_for_measured_approach");
+        else if (fallback_path_) continuousMotion(continuous_face_ ? 3 : 1,
+            continuous_face_ ? "turn_to_replan" : "alternate_frontier");
         else if (terminal_route_) continuousMotion(continuous_face_ ? 3 : 1,"measured_approach");
         else if (fd_->newest_action_ >= ACTION::INSPECT) checkpoint=true;
         else continuousMotion(continuous_face_ ? 3 : 1, active_view_.id ? "active_view" : "navigation");
@@ -695,6 +709,70 @@ void ExplorationFSM::FSMCallback()
     }
   }
   exec_timer_->reset();
+}
+
+int ExplorationFSM::validatePhysicalRoute(int result)
+{
+  if (result==FINAL_RESULT::REACH_OBJECT || result==FINAL_RESULT::STUCKING ||
+      active_view_.id || (result!=FINAL_RESULT::NO_FRONTIER && fd_->newest_action_>=ACTION::INSPECT))
+    return result;
+  auto& ed=expl_manager_->ed_;
+  const auto& map=expl_manager_->sdf_map_;
+  const Vector2d base=fd_->odom_pos_.head<2>();
+  const auto index=[&](const Vector2d& p){Eigen::Vector2i c;map->posToIndex(p,c);return c;};
+  const auto free=[&](const Eigen::Vector2i& c){
+    return map->getOccupancy(c)==SDFMap2D::FREE && map->getInflateOccupancy(c)==0;
+  };
+  auto& r=recovery_;
+  if (!r.needs_turn && !r.turning && approach_wait_) return result;
+  const bool ordinary=result!=FINAL_RESULT::NO_FRONTIER && !approach_wait_ &&
+      (selected_mode_!=EXPL_RESULT::SEARCH_EXTREME || terminal_route_) &&
+      !r.excluded(ed->next_pos_) && (continuous_face_ ||
+        approachClear(base,ed->next_best_path_,map->getResolution(),index,free,.03));
+  if (ordinary && !r.needs_turn && !r.turning && (!r.active || terminal_route_)) {
+    r.active=false;
+    return result;
+  }
+  terminal_route_=approach_wait_=continuous_face_=false;
+  approach_.reset();
+  if (r.active && (base-r.goal).norm()<.15) {
+    r.reject(r.goal);
+    r.needs_turn=false;
+    r.looked_back=false;
+    r.attempts=0;
+  }
+  if (r.turning && std::abs(std::remainder(r.heading-fd_->odom_yaw_,2*M_PI))<=.08)
+    r.turning=false;
+  if (!r.turning) {
+    Vector2d origin,size;
+    map->getRegion(origin,size);
+    auto path=r.plan(base,fd_->odom_yaw_,origin,map->getResolution(),free,
+        [&](const Eigen::Vector2i& c){return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN;});
+    if (r.needs_turn && ++r.attempts>3) return FINAL_RESULT::STUCKING;
+    if (path.empty()) {
+      // A single look back can reveal a different opening. Only issue FACE,
+      // and only from a clear cell. The executor checks the whole swept body.
+      if (r.looked_back || !free(index(base))) return FINAL_RESULT::STUCKING;
+      r.active=false;
+      r.looked_back=r.turning=true;
+      r.heading=std::remainder(fd_->odom_yaw_+5.*M_PI/6.,2.*M_PI);
+      r.goal=base;
+    } else {
+      const Vector2d delta=path[1]-base;
+      r.heading=std::atan2(delta.y(),delta.x());
+      r.turning=std::abs(std::remainder(r.heading-fd_->odom_yaw_,2*M_PI))>.35;
+    }
+    r.needs_turn=false;
+    ed->next_best_path_=std::move(path);
+  }
+  ed->selected_object_id_=-1;
+  ed->next_pos_=r.goal;
+  selected_mode_=EXPL_RESULT::EXPLORATION;
+  continuous_face_=r.turning;
+  continuous_heading_=r.heading;
+  fd_->newest_action_=ACTION::MOVE_FORWARD;
+  fallback_path_=true;
+  return FINAL_RESULT::EXPLORE;
 }
 
 // Called only after normal semantic selection. A fallback path may still

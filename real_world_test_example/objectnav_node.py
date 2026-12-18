@@ -33,6 +33,7 @@ def arguments(argv=None):
     p.add_argument('--require-dynamic-depth', action='store_true')
     p.add_argument('--require-ground-free', action='store_true')
     p.add_argument('--require-measured-approach', action='store_true')
+    p.add_argument('--require-turn-replan', action='store_true')
     p.add_argument('--visual-recovery', action='store_true')
     p.add_argument('--output', type=Path)
     p.add_argument('--budget-cny', type=float, default=1.)
@@ -320,6 +321,7 @@ def run(args):
             visual = args.require_dynamic_depth and self.localization.get('source') == 'rgbd'
             if args.require_ground_free: names.append('map_ros/ground_free')
             if args.require_measured_approach: names.append('navigation.measured_approach')
+            if args.require_turn_replan: names.append('navigation.turn_replan')
             if visual: names.append('navigation.odom_max_age_ms')
             if args.visual_recovery: names.append('navigation.visual_recovery')
             future = self.parameters.call_async(GetParameters.Request(names=names))
@@ -332,7 +334,7 @@ def run(args):
                 raise RuntimeError('Stable approach unavailable: check the physical planner overlay and launch settings')
             if args.require_dynamic_depth and not values[names.index('map_ros/dynamic_depth')].bool_value:
                 raise RuntimeError('Dynamic depth clearing unavailable: check the physical planner overlay')
-            for name in ('map_ros/ground_free', 'navigation.measured_approach'):
+            for name in ('map_ros/ground_free', 'navigation.measured_approach','navigation.turn_replan'):
                 if name in names and not (visual and args.continuous and values[names.index(name)].bool_value):
                     raise RuntimeError('Missing physical RGB-D planner option '+name)
             if visual and values[names.index('navigation.odom_max_age_ms')].integer_value != odometry_age_ms('rgbd', True):

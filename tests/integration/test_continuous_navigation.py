@@ -103,10 +103,14 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_measured_approach_needs_fresh_masks_at_the_standoff(self):
         self.shared_planner(visible=True,stable=True,measured=True)
 
-    def shared_planner(self, visible=False, stable=False, measured=False):
+    def test_grid_block_invokes_turn_and_replan_without_backing(self):
+        self.shared_planner(visible=True,stable=True,measured=True,reroute=True)
+
+    def shared_planner(self, visible=False, stable=False, measured=False, reroute=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
+                *(['turn_replan:=true','planning_inflation:=0.515'] if reroute else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                    'measured_approach:=true'] if measured else []),
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
@@ -214,6 +218,20 @@ class ContinuousNavigationROS(unittest.TestCase):
                     if measured:
                         self.assertEqual(routes[-1].reason,'measured_approach')
                         self.assertAlmostEqual(routes[-1].points[-1].x,.8,delta=.075)
+                        if reroute:
+                            for _ in range(12):
+                                if routes[-1].reason!='measured_approach': break
+                                status_pub.publish(ContinuousStatus(
+                                    header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
+                                    episode_token=42,route_id=routes[-1].route_id,blocked=True,stopped=True))
+                                spin(.05)
+                            spin(.8)
+                            self.assertEqual(routes[-1].reason,'turn_to_replan')
+                            self.assertEqual(routes[-1].mode,3)
+                            self.assertGreater(abs(routes[-1].heading),.35)
+                            self.assertFalse(routes[-1].points)
+                            self.assertNotIn(4,results)
+                            return
                         state['x']=.78
                         spin(.9)
                         self.assertNotIn(4,results)
