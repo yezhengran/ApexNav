@@ -29,6 +29,25 @@ def visual(now,wall):
 
 
 class GridMode(unittest.TestCase):
+    def test_height_policy_is_camera_only_and_preserves_legacy(self):
+        self.assertEqual(session.arguments(['--rgbd-only']).height_policy,'floor20')
+        self.assertEqual(session.arguments(['--rgbd-only','--height-policy','legacy']).height_policy,'legacy')
+        self.assertEqual(session.arguments(['--no-rgbd-only']).height_policy,'legacy')
+        with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+            session.arguments(['--no-rgbd-only','--height-policy','floor20'])
+
+    def test_observed_low_object_cannot_use_blind_area_exception(self):
+        guard=GridSensors('/tmp',measured_unknown=True)
+        guard.node=Mock()
+        guard.node.count_publishers.return_value=1
+        data=np.full((400,400),-1,dtype=np.int8)
+        guard.current=dict(grid=data,stamp_ns=time.time_ns())
+        pose=visual(time.monotonic(),time.time())
+        guard.check(pose,(0,0))
+        guard.node.count_publishers.assert_called_with('/grid_map/rgbd_clearance')
+        data[200,202]=50
+        with self.assertRaises(CollisionBlocked):guard.check(pose,(0,0))
+
     def test_camera_only_pipeline_and_legacy_switch(self):
         a=session.arguments(['--rgbd-only','--calibration','mount.json','--output','test'])
         self.assertTrue(a.ground_free and a.measured_approach)

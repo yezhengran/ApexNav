@@ -154,7 +154,7 @@ private:
   int64_t last_map_stamp_ns_ = 0;
   std::vector<Eigen::Vector2i> laser_free_grids_;
   int64_t last_grid_stamp_ns_ = 0;
-  rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_, inflated_grid_pub_;
+  rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_, inflated_grid_pub_, clearance_pub_;
   rclcpp::TimerBase::SharedPtr grid_timer_;
 
   // ROS2 publishers for map visualization
@@ -212,6 +212,7 @@ private:
   rclcpp::Time map_start_time_;       ///< Timestamp of mapping system initialization
 
   bool ground_free_ = false, measured_approach_ = false;
+  bool height20_ = false;
   GroundSupport ground_;
   std::map<int, MeasuredTarget> targets_;
   friend SDFMap2D;

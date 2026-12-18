@@ -48,6 +48,8 @@ def arguments(argv=None):
     p.add_argument('--execute', action='store_true')
     p.add_argument('--rgbd-only', action=argparse.BooleanOptionalAction, default=None,
                    help='Use live RGB-D occupancy for planning and clearance, without opening the laser')
+    p.add_argument('--height-policy', choices=('floor20','legacy'),
+                   help='Pure RGB-D: retain measured floor, classify other returns up to 20 cm as unknown')
     p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
     p.add_argument('--measured-approach', action='store_true', help='Plan and verify a 50 cm front-to-object gap')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
@@ -103,6 +105,10 @@ def arguments(argv=None):
                         and args.laser_self_mask is None)
         if args.execute and args.rgbd_only:
             p.error('Explicit --rgbd-only required for camera-only motion after checking the blind area')
+    if args.height_policy is None:
+        args.height_policy='floor20' if args.rgbd_only else 'legacy'
+    if args.height_policy!='legacy' and not args.rgbd_only:
+        p.error('Height policy requires pure RGB-D navigation')
     if args.rgbd_only:
         if args.laser_self_mask or args.rgbd_assist:
             p.error('Camera-only navigation cannot use a laser mask or laser pose assistance')
@@ -239,6 +245,7 @@ def ros_run(args):
             *(['--continuous','--defer-can-until-hold'] if args.control_mode == 'continuous' else []),
             *(['--smooth-tracking'] if args.navigation_style == 'smooth' else []),
             '--motion-profile',args.tolerance_profile,
+            *(['--measured-unknown'] if args.height_policy!='legacy' else []),
             '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
             *(['--collision-source','rgbd-grid','--scan-profile','rgbd_grid'] if args.rgbd_only else
               ['--collision-source','lidar-plane','--scan-profile','front150','--laser-self-mask',args.laser_self_mask]),
@@ -255,6 +262,7 @@ def ros_run(args):
             mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
             inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+            *(['height_policy:='+args.height_policy] if args.height_policy!='legacy' else []),
             *(['visual_recovery:=true'] if args.visual_recovery else []),
             *(['dynamic_depth:=true'] if depth_clearing else []),
             *(['ground_free:=true'] if args.ground_free else []),
@@ -267,6 +275,7 @@ def ros_run(args):
         task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
             *recovery,
             *(['--require-dynamic-depth'] if depth_clearing else []),
+            *(['--require-height-policy',args.height_policy] if args.height_policy!='legacy' else []),
             *(['--require-ground-free'] if args.ground_free else []),
             *(['--require-measured-approach'] if args.measured_approach else []),
             *(['--require-turn-replan'] if args.rgbd_only else []),
@@ -298,7 +307,7 @@ def ros_run(args):
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
-            map_interval_ms=args.map_interval_ms,
+            map_interval_ms=args.map_interval_ms, height_policy=args.height_policy,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
@@ -358,14 +367,15 @@ def host_run(args):
             raise RuntimeError('Use the visual odometry 400 ms overlay before starting sensors')
         if args.visual_recovery and 'navigation.visual_recovery' not in launch.read_text():
             raise RuntimeError('Use the visual recovery overlay before starting sensors')
-        if ((args.rgbd_only and 'navigation.turn_replan' not in launch.read_text()) or
+        if ((args.height_policy!='legacy' and 'map_ros/height_policy' not in launch.read_text()) or
+                (args.rgbd_only and 'navigation.turn_replan' not in launch.read_text()) or
                 (args.ground_free and 'map_ros/ground_free' not in launch.read_text()) or
                 (args.measured_approach and 'navigation.measured_approach' not in launch.read_text())):
             raise RuntimeError('Use a matching floor mapping / measured approach overlay before starting sensors')
         files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
-        map_interval_ms=args.map_interval_ms,
+        map_interval_ms=args.map_interval_ms, height_policy=args.height_policy,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
@@ -389,6 +399,7 @@ def host_run(args):
                     or (not args.rgbd_only and read_json(args.output/'sensors/laser-scan.json')['state'] != 'scanning')):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            '--height-policy',args.height_policy,
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--ground-free'] if args.ground_free else []),
             *(['--measured-approach'] if args.measured_approach else []),
@@ -460,7 +471,7 @@ def main(argv=None):
             workflow=('RGB-D occupancy, turn and replan, camera-only perception' if args.rgbd_only else
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
-            map_interval_ms=args.map_interval_ms,
+            map_interval_ms=args.map_interval_ms, height_policy=args.height_policy,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,

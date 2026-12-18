@@ -212,6 +212,7 @@ def arguments(argv=None):
     p.add_argument('--calibration', type=Path)
     p.add_argument('--laser-self-mask', type=Path)
     p.add_argument('--collision-source', choices=('rgbd-lidar','lidar-plane','rgbd-grid'), default='lidar-plane')
+    p.add_argument('--measured-unknown', action='store_true')
     p.add_argument('--scan-profile', choices=('front150','full','rgbd_grid'), default='front150')
     p.add_argument('--initial-clearance-m', type=float, default=0.,
                    help='Explicit operator-checked clearance around the starting body, laser-plane mode only')
@@ -233,6 +234,8 @@ def arguments(argv=None):
                         or (args.collision_source == 'rgbd-lidar' and args.calibration is None)):
         p.error('--execute needs token, sensor directory, new output and camera calibration for RGB-D collision')
     grid=args.collision_source=='rgbd-grid'
+    if args.measured_unknown and not grid:
+        p.error('Measured unknown cells require the camera-only collision grid')
     if grid or args.scan_profile=='rgbd_grid':
         if not (grid and args.scan_profile=='rgbd_grid' and args.localization_source=='rgbd'
                 and args.continuous and args.navigation_session and args.smooth_tracking
@@ -379,7 +382,7 @@ def main(argv=None):
         node = rclpy.create_node('environment_action_executor')
         if args.collision_source=='rgbd-grid':
             from .rgbd_grid_navigation import GridSensors
-            sensors=GridSensors(args.sensor_directory)
+            sensors=GridSensors(args.sensor_directory,measured_unknown=args.measured_unknown)
             sensors.start(node)
             report['initial_front_clearance_m']=.6
         pub = node.create_publisher(String, '/real_world/objectnav/action_receipt', 10)

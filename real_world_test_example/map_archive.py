@@ -8,7 +8,7 @@ import time
 import numpy as np
 
 
-def grid_from_message(msg):
+def grid_from_message(msg, *, clearance=False):
     info = msg.info
     q, p = info.origin.orientation, info.origin.position
     resolution = float(info.resolution)
@@ -18,7 +18,9 @@ def grid_from_message(msg):
             or max(abs(q.x),abs(q.y),abs(q.z),abs(abs(q.w)-1),abs(p.z)) > 1e-6):
         raise ValueError('Expected finite axis-aligned 2D occupancy grid')
     data = np.asarray(msg.data)
-    if data.size != info.width*info.height or not np.isin(data, [-1,0,100]).all():
+    codes = [-1,0,50,100] if clearance else [-1,0,100]
+    if data.size != info.width*info.height or not np.isin(data, codes).all():
+        if clearance: raise ValueError('Invalid clearance grid')
         raise ValueError('Expected complete tri-state occupancy grid (-1/0/100)')
     stamp_ns = int(msg.header.stamp.sec)*10**9+int(msg.header.stamp.nanosec)
     if stamp_ns <= 0 or not msg.header.frame_id:

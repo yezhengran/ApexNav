@@ -23,8 +23,15 @@ from real_world_test_example.map_archive import grid_from_message
 
 class RgbdMappingROS(unittest.TestCase):
     def test_floor_only_frames_fill_seen_cells_but_leave_depth_hole_unknown(self):
+        self.floor_sequence(False)
+
+    def test_height20_floor_unknown_obstacle_and_occlusion(self):
+        self.floor_sequence(True)
+
+    def floor_sequence(self,height20):
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                *(['height_policy:=floor20'] if height20 else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                 'measured_approach:=true','stabilize_approach:=true','turn_replan:=true',
                 'fx_:=128.0','fy_:=128.0','cx_:=64.0','cy_:=64.0'],
@@ -38,7 +45,7 @@ class RgbdMappingROS(unittest.TestCase):
                 heartbeats=[]
                 node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',heartbeats.append,10)
                 from real_world_test_example.rgbd_grid_navigation import GridSensors
-                guard=GridSensors('/tmp')
+                guard=GridSensors('/tmp',measured_unknown=height20)
                 guard.start(node)
                 node.create_subscription(OccupancyGrid,'/grid_map/occupancy_grid',
                     lambda m: grids.append(grid_from_message(m)),
@@ -85,6 +92,47 @@ class RgbdMappingROS(unittest.TestCase):
                     spin(.18)
                 self.assertGreaterEqual(len(grids),3)
                 self.assertEqual(guard.grid()['stamp_ns'],grids[-1]['stamp_ns'])
+                if not height20:return
+
+                def publish(arr):
+                    msg=CvBridge().cv2_to_imgmsg(arr,'16UC1')
+                    msg.header=Header(frame_id='camera_color_optical_frame',stamp=node.get_clock().now().to_msg())
+                    od.header.stamp=msg.header.stamp
+                    pose.publish(od)
+                    depth.publish(msg)
+                    stamp=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
+                    end=time.monotonic()+2
+                    while grids[-1]['stamp_ns']!=stamp or guard.grid()['stamp_ns']!=stamp:
+                        self.assertLess(time.monotonic(),end)
+                        spin(.02)
+                    return grids[-1]
+
+                # A measured low surface must revoke a previously seen floor,
+                # including inside the operator-checked starting area.
+                for height in (.10,.20):
+                    g=publish(np.full_like(frame,round((.76-height)/4.99*65535)))
+                    self.assertEqual(state(.22),-1)
+                    self.assertEqual(guard.grid()['grid'][202,204],50)
+                g=publish(frame)
+                self.assertEqual(state(.22),0)
+                self.assertEqual(guard.grid()['grid'][202,204],0)
+                # A dense 21 cm surface populates the occupied layer.
+                g=publish(np.full_like(frame,round(.55/4.99*65535)))
+                self.assertEqual(state(.12),100)
+
+                # Two walls at distinct heights project to the same XY rays.
+                # The unmeasured gap behind the first must remain unknown.
+                od.pose.pose.position.x=3.
+                q=od.pose.pose.orientation
+                q.x,q.y,q.z,q.w=-.5,.5,-.5,.5
+                # Use the centre of column 304, away from rounding at 5.20 m.
+                walls=np.full_like(frame,round(2.225/4.99*65535))
+                walls[62:116,:]=round(.82/4.99*65535)
+                g=publish(walls)
+                line=g['grid'][201]
+                self.assertEqual(line[276],100)
+                self.assertEqual(line[290],-1)
+                self.assertEqual(line[304],100)
             finally:
                 node.destroy_node()
                 rclpy.shutdown()

@@ -243,7 +243,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
 {
   free_grids.clear();
   int point_num = points->points.size();
-  if (point_num == 0 && map_ros_->cleared_cells_.empty() && map_ros_->ground_.visible.empty())
+  if (point_num == 0 && map_ros_->cleared_cells_.empty() && map_ros_->ground_.visible.empty()
+      && map_ros_->ground_.observed_unknown.empty())
     return;
     
   // Initialize raycast tracking and clear occupancy updates
@@ -342,7 +343,7 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
       md_->flag_rayend_[vox_adr] = md_->raycast_num_;
 
     // Perform raycasting based on ray mode
-    if (mp_->ray_mode_ == 0) {
+    if (mp_->ray_mode_ == 0 && !map_ros_->height20_) {
       // Ray mode 0: Cast from point to sensor
       caster_->input(pt_w, sensor_pos);
       caster_->nextId(idx);
@@ -376,6 +377,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
         int adr = toAddress(idx);
         if (flag_occ.count(adr) && flag_occ[adr] == 1)  // Stop if hit occupied grid
           break;
+        if (map_ros_->height20_ && (map_ros_->ground_.uncertain[adr] || getOccupancy(idx)==OCCUPIED))
+          break;  // Never carve a free corridor behind a nearer return.
         if (md_->virtual_ground_buffer_[adr])  // Stop at virtual ground
           break;
         setCacheOccupancy(adr, 0);
@@ -385,6 +388,16 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
         }
       }
     }
+  }
+
+  // Low surfaces revoke a previous free observation. Retain high obstacles
+  // until the normal multi-view verification confirms that they have moved.
+  for (const int adr : map_ros_->ground_.observed_unknown) {
+    if (md_->count_hit_[adr] || md_->occupancy_buffer_[adr] > mp_->min_occupancy_log_) continue;
+    md_->occupancy_buffer_[adr] = mp_->clamp_min_log_ - mp_->unknown_flag_;
+    indexToPos(addressToIdx(adr), tmp);
+    update_mind=update_mind.cwiseMin(tmp);
+    update_maxd=update_maxd.cwiseMax(tmp);
   }
 
   // Direct ground observations only fill unknown cells. In particular, they
@@ -409,7 +422,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     indexToPos(cell, tmp);
     update_mind = update_mind.cwiseMin(tmp);
     update_maxd = update_maxd.cwiseMax(tmp);
-    if (!flag_free.count(adr)) free_grids.push_back(cell);
+    if (!flag_free.count(adr) && !(map_ros_->height20_ && map_ros_->ground_.uncertain[adr]))
+      free_grids.push_back(cell);
     setCacheOccupancy(adr, 0);
   }
 
@@ -457,6 +471,9 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     md_->occupancy_buffer_[adr] =
         std::min(std::max(md_->occupancy_buffer_[adr] + log_odds_update, mp_->clamp_min_log_),
             mp_->clamp_max_log_);
+    if (map_ros_->height20_ && map_ros_->ground_.uncertain[adr] &&
+        md_->occupancy_buffer_[adr] <= mp_->min_occupancy_log_)
+      md_->occupancy_buffer_[adr] = mp_->clamp_min_log_ - mp_->unknown_flag_;
     double now_occupancy = md_->occupancy_buffer_[adr];
     
     // Track voxels that changed from occupied to free for clearing inflation

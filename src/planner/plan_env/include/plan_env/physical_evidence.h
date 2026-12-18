@@ -14,11 +14,18 @@ namespace apexnav_planner {
 class GroundSupport {
 public:
   std::vector<int> visible;
+  // Measured low surfaces remain distinct from unseen space, including
+  // inside the operator-checked startup footprint used by the executor.
+  std::vector<unsigned char> uncertain;
+  std::vector<int> observed_unknown;
 
   template<class Cloud>
   void update(const Cloud& points, const Eigen::Vector2d& origin, double resolution,
-              int nx, int ny, double max_height) {
+              int nx, int ny, double max_height, bool height20=false) {
     visible.clear();
+    observed_unknown.clear();
+    if (height20) uncertain.resize(nx*ny, 0);
+    else uncertain.clear();
     std::vector<unsigned char> cells(nx*ny, 0);
     const double inv = 1./resolution;
     for (const auto& p : points) {
@@ -27,12 +34,32 @@ public:
       const double x=(p.x-origin.x())*inv, y=(p.y-origin.y())*inv;
       if (x<0 || x>=nx || y<0 || y>=ny) continue;
       auto& cell = cells[static_cast<int>(x)*ny+static_cast<int>(y)];
+      if (height20) {
+        // Classify before downsampling. Mixed columns must not erase a low
+        // object simply because some pixels also hit the floor.
+        if (std::abs(p.z) <= .04) {
+          if (!cell) cell=1;
+        } else if (p.z <= .20f) {
+          cell=2;
+        } else if (cell!=2) {
+          cell=3;  // The obstacle filter decides if this high hit is reliable.
+        }
+        continue;
+      }
       // One valid floor return suffices. Mixed cells with a raised edge
       // or drop take precedence, independent of the order of the points.
       if (std::abs(p.z) <= .04 && !cell) cell=1;
       else if (std::abs(p.z) > .065) cell=2;
     }
-    for (int i=0;i<nx*ny;++i) if (cells[i]==1) visible.push_back(i);
+    for (int i=0;i<nx*ny;++i) {
+      if (cells[i]==1) {
+        visible.push_back(i);
+        if (height20) uncertain[i]=0;
+      } else if (height20 && cells[i]==2) {
+        observed_unknown.push_back(i);
+        uncertain[i]=1;
+      }
+    }
   }
 };
 

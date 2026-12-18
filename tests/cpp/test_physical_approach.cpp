@@ -21,6 +21,20 @@ int main() {
   ground.update(floor,{0.,0.},.05,10,10,1.18);
   assert(ground.visible.empty());
 
+  std::vector<Sample> low{{.011,.01,.04},{.061,.01,.041},{.111,.01,.20},
+      {.161,.01,.201},{.211,.01,.0},{.212,.01,.1},{.263,.01,-.1}};
+  for (int order=0;order<2;++order) {
+    ground.update(low,{0.,0.},.05,10,10,1.1,true);
+    assert(ground.visible==std::vector<int>({0}));
+    assert(ground.observed_unknown==std::vector<int>({10,20,40,50}));
+    std::reverse(low.begin(),low.end());
+  }
+  ground.update(floor,{0.,0.},.05,10,10,1.1,true);
+  assert(ground.uncertain[20]); // missing depth cannot clear low evidence
+  floor.push_back({.11,.01,.02});
+  ground.update(floor,{0.,0.},.05,10,10,1.1,true);
+  assert(!ground.uncertain[20] && ground.uncertain[40]);
+
   MeasuredTarget object;
   Vector2d result;
   std::vector<Sample> mask(30,{1.7,0.,.62});

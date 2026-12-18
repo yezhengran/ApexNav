@@ -31,6 +31,8 @@ def generate_launch_description():
     inflation_arg = DeclareLaunchArgument('planning_inflation', default_value='0.35')
     clearing_arg = DeclareLaunchArgument('dynamic_depth', default_value='false', choices=['true','false'])
     ground_arg = DeclareLaunchArgument('ground_free', default_value='false', choices=['true','false'])
+    height_arg = DeclareLaunchArgument('height_policy', default_value='legacy',
+                                       choices=['legacy','floor20'])
     measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
@@ -102,6 +104,7 @@ def generate_launch_description():
                 'map_ros/occupancy_source': LaunchConfiguration('occupancy_source'),
                 'map_ros/dynamic_depth': ParameterValue(LaunchConfiguration('dynamic_depth'), value_type=bool),
                 'map_ros/ground_free': ParameterValue(LaunchConfiguration('ground_free'), value_type=bool),
+                'map_ros/height_policy': LaunchConfiguration('height_policy'),
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
                 'navigation.turn_replan': ParameterValue(LaunchConfiguration('turn_replan'), value_type=bool),
                 'map_ros/publish_occupancy_grid': True,
@@ -193,6 +196,7 @@ def generate_launch_description():
         inflation_arg,
         clearing_arg,
         ground_arg,
+        height_arg,
         measured_arg,
         reroute_arg,
         map_size_x_arg,

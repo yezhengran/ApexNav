@@ -17,13 +17,15 @@ from .sensor_geometry import CameraMount
 LEFT, RIGHT, MARGIN = .435, .365, .08
 INFLATION = max(LEFT, RIGHT)+MARGIN
 TOPIC = '/grid_map/occupancy_grid'
+CLEARANCE_TOPIC = '/grid_map/rgbd_clearance'
 
 
 class GridSensors(ObservedFloor):
     """Check the full moving footprint on the raw map, without double inflation."""
     self_mask = None
 
-    def __init__(self,directory):
+    def __init__(self,directory,*,measured_unknown=False):
+        self.topic=CLEARANCE_TOPIC if measured_unknown else TOPIC
         super().__init__(padding=MARGIN,left_extent=LEFT,right_extent=RIGHT)
         self.receiver=EnvironmentReceiver(Path(directory)/'environment-pose.json')
         self.current=None
@@ -47,12 +49,12 @@ class GridSensors(ObservedFloor):
         from nav_msgs.msg import OccupancyGrid
         from rclpy.qos import QoSProfile, DurabilityPolicy
         self.node=node
-        node.create_subscription(OccupancyGrid,TOPIC,self.receive,
+        node.create_subscription(OccupancyGrid,self.topic,self.receive,
             QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
     def receive(self,msg):
         try:
-            grid=grid_from_message(msg)
+            grid=grid_from_message(msg,clearance=self.topic==CLEARANCE_TOPIC)
             if (grid['frame_id']!='world' or grid['grid'].shape!=(400,400) or
                     not np.allclose(grid['origin_xy_m'],[-10,-10]) or
                     not np.isclose(grid['resolution_m'],self.resolution) or
@@ -65,7 +67,7 @@ class GridSensors(ObservedFloor):
 
     def grid(self):
         if self.error: raise StopProbe(self.error)
-        if self.node is None or self.node.count_publishers(TOPIC)!=1 or self.current is None:
+        if self.node is None or self.node.count_publishers(self.topic)!=1 or self.current is None:
             raise StopProbe('Expected one live RGB-D occupancy map')
         return self.current
 
@@ -89,7 +91,9 @@ class GridSensors(ObservedFloor):
             if not (-200<=x<200 and -200<=y<200):
                 raise CollisionBlocked('Projected body outside occupancy grid')
             state=data[y+200,x+200]
-            if state==100 or (state==-1 and (x,y) not in self.seed):
+            # Only unseen space can use the operator-checked blind area.
+            # An observed low surface (50) always blocks the swept body.
+            if state!=0 and not (state==-1 and (x,y) in self.seed):
                 raise CollisionBlocked(f'RGB-D footprint blocked at ({x},{y}), occupancy={state}')
         # The checked snapshot itself must remain fresh through rasterization.
         validate_grid_time(pose,stamp,time.time())
