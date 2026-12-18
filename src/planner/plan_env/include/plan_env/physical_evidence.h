@@ -9,24 +9,29 @@
 
 namespace apexnav_planner {
 
-// Only observed ground cells contribute negative occupancy evidence. Do not
+// Directly observed support contributes free-space evidence. Do not
 // carve a ray from the lens to the floor through a blind spot or a drop.
 class GroundSupport {
 public:
   std::vector<int> visible;
   // Measured low surfaces remain distinct from unseen space, including
   // inside the operator-checked startup footprint used by the executor.
+  enum Risk : unsigned char { NONE, UNRESOLVED, LOW_SURFACE };
   std::vector<unsigned char> uncertain;
+  bool observedLow(int adr) const {
+    return static_cast<size_t>(adr)<uncertain.size() && uncertain[adr]==LOW_SURFACE;
+  }
   std::vector<int> observed_unknown;
 
   template<class Cloud>
   void update(const Cloud& points, const Eigen::Vector2d& origin, double resolution,
-              int nx, int ny, double max_height, bool height20=false) {
+              int nx, int ny, double max_height, bool height20=false, bool observed20=false) {
     visible.clear();
     observed_unknown.clear();
     if (height20) uncertain.resize(nx*ny, 0);
     else uncertain.clear();
-    std::vector<unsigned char> cells(nx*ny, 0);
+    enum Sample : unsigned char { EMPTY, FLOOR, LOW, HIGH, BELOW };
+    std::vector<unsigned char> cells(nx*ny, EMPTY);
     const double inv = 1./resolution;
     for (const auto& p : points) {
       if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || p.z > max_height)
@@ -35,29 +40,33 @@ public:
       if (x<0 || x>=nx || y<0 || y>=ny) continue;
       auto& cell = cells[static_cast<int>(x)*ny+static_cast<int>(y)];
       if (height20) {
-        // Classify before downsampling. Mixed columns must not erase a low
-        // object simply because some pixels also hit the floor.
-        if (std::abs(p.z) <= .04) {
-          if (!cell) cell=1;
+        // Keep low returns for the body guard even when the planning map
+        // accepts them. A possible drop cannot serve as floor evidence.
+        if (observed20 && p.z < -.04) {
+          cell=BELOW;
+        } else if (std::abs(p.z) <= .04) {
+          if (!cell) cell=FLOOR;
         } else if (p.z <= .20f) {
-          cell=2;
-        } else if (cell!=2) {
-          cell=3;  // The obstacle filter decides if this high hit is reliable.
+          if (cell!=BELOW) cell=LOW;
+        } else if (cell!=LOW && cell!=BELOW) {
+          cell=HIGH;  // A confirmed high hit takes precedence in the mapper.
         }
         continue;
       }
       // One valid floor return suffices. Mixed cells with a raised edge
       // or drop take precedence, independent of the order of the points.
-      if (std::abs(p.z) <= .04 && !cell) cell=1;
-      else if (std::abs(p.z) > .065) cell=2;
+      if (std::abs(p.z) <= .04 && !cell) cell=FLOOR;
+      else if (std::abs(p.z) > .065) cell=LOW;
     }
     for (int i=0;i<nx*ny;++i) {
-      if (cells[i]==1) {
+      if (cells[i]==FLOOR) {
         visible.push_back(i);
-        if (height20) uncertain[i]=0;
-      } else if (height20 && cells[i]==2) {
+        if (height20) uncertain[i]=NONE;
+      } else if (height20 && (cells[i]==LOW || cells[i]==BELOW)) {
+        // Never treat a low hit as a probabilistic miss. Only the planner
+        // interprets the LOW_SURFACE label as known space.
         observed_unknown.push_back(i);
-        uncertain[i]=1;
+        uncertain[i]=observed20 && cells[i]==LOW ? LOW_SURFACE : UNRESOLVED;
       }
     }
   }

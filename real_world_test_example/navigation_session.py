@@ -55,8 +55,8 @@ def arguments(argv=None):
                    help='Use live RGB-D occupancy for planning and clearance, without opening the laser')
     p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
                    help='Prefer routes outside inflation while keeping raw RGB-D footprint checks')
-    p.add_argument('--height-policy', choices=('floor20','legacy'),
-                   help='Pure RGB-D: retain measured floor, classify other returns up to 20 cm as unknown')
+    p.add_argument('--height-policy', choices=('observed20','floor20','legacy'),
+                   help='Pure RGB-D: observed20 maps measured low surfaces as free for planning, floor20 leaves them unknown')
     p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
     p.add_argument('--measured-approach', action='store_true', help='Plan and verify a 50 cm front-to-object gap')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
@@ -113,13 +113,13 @@ def arguments(argv=None):
         if args.execute and args.rgbd_only:
             p.error('Explicit --rgbd-only required for camera-only motion after checking the blind area')
     if args.height_policy is None:
-        args.height_policy='floor20' if args.rgbd_only else 'legacy'
+        args.height_policy='observed20' if args.rgbd_only else 'legacy'
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
     if args.soft_inflation is None:
-        args.soft_inflation=args.rgbd_only and args.height_policy=='floor20'
-    if args.soft_inflation and (not args.rgbd_only or args.height_policy!='floor20'):
-        p.error('Soft inflation requires pure RGB-D with the floor20 clearance map')
+        args.soft_inflation=args.rgbd_only and args.height_policy!='legacy'
+    if args.soft_inflation and (not args.rgbd_only or args.height_policy=='legacy'):
+        p.error('Soft inflation requires pure RGB-D with a height-filtered clearance map')
     if args.rgbd_only:
         if args.laser_self_mask or args.rgbd_assist:
             p.error('Camera-only navigation cannot use a laser mask or laser pose assistance')
@@ -379,6 +379,8 @@ def host_run(args):
             raise RuntimeError('Use the visual odometry 400 ms overlay before starting sensors')
         if args.visual_recovery and 'navigation.visual_recovery' not in launch.read_text():
             raise RuntimeError('Use the visual recovery overlay before starting sensors')
+        if args.height_policy=='observed20' and 'observed20' not in launch.read_text():
+            raise RuntimeError('Use the observed20 mapping overlay before starting sensors')
         if args.soft_inflation:
             search=args.overlay.parent/'path_searching/lib/libpath_searching.so'
             if not search.is_file() or 'navigation.soft_inflation' not in launch.read_text():

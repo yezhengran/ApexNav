@@ -99,6 +99,7 @@ public:
 
 private:
   // Internal map processing functions
+  bool observedLow(int adr) const;
   void clearAndInflateLocalMap();
   void inflatePoint(const Eigen::Vector2i& pt, int step, vector<Eigen::Vector2i>& pts);
   void setCacheOccupancy(const int& adr, const int& occ);
@@ -231,9 +232,10 @@ inline int SDFMap2D::getOccupancy(const Eigen::Vector2i& id)
 {
   if (!isInMap(id))
     return -1;
-  double occ = md_->occupancy_buffer_[toAddress(id)];
+  const int adr = toAddress(id);
+  const double occ = md_->occupancy_buffer_[adr];
   if (occ < mp_->clamp_min_log_ - 1e-3)
-    return UNKNOWN;
+    return observedLow(adr) ? FREE : UNKNOWN;
   if (occ > mp_->min_occupancy_log_)
     return OCCUPIED;
   return FREE;

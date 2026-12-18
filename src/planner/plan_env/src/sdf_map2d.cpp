@@ -25,6 +25,12 @@ bool SDFMap2D::applyObservation(const plan_env::msg::NavigationObservation& obse
   return map_ros_->applyObservation(observation);
 }
 
+bool SDFMap2D::observedLow(int adr) const
+{
+  return map_ros_->observed20_ && map_ros_->ground_.observedLow(adr) &&
+      !md_->virtual_ground_buffer_[adr];
+}
+
 bool SDFMap2D::softInflation() const { return map_ros_->soft_inflation_; }
 bool SDFMap2D::streamsOccupancy() const { return map_ros_->streamsOccupancy(); }
 bool SDFMap2D::usesLaserOccupancy() const { return map_ros_->usesLaserOccupancy(); }
@@ -391,17 +397,18 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     }
   }
 
-  // Low surfaces revoke a previous free observation. Retain high obstacles
-  // until the normal multi-view verification confirms that they have moved.
+  // Keep raw log odds independent of the planner's low-surface policy.
+  // A low return must not delay detection of a subsequent high obstacle.
   for (const int adr : map_ros_->ground_.observed_unknown) {
     if (md_->count_hit_[adr] || md_->occupancy_buffer_[adr] > mp_->min_occupancy_log_) continue;
     md_->occupancy_buffer_[adr] = mp_->clamp_min_log_ - mp_->unknown_flag_;
+    if (observedLow(adr)) free_grids.push_back(addressToIdx(adr));
     indexToPos(addressToIdx(adr), tmp);
     update_mind=update_mind.cwiseMin(tmp);
     update_maxd=update_maxd.cwiseMax(tmp);
   }
 
-  // Direct ground observations only fill unknown cells. In particular, they
+  // Direct surface observations only fill unknown cells. In particular, they
   // cannot clear an old hit, a virtual drop, or a simultaneous obstacle.
   for (const int adr : map_ros_->ground_.visible) {
     if (md_->virtual_ground_buffer_[adr] || md_->count_hit_[adr] || flag_occ.count(adr) ||

@@ -35,6 +35,24 @@ int main() {
   ground.update(floor,{0.,0.},.05,10,10,1.1,true);
   assert(!ground.uncertain[20] && ground.uncertain[40]);
 
+  // A low hit changes planning visibility without suppressing the guard.
+  GroundSupport observed;
+  for (int order=0;order<2;++order) {
+    observed.update(low,{0.,0.},.05,10,10,1.1,true,true);
+    assert(observed.visible==std::vector<int>({0}));
+    assert(observed.observed_unknown==std::vector<int>({10,20,40,50}));
+    assert(!observed.uncertain[0] && !observed.uncertain[30]);
+    assert(observed.uncertain[10] && observed.uncertain[20] && observed.uncertain[40]);
+    assert(observed.observedLow(10) && observed.observedLow(20) && observed.observedLow(40));
+    assert(!observed.observedLow(50) && !observed.observedLow(30));
+    std::reverse(low.begin(),low.end());
+  }
+  std::vector<Sample> missing{{.111,.01,NAN}};
+  observed.update(missing,{0.,0.},.05,10,10,1.1,true,true);
+  assert(observed.visible.empty() && observed.uncertain[20]);
+  observed.update(floor,{0.,0.},.05,10,10,1.1,true,true);
+  assert(!observed.uncertain[20] && observed.uncertain[40] && observed.uncertain[50]);
+
   MeasuredTarget object;
   Vector2d result;
   std::vector<Sample> mask(30,{1.7,0.,.62});

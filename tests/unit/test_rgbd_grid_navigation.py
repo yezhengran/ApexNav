@@ -30,13 +30,16 @@ def visual(now,wall):
 
 class GridMode(unittest.TestCase):
     def test_height_policy_is_camera_only_and_preserves_legacy(self):
-        self.assertEqual(session.arguments(['--rgbd-only']).height_policy,'floor20')
+        self.assertEqual(session.arguments(['--rgbd-only']).height_policy,'observed20')
+        self.assertEqual(session.arguments(['--rgbd-only','--height-policy','floor20']).height_policy,'floor20')
+        with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+            session.arguments(['--no-rgbd-only','--height-policy','observed20'])
         self.assertEqual(session.arguments(['--rgbd-only','--height-policy','legacy']).height_policy,'legacy')
         self.assertEqual(session.arguments(['--no-rgbd-only']).height_policy,'legacy')
         with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
             session.arguments(['--no-rgbd-only','--height-policy','floor20'])
 
-    def test_inflation_preference_only_for_floor20_camera_sessions(self):
+    def test_inflation_preference_only_for_height_filtered_camera_sessions(self):
         self.assertTrue(session.arguments(['--rgbd-only']).soft_inflation)
         for flags in (['--rgbd-only','--no-soft-inflation'],['--rgbd-only','--height-policy','legacy'],
                       ['--no-rgbd-only']):
@@ -84,7 +87,8 @@ class GridMode(unittest.TestCase):
         self.assertIn('real_world_test_example.rgbd_grid_navigation',cmd)
         self.assertFalse(any('laser' in s or 'lidar' in s for s in cmd))
         self.assertAlmostEqual(INFLATION,.30)
-        for flags,expected in [([], .30),(['--no-soft-inflation'], .515),
+        for flags,expected in [([], .30),(['--height-policy','floor20'], .30),
+                               (['--no-soft-inflation'], .515),
                                (['--height-policy','legacy'], .515)]:
             profile=session.arguments(['--rgbd-only',*flags])
             config=session.tolerance_config(profile.tolerance_profile,True,profile.soft_inflation)

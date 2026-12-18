@@ -122,9 +122,10 @@ void MapROS::init()
   if (!node_->has_parameter("map_ros/height_policy"))
     node_->declare_parameter("map_ros/height_policy", "legacy");
   const auto policy=node_->get_parameter("map_ros/height_policy").as_string();
-  if (policy!="legacy" && policy!="floor20")
+  if (policy!="legacy" && policy!="floor20" && policy!="observed20")
     throw std::invalid_argument("Unknown physical depth height policy");
-  height20_=policy=="floor20";
+  observed20_=policy=="observed20";
+  height20_=observed20_ || policy=="floor20";
   if (height20_ && (!dynamic_depth_ || !ground_free_ || filter_max_height_<=.20))
     throw std::invalid_argument("Height classification requires physical RGB-D ground processing");
   if (height20_) filter_min_height_=.20;
@@ -133,7 +134,7 @@ void MapROS::init()
   soft_inflation_=node_->get_parameter("navigation.soft_inflation").as_bool();
   if (soft_inflation_ && (!height20_ || !node_->has_parameter("navigation.turn_replan") ||
                           !node_->get_parameter("navigation.turn_replan").as_bool()))
-    throw std::invalid_argument("Soft inflation requires physical floor20 RGB-D and turn replanning");
+    throw std::invalid_argument("Soft inflation requires physical height-filtered RGB-D and turn replanning");
   measured_approach_ = node_->has_parameter("navigation.measured_approach") &&
       node_->get_parameter("navigation.measured_approach").as_bool();
   if ((ground_free_ || measured_approach_) && !dynamic_depth_)
@@ -323,13 +324,13 @@ void MapROS::publishOccupancyGrids()
   grid_pub_->publish(grid);
   inflated_grid_pub_->publish(inflated);
   if (clearance_pub_) {
-    // Public maps keep -1 for unknown. The private footprint check also
-    // distinguishes measured uncertainty (50) from an unobserved blind spot.
+    // Both policies preserve the same clearance veto for a measured low
+    // surface, regardless of the public map's free/unknown classification.
     for (size_t i=0;i<ground_.uncertain.size();++i) {
       if (!ground_.uncertain[i]) continue;
       const auto cell=map_->addressToIdx(i);
       auto& value=grid.data[cell.y()*grid.info.width+cell.x()];
-      if (value==-1) value=50;
+      if (value!=100) value=50;
     }
     clearance_pub_->publish(grid);
   }
@@ -625,7 +626,7 @@ void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img
   if (ground_free_) {
     const auto& mp = *map_->mp_;
     ground_.update(depth_cloud_->points, mp.map_origin_, mp.resolution_,
-                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_);
+                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_, observed20_);
   }
   filterPointCloudToXY(stamp);
   if (filtered_depth_cloud2d_->empty() && cleared_cells_.empty() && ground_.visible.empty()

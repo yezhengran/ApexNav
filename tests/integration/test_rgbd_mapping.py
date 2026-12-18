@@ -31,10 +31,13 @@ class RgbdMappingROS(unittest.TestCase):
     def test_soft_radius_includes_six_cells_in_both_directions(self):
         self.floor_sequence(True,soft=True)
 
-    def floor_sequence(self,height20,soft=False):
+    def test_observed20_planning_and_physical_layers(self):
+        self.floor_sequence(True,observed=True)
+
+    def floor_sequence(self,height20,soft=False,observed=False):
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
-                *(['height_policy:=floor20'] if height20 else []),
+                *(['height_policy:='+('observed20' if observed else 'floor20')] if height20 else []),
                 *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                 'measured_approach:=true','stabilize_approach:=true','turn_replan:=true',
@@ -116,10 +119,22 @@ class RgbdMappingROS(unittest.TestCase):
                         spin(.02)
                     return grids[-1]
 
-                # A measured low surface must revoke a previously seen floor,
-                # including inside the operator-checked starting area.
+                # Low returns are distinct from unobserved cells even in
+                # the operator-checked starting area. Only planning differs.
                 for height in (.10,.20):
                     g=publish(np.full_like(frame,round((.76-height)/4.99*65535)))
+                    self.assertEqual(state(.22),0 if observed else -1)
+                    self.assertEqual(guard.grid()['grid'][202,204],50)
+                    self.assertEqual(state(.62),-1)
+                if observed:
+                    # Missing depth cannot revoke prior visibility or clear a hazard.
+                    other=np.zeros_like(frame)
+                    other[44,20]=frame[44,101]
+                    g=publish(other)
+                    self.assertEqual(state(.22),0)
+                    self.assertEqual(guard.grid()['grid'][202,204],50)
+                    # The same pixel below floor level does not authorize driving.
+                    g=publish(np.full_like(frame,round(.86/4.99*65535)))
                     self.assertEqual(state(.22),-1)
                     self.assertEqual(guard.grid()['grid'][202,204],50)
                 g=publish(frame)
@@ -128,6 +143,12 @@ class RgbdMappingROS(unittest.TestCase):
                 # A dense 21 cm surface populates the occupied layer.
                 g=publish(np.full_like(frame,round(.55/4.99*65535)))
                 self.assertEqual(state(.12),100)
+                if observed:
+                    self.assertEqual(guard.grid()['grid'][202,202],100)
+                    # One low view cannot erase a previously occupied surface.
+                    g=publish(np.full_like(frame,round(.66/4.99*65535)))
+                    self.assertEqual(state(.12),100)
+                    self.assertEqual(guard.grid()['grid'][202,202],100)
                 if soft:
                     end=time.monotonic()+2
                     while not inflated or inflated[-1]['stamp_ns']!=g['stamp_ns']:

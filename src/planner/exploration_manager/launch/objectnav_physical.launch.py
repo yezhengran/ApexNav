@@ -32,7 +32,7 @@ def generate_launch_description():
     clearing_arg = DeclareLaunchArgument('dynamic_depth', default_value='false', choices=['true','false'])
     ground_arg = DeclareLaunchArgument('ground_free', default_value='false', choices=['true','false'])
     height_arg = DeclareLaunchArgument('height_policy', default_value='legacy',
-                                       choices=['legacy','floor20'])
+                                       choices=['legacy','floor20','observed20'])
     measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
     soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])

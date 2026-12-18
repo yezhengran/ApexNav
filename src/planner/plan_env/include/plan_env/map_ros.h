@@ -212,7 +212,7 @@ private:
   rclcpp::Time map_start_time_;       ///< Timestamp of mapping system initialization
 
   bool ground_free_ = false, measured_approach_ = false;
-  bool height20_ = false;
+  bool height20_ = false, observed20_ = false;
   bool soft_inflation_ = false;
   GroundSupport ground_;
   std::map<int, MeasuredTarget> targets_;
