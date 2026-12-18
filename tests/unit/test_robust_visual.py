@@ -78,8 +78,9 @@ class RobustVisualTests(unittest.TestCase):
         with self.assertRaisesRegex(ro.RgbdRejected,'consistency'):
             ro.register_features(a,b,filter_repeats=True)
 
-    def exercise(self, fits):
-        self.tracker = ro.RgbdOdometry(mount(),select_frames=True,robust_visual=True)
+    def exercise(self, fits, recover_gaps=False):
+        self.tracker = ro.RgbdOdometry(mount(),select_frames=True,robust_visual=True,
+                                       recover_gaps=recover_gaps)
         self.enter_patch = patch.object(ro,'Features',side_effect=lambda f: SimpleNamespace(frame=f))
         self.enter_patch.start()
         self.addCleanup(self.enter_patch.stop)
@@ -132,3 +133,57 @@ class RobustVisualTests(unittest.TestCase):
         with self.assertRaisesRegex(ro.RgbdRejected,'jump'):
             self.step(2)
         self.assertEqual(self.tracker.last['frame_number'],1)
+
+    def test_short_gap_reuses_last_good_transform_and_preserves_origin(self):
+        self.exercise([transform(.01),transform(.02),transform(.01)],True)
+        self.step(1)
+        p=self.step(7)
+        self.assertAlmostEqual(p['quality']['gap_s'],.6)
+        self.assertEqual(p['quality']['reference_frame'],1)
+        self.assertAlmostEqual(p['xy_m'][0],.03)
+        self.assertEqual(self.step(8)['quality']['reference_frame'],7)
+        self.assertFalse(self.tracker.rematching)
+
+    def test_gap_with_low_support_may_wait_without_chaining_failed_exposures(self):
+        self.exercise([transform(),ro.InsufficientView('low support'),transform()],True)
+        self.step(1)
+        self.assertIsNone(self.step(7))
+        self.assertEqual(self.tracker.last['frame_number'],1)
+        self.assertEqual(self.step(8)['quality']['reference_frame'],1)
+
+    def test_cadence_skip_does_not_mask_a_gap_in_accepted_poses(self):
+        self.exercise([transform(),transform()],True)
+        self.step(1)
+        early=dict(image(2),depth_stamp=10.15)
+        self.assertIsNone(self.tracker.update(early,10.16,.16))
+        p=self.tracker.update(dict(image(7),depth_stamp=10.62),10.63,.63)
+        self.assertAlmostEqual(p['quality']['gap_s'],.52)
+        self.assertEqual(p['quality']['reference_frame'],1)
+
+    def test_gap_retry_cannot_renew_selection_deadline(self):
+        self.exercise([transform(),ro.InsufficientView('bad')],True)
+        self.step(1)
+        self.assertIsNone(self.step(7))
+        with self.assertRaisesRegex(ro.RgbdRejected,'selection timed out'):
+            self.step(11)
+        self.assertEqual(self.match.call_count,2)
+
+    def test_extended_gap_does_not_expand_motion_tolerance(self):
+        self.exercise([transform(),transform(.12)],True)
+        self.step(1)
+        with self.assertRaisesRegex(ro.RgbdRejected,'motion jump'):
+            self.step(15)
+
+    def test_gap_fails_closed_for_legacy_or_invalid_input(self):
+        for enabled,frame in [(False,image(7)),(True,image(17)),(True,dict(image(7),session_id='other')),
+                             (True,dict(image(7),frame_number=1)),(True,dict(image(7),depth_stamp=10.))]:
+            with self.subTest(enabled=enabled,frame=frame['frame_number']):
+                tracker=ro.RgbdOdometry(mount(),select_frames=True,robust_visual=True,recover_gaps=enabled)
+                with (patch.object(ro,'Features',side_effect=lambda f: SimpleNamespace(frame=f)),
+                      patch.object(ro,'register_features',return_value=transform()) as match):
+                    tracker.update(image(0),10.,10.)
+                    tracker.update(image(1),10.1,10.1)
+                    with self.assertRaisesRegex(ro.RgbdRejected,'discontinuity'):
+                        tracker.update(frame,frame['depth_stamp'],frame['depth_stamp'])
+                    self.assertTrue(tracker.failed)
+                    self.assertEqual(match.call_count,1)

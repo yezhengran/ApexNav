@@ -15,6 +15,7 @@ from real_world_test_example.action_execution import (
 from real_world_test_example.action_executor_node import arguments, check_starting_footprint
 from real_world_test_example.continuous_control import Follower
 from real_world_test_example.continuous_executor import VisualRecovery
+from real_world_test_example.environment_pose import EnvironmentReceiver
 from real_world_test_example.probe_sensors import ProbeSensors
 from real_world_test_example.rgbd_grid_navigation import GridSensors, INFLATION
 from real_world_test_example.sensor_geometry import CameraMount
@@ -75,6 +76,64 @@ class GridMode(unittest.TestCase):
         with self.assertRaises(GridTimingError):follower.command(route,p,100.04,200040000000,200040000000)
         with self.assertRaises(StopProbe):Follower(42,p,100.)
         with self.assertRaises(StopProbe):Follower(42,dict(p,scan_profile='front150'),100.,grid_only=True)
+
+    def test_rematch_splits_only_published_history_and_requires_two_measured_poses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            probe=ProbeSensors(root,scan_profile='rgbd_grid',navigation=True,select_frames=True,
+                visual_mount=CameraMount(np.zeros(3),np.array([0.,0.,0.,1.]),True),
+                robust_visual=True,visual_recovery=True)
+            self.assertTrue(probe.visual.recover_gaps)
+            now,wall=time.monotonic(),time.time()
+            poses=[dict(visual(now-age,wall-age),sequence=i,matched=i>1,
+                        quality=dict(gap_s=.68) if i==3 else None)
+                   for i,age in enumerate([.9,.8,.12,.02],1)]
+            probe.visual.update=Mock(side_effect=poses)
+            path=root/'environment-pose.json'
+            receiver=EnvironmentReceiver(path)
+            for _ in range(2):probe._record_visual_pose({})
+            old=path.read_bytes()
+            probe._record_visual_pose({})
+            self.assertEqual(old,path.read_bytes())
+            with self.assertRaises(PoseTimingError):receiver.sample()
+            probe._record_visual_pose({})
+            receiver.sample()
+            self.assertEqual([p['sequence'] for p in receiver.history],[3,4])
+            self.assertEqual(receiver.status['rematch_stamp_s'],wall-.12)
+            self.assertEqual(len(probe.base_poses),4)
+            with self.assertRaises(LookupError):receiver.sample(wall-.3)
+
+    def test_rematch_requires_post_gap_grid_quiet_samples_and_new_motion_plan(self):
+        rec=VisualRecovery()
+        hold=dict(id=6,mode=0,reason='visual_recovery')
+        feedback=Mock(last_motion_stamp=None,latest={0x221:(None,11.)})
+        p=dict(visual(10.,100.),rematch_stamp_s=99.95,collision_stamp_s=99.9)
+        for i in range(7):
+            p.update(sequence=i+10,exposure_monotonic_s=10.+.1*i,exposure_wall_s=100.+.1*i)
+            self.assertTrue(rec.hold(10.+.1*i,p,hold,False))
+            self.assertEqual(rec.status(hold,True,feedback,p),'visual_timeout')
+        self.assertEqual(rec.poses,0)
+        for i in range(7,10):
+            p.update(sequence=i+10,exposure_monotonic_s=10.+.1*i,exposure_wall_s=100.+.1*i,
+                     collision_stamp_s=100.+.1*i)
+            self.assertTrue(rec.hold(10.+.1*i,p,hold,False))
+        self.assertEqual(rec.status(hold,True,feedback,p),'visual_ready')
+        interim=dict(id=7,mode=0,reason='visual_replan')
+        self.assertTrue(rec.hold(10.91,p,interim,False))
+        self.assertEqual(rec.status(interim,True,feedback,p),'')
+        path=dict(id=8,mode=1,reason='navigation')
+        self.assertTrue(rec.hold(10.93,p,path,False))
+        self.assertFalse(rec.hold(10.95,p,path,False))
+        self.assertEqual(rec.rematch_events[0]['new_route'],8)
+        self.assertEqual((rec.count,rec.completed),(1,1))
+
+    def test_second_gap_does_not_extend_first_recovery(self):
+        rec=VisualRecovery()
+        for i in range(3):
+            p=dict(visual(10.+i,100.+i),rematch_stamp_s=99.95+i)
+            self.assertTrue(rec.hold(10.+i,p,None,False))
+        with self.assertRaisesRegex(StopProbe,'timed out'):
+            rec.hold(13.,p,None,False)
 
     def test_footprint_unknown_seed_and_rotation(self):
         sensors=GridSensors('/tmp')

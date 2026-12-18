@@ -15,6 +15,11 @@ from .target_perception import quaternion_matrix
 from .environment_pose import ADAPTIVE_VISUAL_AGE_MS
 
 
+# Leave time for the second exposure and publication within the existing
+# two-second stale-pose limit. Never extend a recovery by skipping frames.
+MAX_REMATCH_GAP_S = 1.5
+
+
 class RgbdRejected(ValueError):
     pass
 
@@ -193,9 +198,13 @@ def register_features(reference, current, *, filter_repeats=False):
 
 
 class RgbdOdometry:
-    def __init__(self, mount, *, select_frames=False, robust_visual=False):
+    def __init__(self, mount, *, select_frames=False, robust_visual=False, recover_gaps=False):
         if robust_visual and not select_frames:
             raise ValueError('Robust visual tracking requires adaptive frame selection')
+        if recover_gaps and not robust_visual:
+            raise ValueError('Frame gap recovery requires robust visual tracking')
+        self.recover_gaps = recover_gaps
+        self.rematching = False
         self.robust_visual = robust_visual
         self.previous_features = None
         self.ex = extrinsic(mount)
@@ -211,6 +220,13 @@ class RgbdOdometry:
         self.wait_start = None
 
     def _match(self, features, stamp):
+        if self.rematching:
+            # Re-anchor to the last accepted exposure in the original world.
+            # A failed attempt never becomes a reference for the next one.
+            delta, quality = register_features(self.previous_features, features, filter_repeats=True)
+            quality.update(reference_frame=self.last['frame_number'],
+                           gap_s=stamp-self.last['depth_stamp'], adaptive_promotion=True)
+            return self.world_camera @ delta, delta, quality, True
         if not self.robust_visual:
             delta, quality = register_features(self.key, features)
             return self.key_world @ delta, delta, quality, False
@@ -249,17 +265,22 @@ class RgbdOdometry:
                     raise
                 if self.wait_start is None:
                     self.wait_start = frame['depth_stamp']
-                if (frame['depth_stamp']-self.wait_start > .30 or
-                        (self.last is not None and frame['depth_stamp']-self.last['depth_stamp'] > .35)):
+                if self._selection_expired(frame['depth_stamp']):
                     raise RgbdRejected('RGB-D selection timed out: '+str(exc)) from exc
                 self.skip_reason = str(exc)
                 return None
             if result is not None:
                 self.wait_start = None
+                self.rematching = False
             return result
         except Exception:
             self.failed = True
             raise
+
+    def _selection_expired(self, stamp):
+        limit = MAX_REMATCH_GAP_S if self.rematching else .35
+        return (stamp-self.wait_start > .30 or
+                (self.last is not None and stamp-self.last['depth_stamp'] > limit))
 
     def _update(self, frame, now_wall, now_mono):
         stamp = frame['depth_stamp']
@@ -268,12 +289,18 @@ class RgbdOdometry:
         if self.select_frames:
             if self.last_input is not None:
                 session, number, previous = self.last_input
-                if (session != frame['session_id'] or frame['frame_number'] <= number
-                        or not 0 < stamp-previous <= .5):
+                if session != frame['session_id'] or frame['frame_number'] <= number or stamp <= previous:
                     raise RgbdRejected('RGB-D session/frame/timestamp discontinuity')
+                # A cadence-only skip is not a usable reference. Check the
+                # last accepted pose as well as the previous input.
+                if not self.rematching and (stamp-previous > .5 or
+                        (self.last is not None and stamp-self.last['depth_stamp'] > .5)):
+                    if not (self.recover_gaps and self.sequence >= 2 and self.wait_start is None
+                            and stamp-self.last['depth_stamp'] <= MAX_REMATCH_GAP_S):
+                        raise RgbdRejected('RGB-D session/frame/timestamp discontinuity')
+                    self.rematching = True
             self.last_input = frame['session_id'], frame['frame_number'], stamp
-            if self.wait_start is not None and (stamp-self.wait_start > .30 or
-                    (self.last is not None and stamp-self.last['depth_stamp'] > .35)):
+            if self.wait_start is not None and self._selection_expired(stamp):
                 raise RgbdRejected('RGB-D selection timed out')
             reason = image_selection(frame, self.last['depth_stamp'] if self.last is not None else None)
             if reason == 'cadence':
@@ -282,9 +309,10 @@ class RgbdOdometry:
             if reason:
                 raise InsufficientView(reason)
         if self.last is not None:
+            limit = MAX_REMATCH_GAP_S if self.rematching else .5
             if (frame['session_id'] != self.last['session_id']
                     or frame['frame_number'] <= self.last['frame_number']
-                    or not 0 < stamp-self.last['depth_stamp'] <= .5):
+                    or not 0 < stamp-self.last['depth_stamp'] <= limit):
                 raise RgbdRejected('RGB-D session/frame/timestamp discontinuity')
         features = Features(frame)
         quality = None
@@ -293,7 +321,9 @@ class RgbdOdometry:
         else:
             world, delta, quality, promote = self._match(features, stamp)
             step = np.linalg.inv(self.world_camera)@world
-            dt = stamp-self.last['depth_stamp']
+            # The controller has already braked. A longer gap must not
+            # enlarge the displacement or rotation accepted by this gate.
+            dt = min(.5, stamp-self.last['depth_stamp'])
             if np.linalg.norm(step[:3, 3]) > .15*dt+.02 or angle(step[:3, :3]) > .4*dt+math.radians(1):
                 raise RgbdRejected('RGB-D motion jump')
             self.world_camera = world

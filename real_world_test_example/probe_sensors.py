@@ -57,6 +57,7 @@ class ProbeSensors:
         self.binary_sha256 = laser_sha256
         self.session_id = uuid.uuid4().hex
         self.base_poses = []
+        self.visual_segment_start = 0
         self.base_converter = None
         self.scan_profile = scan_profile
         self.laser_mount = None
@@ -81,7 +82,8 @@ class ProbeSensors:
                     or adaptive_keyframes or self.registration_profile != 'front150_navigation'):
                 raise ValueError('Direct visual odometry needs independent front150 collision scans')
             from .rgbd_odometry import RgbdOdometry
-            self.visual = RgbdOdometry(visual_mount, select_frames=select_frames, robust_visual=robust_visual)
+            self.visual = RgbdOdometry(visual_mount, select_frames=select_frames, robust_visual=robust_visual,
+                recover_gaps=self.grid_only and visual_recovery and robust_visual)
         if assist_mount is not None:
             if scan_profile != 'front150':
                 raise ValueError('RGB-D assistance requires front150 tracking')
@@ -210,14 +212,25 @@ class ProbeSensors:
                     visual_recovery=self.visual_recovery, robust_visual=self.robust_visual,
                     processing_seconds=ready-start, ready_age_s=ready-pose['exposure_monotonic_s'],
                     drive_axle_offset_m=pose['drive_axle_offset_m'] if self.grid_only else self.laser_mount['drive_axle_offset_m'])
+        if (pose.get('quality') or {}).get('gap_s') is not None:
+            self.visual_segment_start = len(self.base_poses)
         self.base_poses.append(pose)
+        if self.visual_segment_start:
+            # Persist the marker so a slower consumer cannot miss the first
+            # observation after a break, even after it leaves the history.
+            pose['rematch_stamp_s'] = self.base_poses[self.visual_segment_start]['exposure_wall_s']
         if pose['matched']:
             self._publish_visual('tracking')
 
     def _publish_visual(self, state):
+        history = self.base_poses[max(self.visual_segment_start, len(self.base_poses)-10):]
+        if state == 'tracking' and self.visual_segment_start and len(history) < 2:
+            # Leave the old (expired) sample in place until two measured poses
+            # bracket a new exposure. Never interpolate across the missing time.
+            return
         temporary = self.output/'environment-pose.tmp'
         temporary.write_text(json.dumps(dict(state=state, source='rgbd', session_id=self.session_id,
-            selection_hold=self.selection_hold, error=self.camera_error, history=self.base_poses[-10:]))+'\n')
+            selection_hold=self.selection_hold, error=self.camera_error, history=history))+'\n')
         temporary.replace(self.output/'environment-pose.json')
 
     def camera_health(self):

@@ -19,6 +19,9 @@ class VisualRecovery:
         self.grid_count = self.grid_completed = 0
         self.grid_after = self.grid_fault = None
         self.grid_events = []
+        self.last_rematch = 0.
+        self.rematch_pending = False
+        self.rematch_events = []
 
     def grid_timeout(self, now, pose, error, stage):
         if not error.transient:
@@ -41,6 +44,20 @@ class VisualRecovery:
         self.ready_route = None
 
     def hold(self, now, pose, route, waiting):
+        # The marker persists on all poses in the new segment. Even when
+        # the executor misses the boundary sample, invalidate the old route.
+        stamp = pose.get('rematch_stamp_s')
+        if stamp is not None and stamp != self.last_rematch:
+            if not math.isfinite(stamp) or not 0 < stamp <= pose['exposure_wall_s']:
+                raise StopProbe('Invalid visual rematch timestamp')
+            if stamp > self.last_rematch:
+                self.last_rematch = stamp
+                self.rematch_pending = True
+                self.interrupt(now, pose)
+                self.rematch_events.append(dict(start_s=self.started, rematch_stamp_s=stamp,
+                                                received_s=now, sequence=pose['sequence']))
+            elif not waiting:
+                raise StopProbe('Visual rematch regressed')
         reason = route['reason'] if route else ''
         expired = now-pose['exposure_monotonic_s'] > ADAPTIVE_VISUAL_AGE_MS / 1000
         stale_route = reason in ('waiting_for_fresh_rgbd_pose', 'waiting_for_fresh_occupancy')
@@ -52,12 +69,18 @@ class VisualRecovery:
             raise StopProbe('Visual recovery timed out waiting for a fresh route')
         if self.grid_after is not None and pose.get('collision_stamp_s',0.)<=self.grid_after:
             waiting = True
+        if self.rematch_pending and pose.get('collision_stamp_s',0.) <= self.last_rematch:
+            waiting = True
         if waiting or expired or stale_route:
             self.interrupt(now, pose)
         elif self.ready_route is not None and route and route['id'] > self.ready_route:
+            if (self.grid_after is not None or self.rematch_pending) and route['mode']==0:
+                return True  # visual_replan is a HOLD, not a motion plan.
+            if self.rematch_pending:
+                self.rematch_events[-1].update(replanned_s=now, new_stamp_s=pose['collision_stamp_s'],
+                                               hold_route=self.ready_route, new_route=route['id'])
+                self.rematch_pending = False
             if self.grid_after is not None:
-                if route['mode']==0:
-                    return True  # visual_replan is a HOLD, not a motion plan.
                 self.grid_completed += 1
                 self.grid_events[-1].update(replanned_s=now, new_stamp_s=pose['collision_stamp_s'],
                                             hold_route=self.ready_route, new_route=route['id'])
@@ -74,7 +97,7 @@ class VisualRecovery:
     def status(self, route, stopped, feedback, pose):
         if self.started is None:
             return ''
-        if (self.grid_after is not None and self.ready_route is not None and route
+        if ((self.grid_after is not None or self.rematch_pending) and self.ready_route is not None and route
                 and route['id']>self.ready_route and route['mode']==0):
             return ''  # Planner already accepted the handshake and is replanning.
         if (stopped and self.poses >= 3 and route and route['mode'] == 0
@@ -345,6 +368,7 @@ def run_stream(node, args, io, sensors, cancelled):
             grid_replans=recovery.grid_completed if recovery else 0,
             receiver_wait_ticks=receiver_wait_ticks,
             grid_events=recovery.grid_events if recovery else [],
+            rematch_events=recovery.rematch_events if recovery else [],
             early_brakes=watchdog.brake_count, slow_ticks=slow_ticks,
             blocked_reason=last_block, last_collision_reason=last_block_reason,
             alternative_turn_count=follower.alternative_turn_count), indent=2)+'\n')
