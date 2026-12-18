@@ -128,6 +128,12 @@ void MapROS::init()
   if (height20_ && (!dynamic_depth_ || !ground_free_ || filter_max_height_<=.20))
     throw std::invalid_argument("Height classification requires physical RGB-D ground processing");
   if (height20_) filter_min_height_=.20;
+  if (!node_->has_parameter("navigation.soft_inflation"))
+    node_->declare_parameter("navigation.soft_inflation", false);
+  soft_inflation_=node_->get_parameter("navigation.soft_inflation").as_bool();
+  if (soft_inflation_ && (!height20_ || !node_->has_parameter("navigation.turn_replan") ||
+                          !node_->get_parameter("navigation.turn_replan").as_bool()))
+    throw std::invalid_argument("Soft inflation requires physical floor20 RGB-D and turn replanning");
   measured_approach_ = node_->has_parameter("navigation.measured_approach") &&
       node_->get_parameter("navigation.measured_approach").as_bool();
   if ((ground_free_ || measured_approach_) && !dynamic_depth_)

@@ -36,6 +36,30 @@ class GridMode(unittest.TestCase):
         with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
             session.arguments(['--no-rgbd-only','--height-policy','floor20'])
 
+    def test_inflation_preference_only_for_floor20_camera_sessions(self):
+        self.assertTrue(session.arguments(['--rgbd-only']).soft_inflation)
+        for flags in (['--rgbd-only','--no-soft-inflation'],['--rgbd-only','--height-policy','legacy'],
+                      ['--no-rgbd-only']):
+            self.assertFalse(session.arguments(flags).soft_inflation)
+        for flags in (['--no-rgbd-only'],['--rgbd-only','--height-policy','legacy']):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments([*flags,'--soft-inflation'])
+
+    def test_raw_clearance_in_band_still_rejects_real_contact(self):
+        guard=GridSensors('/tmp',measured_unknown=True)
+        guard.node=Mock()
+        guard.node.count_publishers.return_value=1
+        data=np.zeros((400,400),dtype=np.int8)
+        guard.current=dict(grid=data,stamp_ns=time.time_ns())
+        p=visual(time.monotonic(),time.time())
+        data[200,209]=100  # 45 cm ahead, inside the preference band, outside the body.
+        self.assertLess(.45,INFLATION)
+        guard.check(p,(30,0))
+        guard.node.count_publishers.assert_called_with('/grid_map/rgbd_clearance')
+        for state in (50,100):
+            data[200,206]=state  # 30 cm ahead, intersects the projected front.
+            with self.assertRaises(CollisionBlocked):guard.check(p,(30,0))
+
     def test_observed_low_object_cannot_use_blind_area_exception(self):
         guard=GridSensors('/tmp',measured_unknown=True)
         guard.node=Mock()

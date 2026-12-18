@@ -28,10 +28,11 @@ struct Range {
 };
 
 // Local Dijkstra search for a reachable stand-off point, independently of the
-// fused cluster's nearest speckle. Only known, non-inflated cells are allowed.
+// fused cluster's nearest speckle. Only known free cells are allowed.
 template<class Free>
 std::vector<Eigen::Vector2d> search(const Eigen::Vector2d& base,
-    const Eigen::Vector2d& target, const Eigen::Vector2d& origin, double res, Free free) {
+    const Eigen::Vector2d& target, const Eigen::Vector2d& origin, double res, Free free,
+    const InflationQuery& inflated={}) {
   using Cell = Eigen::Vector2i;
   using Point = Eigen::Vector2d;
   if (!base.allFinite() || !target.allFinite() || !origin.allFinite() ||
@@ -70,7 +71,7 @@ std::vector<Eigen::Vector2d> search(const Eigen::Vector2d& base,
       if (d.cwiseAbs().maxCoeff()>n || !free(next)) continue;
       if (x && y && (!free(here+Cell(x,0)) || !free(here+Cell(0,y)))) continue;
       const int j=id(d);
-      const double candidate=g+res*(x && y ? std::sqrt(2.) : 1.);
+      const double candidate=g+res*cellWeight(inflated,next)*(x && y ? std::sqrt(2.) : 1.);
       if (candidate>=cost[j] || (center(next)-target).norm()<radius-.06) continue;
       cost[j]=candidate;
       parent[j]=k;
@@ -80,27 +81,17 @@ std::vector<Eigen::Vector2d> search(const Eigen::Vector2d& base,
   if (goal<0) return {};
   std::vector<Point> backward;
   for (int k=goal;k!=first;k=parent[k]) backward.push_back(center(cell(k)));
-  std::vector<Point> path{base};
-  while (!backward.empty()) {
-    size_t i=0;
-    for (;i<backward.size();++i) {
-      const Point& from=path.back();
-      if (approachClear(from,{from,backward[i]},res,index,free,0.)) break;
-    }
-    if (i==backward.size()) return {};
-    path.push_back(backward[i]);
-    backward.resize(i);
-  }
-  return path;
+  return simplifyGridPath(base,backward,res,index,free,inflated);
 }
 
 template<class Free>
 std::vector<Eigen::Vector2d> route(const Eigen::Vector2d& base,
-    const Eigen::Vector2d& target, const Eigen::Vector2d& origin, double res, Free free) {
+    const Eigen::Vector2d& target, const Eigen::Vector2d& origin, double res, Free free,
+    const InflationQuery& inflated={}) {
   if (!base.allFinite() || !origin.allFinite() || !(res>=.02 && res<=.10)) return {};
   // Leave extra room for steering about the offset axle. If the base is
   // already close to a boundary, allow it to move out of that margin.
-  // Every centre cell still has to pass the original inflation check.
+  // The optional inflation penalty applies to both searches.
   const Eigen::Vector2i start=((base-origin)/res).array().floor().cast<int>();
   const int extra=std::lround(.10/res);
   auto preferred=[&](const Eigen::Vector2i& c) {
@@ -110,8 +101,8 @@ std::vector<Eigen::Vector2d> route(const Eigen::Vector2d& base,
       if (!free(c+Eigen::Vector2i(x,y))) return false;
     return true;
   };
-  auto path=search(base,target,origin,res,preferred);
-  if (path.empty()) path=search(base,target,origin,res,free);
+  auto path=search(base,target,origin,res,preferred,inflated);
+  if (path.empty()) path=search(base,target,origin,res,free,inflated);
   return path;
 }
 }  // namespace physical_approach

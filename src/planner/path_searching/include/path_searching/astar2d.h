@@ -46,6 +46,7 @@ public:
   int astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d& end_pt,
       double success_dist = 0.1, double max_time = 0.01, int safety_mode = SAFETY_MODE::NORMAL);
   void setResolution(const double& res);
+  double planningCost(const std::vector<Eigen::Vector2d>& path) const;
   static double pathLength(const std::vector<Eigen::Vector2d>& path);
   std::vector<Eigen::Vector2d> generateSteps(Eigen::Vector2d pos);
 
@@ -61,6 +62,7 @@ private:
   double getDiagHeu(const Eigen::Vector2d& x1, const Eigen::Vector2d& x2);
   double getManhHeu(const Eigen::Vector2d& x1, const Eigen::Vector2d& x2);
   double getEuclHeu(const Eigen::Vector2d& x1, const Eigen::Vector2d& x2);
+  double edgeCost(const Eigen::Vector2d& a, const Eigen::Vector2d& b) const;
   bool checkPointSafety(const Eigen::Vector2d& pos, int safety_mode);
 
   // main data structure

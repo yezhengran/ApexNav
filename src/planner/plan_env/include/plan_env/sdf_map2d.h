@@ -77,6 +77,10 @@ public:
   void updateESDFMap();
   bool applyObservation(const plan_env::msg::NavigationObservation& observation);
   bool streamsOccupancy() const;
+  bool softInflation() const;
+  template<class Location> bool planningFree(const Location& location) {
+    return getOccupancy(location)==FREE && (softInflation() || getInflateOccupancy(location)==0);
+  }
   bool usesLaserOccupancy() const;
   bool observationReady() const;
   bool measuredTarget(int id, int64_t now, Eigen::Vector2d& target, bool for_stop) const;

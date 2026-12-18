@@ -10,6 +10,14 @@
 using namespace std::chrono_literals;
 
 namespace apexnav_planner {
+namespace {
+InflationQuery inflationQuery(const SDFMap2D::Ptr& map)
+{
+  if (!map->softInflation()) return {};
+  return [map](const Eigen::Vector2i& cell){return map->getInflateOccupancy(cell)==1;};
+}
+}  // namespace
+
 void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
 {
   bool first_init = (node_ == nullptr);
@@ -459,7 +467,7 @@ bool ExplorationFSM::approachStillClear(const vector<Vector2d>& path) const
   return approachClear(fd_->odom_pos_.head<2>(), path, map->getResolution(),
       [&](const Vector2d& p) { Eigen::Vector2i cell; map->posToIndex(p,cell); return cell; },
       [&](const Eigen::Vector2i& cell) {
-        return map->getOccupancy(cell) == SDFMap2D::FREE && map->getInflateOccupancy(cell) == 0;
+        return map->planningFree(cell);
       });
 }
 
@@ -721,7 +729,7 @@ int ExplorationFSM::validatePhysicalRoute(int result)
   const Vector2d base=fd_->odom_pos_.head<2>();
   const auto index=[&](const Vector2d& p){Eigen::Vector2i c;map->posToIndex(p,c);return c;};
   const auto free=[&](const Eigen::Vector2i& c){
-    return map->getOccupancy(c)==SDFMap2D::FREE && map->getInflateOccupancy(c)==0;
+    return map->planningFree(c);
   };
   auto& r=recovery_;
   if (!r.needs_turn && !r.turning && approach_wait_) return result;
@@ -747,7 +755,8 @@ int ExplorationFSM::validatePhysicalRoute(int result)
     Vector2d origin,size;
     map->getRegion(origin,size);
     auto path=r.plan(base,fd_->odom_yaw_,origin,map->getResolution(),free,
-        [&](const Eigen::Vector2i& c){return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN;});
+        [&](const Eigen::Vector2i& c){return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN;},
+        inflationQuery(map));
     if (r.needs_turn && ++r.attempts>3) return FINAL_RESULT::STUCKING;
     if (path.empty()) {
       // A single look back can reveal a different opening. Only issue FACE,
@@ -807,7 +816,7 @@ int ExplorationFSM::planMeasuredApproach(const Vector2d& base, double yaw)
   }
   const physical_approach::Range range(base,yaw,target);
   const auto free=[&](const Eigen::Vector2i& c) {
-    return map->getOccupancy(c)==SDFMap2D::FREE && map->getInflateOccupancy(c)==0;
+    return map->planningFree(c);
   };
   Eigen::Vector2i here;
   map->posToIndex(base,here);
@@ -826,7 +835,7 @@ int ExplorationFSM::planMeasuredApproach(const Vector2d& base, double yaw)
   } else {
     Vector2d origin,size;
     map->getRegion(origin,size);
-    auto path=physical_approach::route(base,target,origin,map->getResolution(),free);
+    auto path=physical_approach::route(base,target,origin,map->getResolution(),free,inflationQuery(map));
     if (path.empty()) return wait();
     ed->next_pos_=path.back();
     ed->next_best_path_=std::move(path);
@@ -1301,7 +1310,7 @@ int ExplorationFSM::planInspection()
         map->getOccupancy(p) != SDFMap2D::OCCUPIED;
   };
   auto safe = [map, clear](const Vector2d& p) {
-    return clear(p) && map->getInflateOccupancy(p) != 1;
+    return clear(p) && (map->softInflation() || map->getInflateOccupancy(p) != 1);
   };
   auto route = [this, position](const Vector2d& goal, vector<Vector2d>& path) {
     auto& astar = expl_manager_->path_finder_;

@@ -139,11 +139,17 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_grid_block_invokes_turn_and_replan_without_backing(self):
         self.shared_planner(visible=True,stable=True,measured=True,reroute=True)
 
-    def shared_planner(self, visible=False, stable=False, measured=False, reroute=False):
+    def test_soft_inflation_accepts_known_free_approach_inside_band(self):
+        self.shared_planner(visible=True,stable=True,measured=True,soft=True)
+
+    def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
                 *(['turn_replan:=true','planning_inflation:=0.515'] if reroute else []),
+                # Widen the synthetic wall's preference band to cover the 50 cm stop pose.
+                *(['turn_replan:=true','planning_inflation:=0.85','soft_inflation:=true',
+                   'height_policy:=floor20'] if soft else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                    'measured_approach:=true'] if measured else []),
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
@@ -164,6 +170,11 @@ class ContinuousNavigationROS(unittest.TestCase):
                 associations=[];acks=[]
                 node.create_subscription(DetectionAssociation,'/detector/associations',associations.append,10)
                 node.create_subscription(Int32,PREFIX+'review_ack',acks.append,10)
+                if soft:
+                    layers={}
+                    for name in ('inflated_grid','rgbd_clearance'):
+                        node.create_subscription(OccupancyGrid,'/grid_map/'+name,
+                            lambda m,k=name:layers.update({k:m}),1)
                 routes=[];actions=[];markers=[]
                 node.create_subscription(ContinuousRoute,PREFIX+'route',routes.append,10)
                 node.create_subscription(Int32,PREFIX+'plan_action',actions.append,10)
@@ -251,6 +262,14 @@ class ContinuousNavigationROS(unittest.TestCase):
                     if measured:
                         self.assertEqual(routes[-1].reason,'measured_approach')
                         self.assertAlmostEqual(routes[-1].points[-1].x,.8,delta=.075)
+                        if soft:
+                            goal=routes[-1].points[-1]
+                            for name,value in [('inflated_grid',100),('rgbd_clearance',0)]:
+                                grid=layers[name]
+                                origin=grid.info.origin.position
+                                ix=math.floor((goal.x-origin.x)/grid.info.resolution)
+                                iy=math.floor((goal.y-origin.y)/grid.info.resolution)
+                                self.assertEqual(grid.data[iy*grid.info.width+ix],value,name)
                         if reroute:
                             for _ in range(12):
                                 if routes[-1].reason!='measured_approach': break

@@ -425,7 +425,7 @@ void ExplorationManager::findClosestFrontierPolicy(Vector2d cur_pos, vector<Vect
   // Find the frontier with shortest actual path length
   for (int i = 0; i < (int)frontiers.size(); i++) {
     // Skip if Euclidean distance already exceeds best path length
-    if ((frontiers[i] - cur_pos).norm() >= min_len)
+    if (!sdf_map_->softInflation() && (frontiers[i] - cur_pos).norm() >= min_len)
       continue;
 
     std::vector<Eigen::Vector2d> tmp_path;
@@ -436,7 +436,7 @@ void ExplorationManager::findClosestFrontierPolicy(Vector2d cur_pos, vector<Vect
       continue;
 
     // Update best solution if this path is shorter
-    double len = Astar2D::pathLength(tmp_path);
+    double len = path_finder_->planningCost(tmp_path);
     if (len < min_len) {
       min_len = len;
       next_best_pos = tmp_pos;
@@ -475,7 +475,7 @@ double ExplorationManager::computePathCost(const Vector2d& pos1, const Vector2d&
 {
   path_finder_->reset();
   if (path_finder_->astarSearch(pos1, pos2, 0.25, 0.002) == Astar2D::REACH_END)
-    return Astar2D::pathLength(path_finder_->getPath());
+    return path_finder_->planningCost(path_finder_->getPath());
   return 10000.0;
 }
 
@@ -659,7 +659,7 @@ bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d
     for (int i = path.size() - 1; i >= 0; i--) {
       if (sdf_map_->getOccupancy(path[i]) != SDFMap2D::OCCUPIED &&
           sdf_map_->getOccupancy(path[i]) != SDFMap2D::UNKNOWN &&
-          sdf_map_->getInflateOccupancy(path[i]) != 1) {
+          (sdf_map_->softInflation() || sdf_map_->getInflateOccupancy(path[i]) != 1)) {
         tmp_pos = path[i];
         break;
       }
@@ -726,7 +726,7 @@ void ExplorationManager::getSortedSemanticFrontiers(const Vector2d& cur_pos,
 
     // Find maximum semantic value in neighborhood (ignoring occupied cells)
     for (auto& nbr : nbrs) {
-      if (sdf_map_->getInflateOccupancy(idx) == 1 ||
+      if ((!sdf_map_->softInflation() && sdf_map_->getInflateOccupancy(idx) == 1) ||
           sdf_map_->getOccupancy(idx) == SDFMap2D::OCCUPIED)
         continue;
       value = std::max(value, sdf_map_->value_map_->getValue(nbr));
@@ -742,7 +742,7 @@ void ExplorationManager::getSortedSemanticFrontiers(const Vector2d& cur_pos,
       sem_frontier.path.clear();
     }
     else {
-      sem_frontier.path_length = Astar2D::pathLength(tmp_path);
+      sem_frontier.path_length = path_finder_->planningCost(tmp_path);
       sem_frontier.path = tmp_path;
     }
 

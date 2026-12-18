@@ -48,6 +48,8 @@ def arguments(argv=None):
     p.add_argument('--execute', action='store_true')
     p.add_argument('--rgbd-only', action=argparse.BooleanOptionalAction, default=None,
                    help='Use live RGB-D occupancy for planning and clearance, without opening the laser')
+    p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
+                   help='Prefer routes outside inflation while keeping raw RGB-D footprint checks')
     p.add_argument('--height-policy', choices=('floor20','legacy'),
                    help='Pure RGB-D: retain measured floor, classify other returns up to 20 cm as unknown')
     p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
@@ -109,6 +111,10 @@ def arguments(argv=None):
         args.height_policy='floor20' if args.rgbd_only else 'legacy'
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
+    if args.soft_inflation is None:
+        args.soft_inflation=args.rgbd_only and args.height_policy=='floor20'
+    if args.soft_inflation and (not args.rgbd_only or args.height_policy!='floor20'):
+        p.error('Soft inflation requires pure RGB-D with the floor20 clearance map')
     if args.rgbd_only:
         if args.laser_self_mask or args.rgbd_assist:
             p.error('Camera-only navigation cannot use a laser mask or laser pose assistance')
@@ -267,6 +273,7 @@ def ros_run(args):
             *(['dynamic_depth:=true'] if depth_clearing else []),
             *(['ground_free:=true'] if args.ground_free else []),
             *(['measured_approach:=true'] if args.measured_approach else []),
+            *(['soft_inflation:=true'] if args.soft_inflation else []),
             *(['turn_replan:=true'] if args.rgbd_only else []),
             *([f'odom_max_age_ms:={args.odom_max_age_ms}'] if visual and adaptive else []),
             f'stabilize_approach:={str(args.navigation_style == "smooth").lower()}',
@@ -278,6 +285,7 @@ def ros_run(args):
             *(['--require-height-policy',args.height_policy] if args.height_policy!='legacy' else []),
             *(['--require-ground-free'] if args.ground_free else []),
             *(['--require-measured-approach'] if args.measured_approach else []),
+            *(['--require-soft-inflation'] if args.soft_inflation else []),
             *(['--require-turn-replan'] if args.rgbd_only else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
             *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
@@ -307,7 +315,7 @@ def ros_run(args):
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
-            map_interval_ms=args.map_interval_ms, height_policy=args.height_policy,
+            map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
@@ -367,6 +375,17 @@ def host_run(args):
             raise RuntimeError('Use the visual odometry 400 ms overlay before starting sensors')
         if args.visual_recovery and 'navigation.visual_recovery' not in launch.read_text():
             raise RuntimeError('Use the visual recovery overlay before starting sensors')
+        if args.soft_inflation:
+            search=args.overlay.parent/'path_searching/lib/libpath_searching.so'
+            if not search.is_file() or 'navigation.soft_inflation' not in launch.read_text():
+                raise RuntimeError('Use the soft inflation overlay before starting sensors')
+            files.extend([search, ROOT/'src/planner/plan_env/include/plan_env/inflation_cost.h',
+                ROOT/'src/planner/plan_env/src/frontier_map2d.cpp',
+                ROOT/'src/planner/plan_env/src/object_map2d.cpp',
+                ROOT/'src/planner/path_searching/include/path_searching/astar2d.h',
+                ROOT/'src/planner/path_searching/src/astar2d.cpp',
+                ROOT/'src/planner/exploration_manager/include/exploration_manager/exploration_manager.h',
+                ROOT/'src/planner/exploration_manager/src/exploration_manager.cpp'])
         if ((args.height_policy!='legacy' and 'map_ros/height_policy' not in launch.read_text()) or
                 (args.rgbd_only and 'navigation.turn_replan' not in launch.read_text()) or
                 (args.ground_free and 'map_ros/ground_free' not in launch.read_text()) or
@@ -375,7 +394,7 @@ def host_run(args):
         files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
-        map_interval_ms=args.map_interval_ms, height_policy=args.height_policy,
+        map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
@@ -400,6 +419,7 @@ def host_run(args):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
             '--height-policy',args.height_policy,
+            '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--ground-free'] if args.ground_free else []),
             *(['--measured-approach'] if args.measured_approach else []),
@@ -471,7 +491,7 @@ def main(argv=None):
             workflow=('RGB-D occupancy, turn and replan, camera-only perception' if args.rgbd_only else
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
-            map_interval_ms=args.map_interval_ms, height_policy=args.height_policy,
+            map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,

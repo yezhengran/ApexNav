@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Eigen/Core>
+#include <plan_env/inflation_cost.h>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -8,7 +9,7 @@
 namespace apexnav_planner {
 
 // Check every grid cell touched by a segment, including both cells at a
-// diagonal transition. The live map already includes the platform inflation.
+// diagonal transition. The caller supplies the active occupancy policy.
 template<class Index, class Free>
 bool approachClear(const Eigen::Vector2d& start, const std::vector<Eigen::Vector2d>& path,
                    double resolution, Index index, Free free_cell, double min_length = .35)
@@ -31,6 +32,40 @@ bool approachClear(const Eigen::Vector2d& start, const std::vector<Eigen::Vector
     a = b;
   }
   return true;
+}
+
+// Input lists the goal first, followed by its predecessors. A shortcut
+// must not undo a lower-cost detour selected by either grid search.
+template<class Index, class Free>
+std::vector<Eigen::Vector2d> simplifyGridPath(const Eigen::Vector2d& base,
+    const std::vector<Eigen::Vector2d>& backward, double res, Index index, Free free,
+    const InflationQuery& inflated)
+{
+  using Point=Eigen::Vector2d;
+  const auto cost=[&](const Point& a, const Point& b) {
+    return weightedSegment(a,b,res,[&](const Point& p){return inflated(index(p));});
+  };
+  std::vector<Point> path{base};
+  std::vector<double> cumulative(backward.size()+1,0.);
+  if (inflated) {
+    for (size_t i=backward.size();i>0;--i) {
+      const Point& from=i==backward.size() ? base : backward[i];
+      cumulative[i-1]=cumulative[i]+cost(from,backward[i-1]);
+    }
+  }
+  size_t remaining=backward.size();
+  while (remaining) {
+    size_t i=0;
+    for (;i<remaining;++i) {
+      const Point& from=path.back();
+      if (inflated && cost(from,backward[i])>cumulative[i]-cumulative[remaining]+1e-8) continue;
+      if (approachClear(from,{from,backward[i]},res,index,free,0.)) break;
+    }
+    if (i==remaining) return {};
+    path.push_back(backward[i]);
+    remaining=i;
+  }
+  return path;
 }
 
 // Only a confirmed approach can outlive a noisy replan. Never carry a path

@@ -1,4 +1,5 @@
 #include <path_searching/astar2d.h>
+#include <plan_env/inflation_cost.h>
 #include <sstream>
 #include <chrono>
 
@@ -68,6 +69,8 @@ void Astar2D::setResolution(const double& res)
 int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d& end_pt,
     double success_dist, double max_time, int safety_mode)
 {
+  const bool soft = sdf_map_->softInflation();
+  if (soft && !sdf_map_->planningFree(start_pt)) return NO_PATH;
   Node2DPtr cur_node = path_node_pool_[0];
   cur_node->parent = nullptr;
   cur_node->position = start_pt;
@@ -92,7 +95,18 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
     if ((cur_node->position - end_pt).norm() < success_dist)
       reach_end = true;
     if (reach_end) {
-      backtrack(cur_node, end_pt);
+      // Frontiers and object centres may be unknown or occupied. Do not
+      // append an unchecked last segment to an otherwise known-free route.
+      bool connect = true;
+      if (soft) {
+        const Vector2d d = end_pt-cur_node->position;
+        const int n = std::max(1, static_cast<int>(std::ceil(2.*d.norm()/sdf_map_->getResolution())));
+        for (int i=1; i<=n; ++i) {
+          const Vector2d p = cur_node->position+d*(static_cast<double>(i)/n);
+          if (!sdf_map_->planningFree(p)) { connect=false; break; }
+        }
+      }
+      backtrack(cur_node, connect ? end_pt : cur_node->position);
       return REACH_END;
     }
 
@@ -116,8 +130,8 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
     for (auto step : steps) {
       nbr_pos = cur_pos + step;
 
-      // Skip safety raycast if still near start to avoid immediate termination
-      if ((nbr_pos - start_pt).norm() > 0.25) {
+      // Only legacy profiles skip the first step.
+      if (soft || (nbr_pos - start_pt).norm() > 0.25) {
         // Check safety
         if (!checkPointSafety(nbr_pos, safety_mode))
           continue;
@@ -144,7 +158,7 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
         continue;
 
       Node2DPtr neighbor;
-      double tmp_g_score = step.norm() + cur_node->g_score;
+      double tmp_g_score = (soft ? edgeCost(cur_pos,nbr_pos) : step.norm()) + cur_node->g_score;
       auto node_iter = open_set_map_.find(nbr_idx);
       if (node_iter == open_set_map_.end()) {
         neighbor = path_node_pool_[use_node_num_];
@@ -227,7 +241,8 @@ double Astar2D::getEuclHeu(const Eigen::Vector2d& x1, const Eigen::Vector2d& x2)
 
 void Astar2D::backtrack(const Node2DPtr& end_node, const Eigen::Vector2d& end)
 {
-  path_nodes_.push_back(end);
+  if (!sdf_map_->softInflation() || (end-end_node->position).norm()>1e-6)
+    path_nodes_.push_back(end);
   path_nodes_.push_back(end_node->position);
   Node2DPtr cur_node = end_node;
   while (cur_node->parent != nullptr) {
@@ -263,11 +278,27 @@ double Astar2D::pathLength(const vector<Eigen::Vector2d>& path)
   return length;
 }
 
+double Astar2D::edgeCost(const Eigen::Vector2d& a, const Eigen::Vector2d& b) const
+{
+  return weightedSegment(a,b,sdf_map_->getResolution(),
+      [this](const Vector2d& p){return sdf_map_->getInflateOccupancy(p)==1;});
+}
+
+double Astar2D::planningCost(const vector<Vector2d>& path) const
+{
+  if (!sdf_map_->softInflation()) return pathLength(path);
+  double cost=0.;
+  for (size_t i=1;i<path.size();++i) cost+=edgeCost(path[i-1],path[i]);
+  return cost;
+}
+
 bool Astar2D::checkPointSafety(const Eigen::Vector2d& pos, int safety_mode)
 {
   // Outside map bounds is always unsafe
   if (!sdf_map_->isInMap(pos))
     return false;
+
+  if (sdf_map_->softInflation()) return sdf_map_->planningFree(pos);
 
   // EXTREME: allow any position inside the map (bypass occupancy checks)
   if (safety_mode == SAFETY_MODE::EXTREME)

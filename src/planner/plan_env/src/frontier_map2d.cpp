@@ -437,7 +437,7 @@ int FrontierMap2D::countConnectUnknownGrids(const Eigen::Vector2d& pos)
 
       // Skip cells not in unknown occupancy state or already visited
       if (sdf_map_->getOccupancy(nbr) != SDFMap2D::UNKNOWN || flag_visited.count(adr) ||
-          sdf_map_->getInflateOccupancy(nbr))
+          (!sdf_map_->softInflation() && sdf_map_->getInflateOccupancy(nbr)))
         continue;
 
       // Add unvisited unknown cell to connectivity analysis
@@ -552,7 +552,7 @@ void FrontierMap2D::getFrontierBoxes(vector<pair<Eigen::Vector2d, Eigen::Vector2
 
 bool FrontierMap2D::isSatisfyFrontier(const Eigen::Vector2i& idx)
 {
-  if (sdf_map_->getInflateOccupancy(idx))
+  if (!sdf_map_->softInflation() && sdf_map_->getInflateOccupancy(idx))
     return false;
   // if (sdf_map_->isInMap(idx) && knownFree(idx) && isNeighborUnknown(idx))
   if (sdf_map_->isInMap(idx) && knownUnknown(idx) && isNeighborFree(idx))

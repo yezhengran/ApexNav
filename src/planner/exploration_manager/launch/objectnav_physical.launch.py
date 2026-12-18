@@ -34,6 +34,7 @@ def generate_launch_description():
     height_arg = DeclareLaunchArgument('height_policy', default_value='legacy',
                                        choices=['legacy','floor20'])
     measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
+    soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     odom_age_arg = DeclareLaunchArgument('odom_max_age_ms', default_value='250', choices=['250','400'])
@@ -106,6 +107,7 @@ def generate_launch_description():
                 'map_ros/ground_free': ParameterValue(LaunchConfiguration('ground_free'), value_type=bool),
                 'map_ros/height_policy': LaunchConfiguration('height_policy'),
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
+                'navigation.soft_inflation': ParameterValue(LaunchConfiguration('soft_inflation'), value_type=bool),
                 'navigation.turn_replan': ParameterValue(LaunchConfiguration('turn_replan'), value_type=bool),
                 'map_ros/publish_occupancy_grid': True,
                 'map_ros/cx': LaunchConfiguration('cx_'),
@@ -199,6 +201,7 @@ def generate_launch_description():
         height_arg,
         measured_arg,
         reroute_arg,
+        soft_arg,
         map_size_x_arg,
         map_size_y_arg,
         odometry_topic_arg,

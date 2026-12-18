@@ -502,6 +502,7 @@ double ObjectMap2D::fusionConfidenceScore(
 
 bool ObjectMap2D::checkSafety(const Eigen::Vector2i& idx)
 {
+  if (sdf_map_->softInflation()) return sdf_map_->planningFree(idx);
   if (sdf_map_->getOccupancy(idx) == SDFMap2D::UNKNOWN ||
       sdf_map_->getOccupancy(idx) == SDFMap2D::OCCUPIED || sdf_map_->getInflateOccupancy(idx) == 1)
     return false;

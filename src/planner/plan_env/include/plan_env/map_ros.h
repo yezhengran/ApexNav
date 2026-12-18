@@ -213,6 +213,7 @@ private:
 
   bool ground_free_ = false, measured_approach_ = false;
   bool height20_ = false;
+  bool soft_inflation_ = false;
   GroundSupport ground_;
   std::map<int, MeasuredTarget> targets_;
   friend SDFMap2D;
