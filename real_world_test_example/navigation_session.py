@@ -133,6 +133,14 @@ class Children:
         self.output = output
         self.items = {}
         self.exits = {}
+        self.closing = False
+
+    def interrupt(self, *_):
+        # A sensor failure may already have started ROS shutdown when the
+        # host sends its own stop request. Finish bounded waits and exports.
+        if not self.closing:
+            self.closing = True
+            raise KeyboardInterrupt()
 
     def launch(self, name, command, **kwargs):
         log = (self.output/(name+'.log')).open('w')
@@ -209,7 +217,10 @@ def ros_run(args):
     bridges = ['camera-bridge'] if visual else ['camera-bridge','laser-bridge']
     with np.load(sensors/'frames/0000.npz', allow_pickle=False) as frame:
         k = frame['intrinsic'].reshape(3,3)
+    old = {}
     try:
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            old[sig] = signal.signal(sig,children.interrupt)
         children.launch('archive', module('map_archive','--run','--output',root/'maps','--seconds',870))
         if not visual:
             children.launch('laser-bridge', module('lidar_mapping_node','--run','--sensor-directory',sensors,'--seconds',865))
@@ -277,6 +288,7 @@ def ros_run(args):
     except (Exception, KeyboardInterrupt) as exc:
         error = f'{type(exc).__name__}: {exc}'
     finally:
+        children.closing = True
         # Stop the semantic producer, then CAN, before releasing any sensors.
         for name in ('objectnav','executor','planner','camera-bridge','laser-bridge','archive'):
             children.stop(name)
@@ -295,6 +307,7 @@ def ros_run(args):
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
             **tolerance_config(args.tolerance_profile,args.rgbd_only))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
+        for sig, handler in old.items(): signal.signal(sig,handler)
     print(json.dumps(report), flush=True)
     return 0 if error is None else 1
 
@@ -364,9 +377,8 @@ def host_run(args):
         cloud_review=True, budget_ledger=str(args.budget_ledger), shared_objectnav=True)
     (args.output/'source.json').write_text(json.dumps(source,ensure_ascii=False,indent=2)+'\n')
     old = {}
-    def interrupted(*_): raise KeyboardInterrupt()
     try:
-        for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,interrupted)
+        for sig in (signal.SIGINT,signal.SIGTERM): old[sig]=signal.signal(sig,children.interrupt)
         visual = args.localization_source == 'rgbd'
         children.launch('sensors',acquisition_command(args))
         wait_file(args.output/'sensors/frames/0000.npz',children,['sensors'],8)
@@ -408,6 +420,7 @@ def host_run(args):
     except (Exception, KeyboardInterrupt) as exc:
         error = f'{type(exc).__name__}: {exc}'
     finally:
+        children.closing = True
         # A docker CLI signal alone cannot stop its exec process. Ask the owned
         # in-container process group via a PID file if it has not exited yet.
         if 'ros' in children.items and children.items['ros'][0].poll() is None:
@@ -459,8 +472,6 @@ def main(argv=None):
         # Host cleanup addresses this one coordinator; it owns all child groups.
         (args.output/'ros').mkdir(exist_ok=True)
         (args.output/'ros/owner.json').write_text(json.dumps(dict(pid=os.getpid(),task_token=args.task_token)))
-        for sig in (signal.SIGINT,signal.SIGTERM):
-            signal.signal(sig,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         return ros_run(args)
     return host_run(args)
 

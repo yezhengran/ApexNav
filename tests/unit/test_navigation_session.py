@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import numpy as np
 
 from real_world_test_example import navigation_session as session
 from real_world_test_example.action_executor_node import arguments
@@ -107,3 +108,30 @@ class NavigationSessionTests(unittest.TestCase):
             children.stop('synthetic')
             self.assertEqual(children.exits['synthetic']['exit_code'],2)
             self.assertFalse(children.exits['synthetic']['forced'])
+
+    def test_duplicate_stop_during_cleanup_does_not_skip_map_export(self):
+        sig=session.signal.SIGINT
+        previous=session.signal.getsignal(sig)
+        for via_signal in (True,False):
+            with self.subTest(via_signal=via_signal),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                frames=root/'sensors/frames'
+                frames.mkdir(parents=True)
+                np.savez(frames/'0000.npz',intrinsic=np.eye(3))
+                args=session.arguments(['--rgbd-only','--output',tmp])
+                stopped=[]
+                def fail(*args,**kwargs):
+                    if via_signal:session.signal.getsignal(sig)(sig,None)
+                    raise RuntimeError('sensor stopped')
+                def stop(name):
+                    if name=='executor':session.signal.getsignal(sig)(sig,None)
+                    stopped.append(name)
+                with (patch.object(session.Children,'launch',side_effect=fail),
+                      patch.object(session.Children,'stop',side_effect=stop),
+                      redirect_stdout(io.StringIO())):
+                    self.assertEqual(session.ros_run(args),1)
+                self.assertLess(stopped.index('executor'),stopped.index('planner'))
+                self.assertEqual(stopped[-1],'archive')
+                self.assertIs(session.signal.getsignal(sig),previous)
+                report=json.loads((root/'ros/summary.json').read_text())
+                self.assertIn('KeyboardInterrupt' if via_signal else 'sensor stopped',report['error'])
