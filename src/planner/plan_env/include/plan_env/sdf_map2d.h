@@ -79,6 +79,7 @@ public:
   bool streamsOccupancy() const;
   bool usesLaserOccupancy() const;
   bool observationReady() const;
+  bool measuredTarget(int id, int64_t now, Eigen::Vector2d& target, bool for_stop) const;
 
   // Map property accessors
   void getRegion(Eigen::Vector2d& ori, Eigen::Vector2d& size);

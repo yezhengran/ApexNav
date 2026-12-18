@@ -11,10 +11,10 @@ namespace apexnav_planner {
 // diagonal transition. The live map already includes the platform inflation.
 template<class Index, class Free>
 bool approachClear(const Eigen::Vector2d& start, const std::vector<Eigen::Vector2d>& path,
-                   double resolution, Index index, Free free_cell)
+                   double resolution, Index index, Free free_cell, double min_length = .35)
 {
   if (path.size() < 2 || !start.allFinite() || !(resolution > 0.) ||
-      (path.front()-start).norm() > .10 || (path.back()-start).norm() < .35)
+      (path.front()-start).norm() > .10 || (path.back()-start).norm() < min_length)
     return false;
   Eigen::Vector2d a = start;
   Eigen::Vector2i prev = index(a);

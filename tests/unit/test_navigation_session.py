@@ -13,6 +13,20 @@ from real_world_test_example.probe_sensors import ProbeSensors
 
 
 class NavigationSessionTests(unittest.TestCase):
+    def test_ground_and_measured_approach_are_opt_in_and_keep_limits(self):
+        flags=['--ground-free','--measured-approach']
+        with patch.object(session.subprocess,'Popen') as launch, redirect_stdout(io.StringIO()) as out:
+            session.main(flags)
+        launch.assert_not_called()
+        preview=json.loads(out.getvalue())
+        self.assertEqual(preview['limits'],session.LIMITS)
+        for flag in flags:
+            key=flag[2:].replace('-','_')
+            self.assertFalse(getattr(session.arguments([]),key))
+            self.assertTrue(preview[key])
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                session.arguments([flag,'--localization-source','lidar'])
+
     def test_smoothing_only_defaults_to_continuous_navigation(self):
         self.assertEqual(session.arguments([]).navigation_style,'smooth')
         self.assertEqual(session.arguments(['--navigation-style','classic']).navigation_style,'classic')

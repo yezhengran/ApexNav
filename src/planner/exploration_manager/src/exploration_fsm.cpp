@@ -5,6 +5,7 @@
 #include <vis_utils/planning_visualization.h>
 #include <plan_env/review_rank.h>
 #include <exploration_manager/candidate_choice.h>
+#include <exploration_manager/physical_approach.h>
 
 using namespace std::chrono_literals;
 
@@ -22,6 +23,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.odom_max_age_ms", 250);
     node_->declare_parameter("navigation.visual_recovery", false);
     node_->declare_parameter("navigation.stabilize_approach", false);
+    node_->declare_parameter("navigation.measured_approach", false);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
     node_->declare_parameter("review.late_step", 350);
@@ -41,6 +43,10 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   node_->get_parameter("navigation.continuous", continuous_);
   if (continuous_ && !physical_review_) throw std::invalid_argument("Continuous mode is physical-only");
   stabilize_approach_ = continuous_ && node_->get_parameter("navigation.stabilize_approach").as_bool();
+  measured_approach_ = node_->get_parameter("navigation.measured_approach").as_bool();
+  if (measured_approach_ && !continuous_)
+    throw std::invalid_argument("Measured approach requires continuous physical navigation");
+  wait_since_ = {};
   approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
   continuous_scan_started_ = continuous_sample_pending_ = false;
@@ -537,6 +543,7 @@ void ExplorationFSM::continuousTick()
       continuous_plan_time_=now;
       fd_->start_pt_=fd_->odom_pos_; fd_->start_yaw_(0)=fd_->odom_yaw_;
       continuous_face_=false;
+      terminal_route_=approach_wait_=false;
       if (continuous_scan_yaw_ >= 2*M_PI-.02) { continuous_scan_yaw_=2*M_PI; continuous_scan_started_=false; continuous_scan_done_=true; }
       bool checkpoint=maybeReviewAutomatic();
       const bool prefer_target = node_->get_parameter("navigation.prefer_confirmed_target").as_bool();
@@ -563,10 +570,13 @@ void ExplorationFSM::continuousTick()
         if (continuous_route_.mode != 2) continuousMotion(2,"initial_panorama");
       } else if (!checkpoint) {
         fd_->final_result_=callActionPlanner();
+        if (!approach_wait_) wait_since_={};
         std_msgs::msg::Int32 result; result.data=fd_->final_result_; expl_state_pub_->publish(result);
         if (fd_->final_result_ != FINAL_RESULT::EXPLORE && fd_->final_result_ != FINAL_RESULT::SEARCH_OBJECT) {
           continuousHold("planner_finished"); transitState(FINISH,"continuous_result");
-        } else if (fd_->newest_action_ >= ACTION::INSPECT) checkpoint=true;
+        } else if (approach_wait_) continuousHold("waiting_for_measured_approach");
+        else if (terminal_route_) continuousMotion(continuous_face_ ? 3 : 1,"measured_approach");
+        else if (fd_->newest_action_ >= ACTION::INSPECT) checkpoint=true;
         else continuousMotion(continuous_face_ ? 3 : 1, active_view_.id ? "active_view" : "navigation");
       }
       if (checkpoint) {
@@ -687,6 +697,67 @@ void ExplorationFSM::FSMCallback()
   exec_timer_->reset();
 }
 
+// Called only after normal semantic selection. A fallback path may still
+// guide discovery, but neither its length nor its endpoint certifies arrival.
+int ExplorationFSM::planMeasuredApproach(const Vector2d& base, double yaw)
+{
+  const auto& ed=expl_manager_->ed_;
+  const auto& map=expl_manager_->sdf_map_;
+  const int id=ed->selected_object_id_;
+  const auto now=node_->get_clock()->now().nanoseconds();
+  const auto wait=[&]() {
+    approach_.reset();
+    approach_wait_=true;
+    const auto t=std::chrono::steady_clock::now();
+    if (!wait_since_.time_since_epoch().count()) wait_since_=t;
+    if (t-wait_since_ >= 8s) {
+      RCLCPP_WARN(node_->get_logger(),"No fresh target or reachable stand-off for id=%d",id+1);
+      return FINAL_RESULT::STUCKING;
+    }
+    return FINAL_RESULT::SEARCH_OBJECT;
+  };
+  if (id>=0 && expl_manager_->object_map2d_->reviewState(id)==ObjectMap2D::REJECTED)
+    return wait();
+  Vector2d target;
+  const bool fresh=id>=0 && map->measuredTarget(id,now,target,true);
+  const bool tracked=fresh || (id>=0 && map->measuredTarget(id,now,target,false));
+  if (!tracked || (target-base).norm()>2.6) {
+    if (ed->next_best_path_.size()<2 || (ed->next_best_path_.back()-base).norm()<.20)
+      return wait();
+    fd_->newest_action_=ACTION::MOVE_FORWARD;
+    return FINAL_RESULT::SEARCH_OBJECT;
+  }
+  const physical_approach::Range range(base,yaw,target);
+  const auto free=[&](const Eigen::Vector2i& c) {
+    return map->getOccupancy(c)==SDFMap2D::FREE && map->getInflateOccupancy(c)==0;
+  };
+  Eigen::Vector2i here;
+  map->posToIndex(base,here);
+  if (!free(here)) return wait();
+  if (fresh && range.arrived()) {
+    if (maybeReviewStop()) return FINAL_RESULT::SEARCH_OBJECT;
+    RCLCPP_INFO(node_->get_logger(),"Measured arrival id=%d front_gap=%.3f heading_error=%.3f",
+        id+1,range.gap,range.error);
+    return FINAL_RESULT::REACH_OBJECT;
+  }
+  if (range.distance < physical_approach::front_offset+.40) return wait();
+  if (range.distance <= physical_approach::radius+.06) {
+    if (range.error<=.04) return wait();
+    continuous_face_=true;
+    continuous_heading_=range.bearing;
+  } else {
+    Vector2d origin,size;
+    map->getRegion(origin,size);
+    auto path=physical_approach::route(base,target,origin,map->getResolution(),free);
+    if (path.empty()) return wait();
+    ed->next_pos_=path.back();
+    ed->next_best_path_=std::move(path);
+  }
+  terminal_route_=true;
+  fd_->newest_action_=ACTION::MOVE_FORWARD;
+  return FINAL_RESULT::SEARCH_OBJECT;
+}
+
 /**
  * @brief Plan the next action based on current state and environment
  * @return Final result indicating the planned action type and exploration state
@@ -728,7 +799,7 @@ int ExplorationFSM::callActionPlanner()
   }
 
   // Reach the object - check if close enough to target object
-  if (fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT &&
+  if (!measured_approach_ && fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT &&
       (current_pos - expl_manager_->ed_->next_pos_).norm() < reach_distance) {
     if (maybeReviewStop()) return FINAL_RESULT::SEARCH_OBJECT;
     RCLCPP_ERROR(node_->get_logger(), "Reach the object successfully!!!");
@@ -867,6 +938,10 @@ int ExplorationFSM::callActionPlanner()
   else
     final_res = FINAL_RESULT::SEARCH_OBJECT;
 
+  if (measured_approach_ && final_res == FINAL_RESULT::SEARCH_OBJECT) {
+    if (review_enabled_ && maybeReviewSelected(expl_res)) return FINAL_RESULT::SEARCH_OBJECT;
+    return planMeasuredApproach(current_pos,current_yaw);
+  }
   if (final_res == FINAL_RESULT::NO_FRONTIER || expl_manager_->ed_->next_best_path_.empty()) {
     RCLCPP_WARN(node_->get_logger(), "No (passable) frontier");
     return final_res;

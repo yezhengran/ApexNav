@@ -146,6 +146,9 @@ private:
   bool physical_review_ = false;
   bool continuous_ = false, continuous_scan_started_ = false;
   bool stabilize_approach_ = false;
+  bool measured_approach_ = false, terminal_route_ = false, approach_wait_ = false;
+  std::chrono::steady_clock::time_point wait_since_{};
+  int planMeasuredApproach(const Vector2d& base, double yaw);
   ApproachStability approach_;
   bool approachStillClear(const vector<Vector2d>& path) const;
   bool confirmedTarget(int id) const;

@@ -30,6 +30,8 @@ def generate_launch_description():
         choices=['laser_front150', 'rgbd', 'depth'])
     inflation_arg = DeclareLaunchArgument('planning_inflation', default_value='0.35')
     clearing_arg = DeclareLaunchArgument('dynamic_depth', default_value='false', choices=['true','false'])
+    ground_arg = DeclareLaunchArgument('ground_free', default_value='false', choices=['true','false'])
+    measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     odom_age_arg = DeclareLaunchArgument('odom_max_age_ms', default_value='250', choices=['250','400'])
     visual_recovery_arg = DeclareLaunchArgument('visual_recovery', default_value='false', choices=['true','false'])
@@ -98,6 +100,8 @@ def generate_launch_description():
                 # Map ROS
                 'map_ros/occupancy_source': LaunchConfiguration('occupancy_source'),
                 'map_ros/dynamic_depth': ParameterValue(LaunchConfiguration('dynamic_depth'), value_type=bool),
+                'map_ros/ground_free': ParameterValue(LaunchConfiguration('ground_free'), value_type=bool),
+                'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
                 'map_ros/publish_occupancy_grid': True,
                 'map_ros/cx': LaunchConfiguration('cx_'),
                 'map_ros/cy': LaunchConfiguration('cy_'),
@@ -186,6 +190,8 @@ def generate_launch_description():
         confirmed_arg,
         inflation_arg,
         clearing_arg,
+        ground_arg,
+        measured_arg,
         map_size_x_arg,
         map_size_y_arg,
         odometry_topic_arg,

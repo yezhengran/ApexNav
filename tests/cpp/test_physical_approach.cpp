@@ -1,0 +1,56 @@
+#include <cassert>
+#include <plan_env/physical_evidence.h>
+#include <exploration_manager/physical_approach.h>
+
+using namespace apexnav_planner;
+using Eigen::Vector2d;
+using Eigen::Vector2i;
+struct Sample { double x,y,z; };
+
+int main() {
+  GroundSupport ground;
+  std::vector<Sample> floor{{.22,.22,-.04},{.22,.22,.02},{.37,.37,.04},
+      {.03,.03,.05},{.12,.12,NAN},{.06,.06,.25},{.06,.06,0.},
+      {.32,.32,0.},{.32,.32,-.15},{-.01,.2,0.}};
+  ground.update(floor,{0.,0.},.05,10,10,1.18);
+  assert(ground.visible==std::vector<int>({44,77}));
+  std::reverse(floor.begin(),floor.end());
+  ground.update(floor,{0.,0.},.05,10,10,1.18);
+  assert(ground.visible==std::vector<int>({44,77}));
+  floor.clear();
+  ground.update(floor,{0.,0.},.05,10,10,1.18);
+  assert(ground.visible.empty());
+
+  MeasuredTarget object;
+  Vector2d result;
+  std::vector<Sample> mask(30,{1.7,0.,.62});
+  mask.insert(mask.end(),10,{.05,0.,.3}); // close outliers
+  object.observe(mask,1000000000);
+  object.observe(mask,1000000000);
+  assert(!object.estimate(1100000000,result,true));
+  object.observe(mask,1300000000);
+  assert(object.estimate(1600000000,result,true));
+  assert(result.isApprox(Vector2d(1.7,0.)));
+  assert(!object.estimate(3400000000,result,true));
+  assert(object.estimate(3400000000,result,false));
+  assert(!object.estimate(17000000000LL,result,false));
+  object.observe(std::vector<Sample>(30,{.72,0.,.3}),1700000000);
+  assert(!object.estimate(1800000000,result,true));
+
+  using namespace physical_approach;
+  const Vector2d start(.025,.025), origin(-2.,-2.), goal(1.825,.025);
+  assert(!Range(start,0.,goal).arrived()); // even if the legacy endpoint equals start
+  assert(!Range(start,.4,start+Vector2d(radius,0.)).arrived());
+  assert(!Range(start,0.,start+Vector2d(.5,0.)).arrived());
+  assert(Range(start,2.*M_PI,start+Vector2d(radius,0.)).arrived());
+  auto index=[&](const Vector2d& p)->Vector2i{return ((p-origin)/.05).array().floor().cast<int>();};
+  auto clear=[](Vector2i c){return c.x()!=50 || c.y()>47;};
+  const auto path=route(start,goal,origin,.05,clear);
+  assert(path.size()>2 && approachClear(start,path,.05,index,clear));
+  assert(!approachClear(start,{start,path.back()},.05,index,clear));
+  const auto d=goal-path.back();
+  assert(Range(path.back(),std::atan2(d.y(),d.x()),goal).arrived());
+  assert(route(start,goal,origin,.05,[](Vector2i c){return c.x()!=50;}).empty());
+  assert(route(start,goal,origin,.05,[](Vector2i c){return c.x()==c.y();}).empty());
+  assert(route(start,goal,origin,.05,[](Vector2i){return false;}).empty());
+}

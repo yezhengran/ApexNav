@@ -116,6 +116,13 @@ void MapROS::init()
   if (!node_->has_parameter("map_ros/dynamic_depth"))
     node_->declare_parameter("map_ros/dynamic_depth", false);
   dynamic_depth_ = rgbd_occupancy_ && is_real_world && node_->get_parameter("map_ros/dynamic_depth").as_bool();
+  if (!node_->has_parameter("map_ros/ground_free"))
+    node_->declare_parameter("map_ros/ground_free", false);
+  ground_free_ = node_->get_parameter("map_ros/ground_free").as_bool();
+  measured_approach_ = node_->has_parameter("navigation.measured_approach") &&
+      node_->get_parameter("navigation.measured_approach").as_bool();
+  if ((ground_free_ || measured_approach_) && !dynamic_depth_)
+    throw std::invalid_argument("Ground support and measured approach require physical dynamic RGB-D");
   if (streamsOccupancy() && !is_real_world)
     throw std::invalid_argument("Streaming occupancy is a physical-only profile");
   if (rgbd_occupancy_ && (skip_pixel_ < 1 || depth_filter_margin_ < 0 ||
@@ -455,6 +462,13 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
                          msg->episode_token ? &source_cluster_ids : nullptr);
   if (msg->episode_token) {
     for (size_t i = 0; i < source_cluster_ids.size(); ++i) {
+      if (measured_approach_ && source_cluster_ids[i]>=0 && msg->label_indices[i]==0 &&
+          msg->header.frame_id=="world") {
+        PointCloud3D samples;
+        pcl::fromROSMsg(msg->point_clouds[i], samples);
+        targets_[source_cluster_ids[i]].observe(samples.points,
+            rclcpp::Time(msg->header.stamp).nanoseconds());
+      }
       vector<double> info;
       if (map_->object_map2d_->reviewInfo(source_cluster_ids[i], info)) {
         association.candidate_ids[i] = source_cluster_ids[i] + 1;
@@ -570,10 +584,16 @@ void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img
       !std::isfinite(norm2) || std::abs(norm2-1) > 1e-4) return;
   if (!projectDepth(img, pose) || !proj_points_cnt_) {
     for (auto& entry : depth_evidence_) entry.second.clear_count = 0;
+    if (ground_free_) ground_ = GroundSupport{};
     return;
   }
+  if (ground_free_) {
+    const auto& mp = *map_->mp_;
+    ground_.update(depth_cloud_->points, mp.map_origin_, mp.resolution_,
+                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_);
+  }
   filterPointCloudToXY(stamp);
-  if (filtered_depth_cloud2d_->empty() && cleared_cells_.empty()) return;
+  if (filtered_depth_cloud2d_->empty() && cleared_cells_.empty() && ground_.visible.empty()) return;
   map_->inputDepthCloud2D(filtered_depth_cloud2d_, camera_pos_, rgbd_free_grids_[stamp]);
   // Cover the 30 s inference deadline at the camera bridge's 10 Hz maximum.
   while (rgbd_free_grids_.size() > 320) rgbd_free_grids_.erase(rgbd_free_grids_.begin());

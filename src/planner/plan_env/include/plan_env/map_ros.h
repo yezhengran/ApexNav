@@ -4,6 +4,7 @@
 // ROS2 core and message handling
 #include <map>
 #include <unordered_set>
+#include <plan_env/physical_evidence.h>
 #include <rclcpp/rclcpp.hpp>
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -210,6 +211,9 @@ private:
   double itm_score_;               ///< Current image-text matching score
   rclcpp::Time map_start_time_;       ///< Timestamp of mapping system initialization
 
+  bool ground_free_ = false, measured_approach_ = false;
+  GroundSupport ground_;
+  std::map<int, MeasuredTarget> targets_;
   friend SDFMap2D;
 };
 

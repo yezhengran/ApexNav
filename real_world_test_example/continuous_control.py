@@ -177,7 +177,8 @@ class Follower:
                 or not 0 <= wall_ns-route['stamp_ns'] <= 750_000_000
                 or route['id'] < self.route_id or route['mode'] not in (0, 1, 2, 3)):
             raise StopProbe('Stale, regressed or wrong-task route')
-        signature = (route['mode'], tuple(map(tuple, route['points'])), route['heading'], route['rotation'])
+        terminal = route.get('reason') == 'measured_approach'
+        signature = (route['mode'], tuple(map(tuple, route['points'])), route['heading'], route['rotation'], terminal)
         if not all(math.isfinite(x) for x in [route['heading'], route['rotation'], *[v for p in route['points'] for v in p]]):
             raise StopProbe('Nonfinite route')
         if route['id'] == self.route_id and signature != self.route_signature:
@@ -198,14 +199,19 @@ class Follower:
             raise StopProbe('Semantic transport heartbeat expired')
         v = 0.
         if mode == 1:
-            target = lookahead(route['points'], pose['xy_m'], extend=self.smooth_tracking)
+            target = lookahead(route['points'], pose['xy_m'], distance=.40 if terminal else .30,
+                               extend=self.smooth_tracking and not terminal)
             self.tracking_point = target
             remaining = math.dist(pose['xy_m'], route['points'][-1])
             heading = math.atan2(target[1]-pose['xy_m'][1], target[0]-pose['xy_m'][0])
             error = self.heading_error(mode, route['points'][-1], heading, pose['yaw_rad'])
-            self.reached = remaining < .08
-            if abs(error) < .5 and not self.reached:
+            self.reached = remaining < (.03 if terminal else .08)
+            if abs(error) < (.30 if terminal else .5) and not self.reached:
                 v = min(.03, max(.008, remaining*.2))*max(0., math.cos(error))
+                if terminal:
+                    # Reduce forward travel while the offset axle swings the
+                    # rear of the platform outwards during a turn.
+                    v *= min(1., (.30-abs(error))/.18)
         elif mode == 2:
             self.reset_turn()
             error = self.scan_target-pose['yaw_rad']

@@ -231,12 +231,19 @@ void SDFMap2D::inputObjectCloud2D(
   }
 }
 
+bool SDFMap2D::measuredTarget(int id, int64_t now, Eigen::Vector2d& target, bool for_stop) const
+{
+  const auto& tracks = map_ros_->targets_;
+  const auto it = tracks.find(id);
+  return it!=tracks.end() && it->second.estimate(now,target,for_stop);
+}
+
 void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& points,
     const Eigen::Vector3d& camera_pos, vector<Eigen::Vector2i>& free_grids)
 {
   free_grids.clear();
   int point_num = points->points.size();
-  if (point_num == 0 && map_ros_->cleared_cells_.empty())
+  if (point_num == 0 && map_ros_->cleared_cells_.empty() && map_ros_->ground_.visible.empty())
     return;
     
   // Initialize raycast tracking and clear occupancy updates
@@ -378,6 +385,20 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
         }
       }
     }
+  }
+
+  // Direct ground observations only fill unknown cells. In particular, they
+  // cannot clear an old hit, a virtual drop, or a simultaneous obstacle.
+  for (const int adr : map_ros_->ground_.visible) {
+    if (md_->virtual_ground_buffer_[adr] || md_->count_hit_[adr] || flag_occ.count(adr) ||
+        flag_free.count(adr) || map_ros_->cleared_cells_.count(adr)) continue;
+    const auto cell = addressToIdx(adr);
+    if (getOccupancy(cell) == OCCUPIED) continue;
+    indexToPos(cell, tmp);
+    update_mind=update_mind.cwiseMin(tmp);
+    update_maxd=update_maxd.cwiseMax(tmp);
+    free_grids.push_back(cell);
+    if (getOccupancy(cell)==UNKNOWN) setCacheOccupancy(adr,0);
   }
 
   // Revisit only previously occupied, explicitly observed surfaces. Missing

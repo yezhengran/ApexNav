@@ -127,6 +127,34 @@ class ContinuousControlTests(unittest.TestCase):
             self.assertEqual(lookahead(points,xy,extend=True),lookahead(points,xy))
         with self.assertRaises(StopProbe): lookahead(straight,(0.,.26),extend=True)
 
+    def test_measured_route_limits_lookahead_and_tracks_precise_final_segment(self):
+        for length,follow in [(1.,.40),(.06,.06),(.02,.02)]:
+            p=pose()
+            f=Follower(42,p,100.,smooth_tracking=True)
+            ns=100020000000
+            r=dict(route(),points=[(0.,0.),(length,0.)],reason='measured_approach',stamp_ns=ns)
+            p.update(sequence=2,receive_monotonic_s=100.02)
+            cmd=f.command(r,p,100.02,ns,ns)
+            self.assertAlmostEqual(f.tracking_point[0],follow)
+            self.assertEqual(f.reached,length<.03)
+            self.assertEqual(cmd[0]>0,length>=.03)
+
+    def test_measured_route_slows_forward_motion_into_turns(self):
+        def forward(angle):
+            p=pose()
+            f=Follower(42,p,100.,smooth_tracking=True)
+            r=dict(route(),points=[(0.,0.),(1.,math.tan(angle))],reason='measured_approach')
+            for i in range(1,46):
+                now=100.+.02*i
+                ns=int(now*1e9)
+                r['stamp_ns']=ns
+                p.update(sequence=i+1,receive_monotonic_s=now)
+                cmd=f.command(r,p,now,ns,ns)
+                f.accept_command(cmd,now)
+            return cmd[0]
+        self.assertEqual(forward(.31),0)
+        self.assertTrue(0<forward(.21)<forward(.09)<=30)
+
     def test_smooth_path_limits_small_corrections_without_changing_pivots_or_hold(self):
         def step(smooth,mode,angle):
             p = pose()

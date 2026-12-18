@@ -22,6 +22,68 @@ from real_world_test_example.map_archive import grid_from_message
 
 
 class RgbdMappingROS(unittest.TestCase):
+    def test_floor_only_frames_fill_seen_cells_but_leave_depth_hole_unknown(self):
+        with tempfile.TemporaryFile(mode='w+') as log:
+            child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
+                'measured_approach:=true','stabilize_approach:=true',
+                'fx_:=128.0','fy_:=128.0','cx_:=64.0','cy_:=64.0'],
+                stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            rclpy.init()
+            node = rclpy.create_node('test_floor_observations')
+            try:
+                depth=node.create_publisher(Image,'/real_world/normalized_depth',10)
+                pose=node.create_publisher(Odometry,'/real_world/sensor_pose',10)
+                grids=[]
+                heartbeats=[]
+                node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',heartbeats.append,10)
+                node.create_subscription(OccupancyGrid,'/grid_map/occupancy_grid',
+                    lambda m: grids.append(grid_from_message(m)),
+                    QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                def spin(seconds):
+                    end=time.monotonic()+seconds
+                    while time.monotonic()<end: rclpy.spin_once(node,timeout_sec=.02)
+                end=time.monotonic()+15
+                # The planner advertises subscriptions before it starts spinning.
+                # An exposure sent during initialisation can expire in the queue.
+                while not heartbeats or not depth.get_subscription_count() or not pose.get_subscription_count():
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(),end)
+                    spin(.1)
+                frame=np.zeros((128,128),np.uint16)
+                frame[44,101]=round(.76/4.99*65535)
+                img=CvBridge().cv2_to_imgmsg(frame,'16UC1')
+                img.header=Header(frame_id='camera_color_optical_frame',stamp=node.get_clock().now().to_msg())
+                od=Odometry(header=Header(frame_id='world',stamp=img.header.stamp),
+                            child_frame_id=img.header.frame_id)
+                od.pose.pose.position.z=.76
+                od.pose.pose.orientation.x=1.  # Optical axis points down.
+                od.pose.pose.orientation.w=0.
+                pose.publish(od)
+                depth.publish(img)
+                end=time.monotonic()+3
+                while not grids:
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(),end)
+                    spin(.05)
+                g=grids[-1]
+                def state(x):
+                    i,j=np.floor(([x,.12]-g['origin_xy_m'])/g['resolution_m']).astype(int)
+                    return g['grid'][j,i]
+                self.assertEqual(state(.22),0)
+                self.assertEqual(state(.12),-1)
+                self.assertEqual(state(-.22),-1)
+                self.assertEqual(state(.62),-1)
+            finally:
+                node.destroy_node()
+                rclpy.shutdown()
+                if child.poll() is None:
+                    os.killpg(child.pid,signal.SIGINT)
+                    try: child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(child.pid,signal.SIGKILL)
+                        child.wait()
+
     def test_visual_deadline_preserves_separate_occupancy_gate(self):
         # No map, trigger or executor. A valid pose should get as far as the map check.
         with tempfile.TemporaryFile(mode='w+') as log:

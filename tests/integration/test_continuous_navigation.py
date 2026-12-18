@@ -16,7 +16,7 @@ import rclpy
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, Point
 from nav_msgs.msg import Odometry, OccupancyGrid
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import Image, LaserScan
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
 from std_msgs.msg import Header, Bool, Int32, String, Empty
 from visualization_msgs.msg import Marker
@@ -100,10 +100,15 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_stable_approach_keeps_revision_and_clears_it_on_pause(self):
         self.shared_planner(visible=True, stable=True)
 
-    def shared_planner(self, visible=False, stable=False):
+    def test_measured_approach_needs_fresh_masks_at_the_standoff(self):
+        self.shared_planner(visible=True,stable=True,measured=True)
+
+    def shared_planner(self, visible=False, stable=False, measured=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
+                *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
+                   'measured_approach:=true'] if measured else []),
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
                 stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             rclpy.init();node=rclpy.create_node('continuous_fsm_test')
@@ -127,6 +132,11 @@ class ContinuousNavigationROS(unittest.TestCase):
                 node.create_subscription(Int32,PREFIX+'plan_action',actions.append,10)
                 node.create_subscription(Marker,'/robot',markers.append,10)
                 state=dict(x=0.,yaw=0.,publish=True)
+                if measured:
+                    depth_pub=node.create_publisher(Image,'/real_world/normalized_depth',10)
+                    camera_pub=node.create_publisher(Odometry,'/real_world/sensor_pose',10)
+                    results=[]
+                    node.create_subscription(Int32,'/ros/expl_state',lambda m: results.append(m.data),10)
                 def publish():
                     if not state['publish']:return
                     stamp=node.get_clock().now().to_msg()
@@ -134,6 +144,19 @@ class ContinuousNavigationROS(unittest.TestCase):
                     odom.pose.pose.position.x=state['x'];q=odom.pose.pose.orientation
                     q.z=math.sin(state['yaw']/2);q.w=math.cos(state['yaw']/2)
                     odom_pub.publish(odom)
+                    if measured:
+                        cam=copy.deepcopy(odom)
+                        cam.child_frame_id='camera_color_optical_frame'
+                        cam.pose.pose.position.z=.76
+                        cam.pose.pose.position.x-=.12
+                        q=cam.pose.pose.orientation
+                        q.x,q.y,q.z,q.w=-.5,.5,-.5,.5
+                        d=round((1.5-cam.pose.pose.position.x)/4.99*65535)
+                        img=CvBridge().cv2_to_imgmsg(np.full((128,128),d,np.uint16),'16UC1')
+                        img.header=Header(stamp=stamp,frame_id=cam.child_frame_id)
+                        camera_pub.publish(cam)
+                        depth_pub.publish(img)
+                        return
                     laser=copy.deepcopy(odom);laser.child_frame_id='laser_front';laser.pose.pose.position.z=.25
                     scan=LaserScan(header=Header(stamp=stamp,frame_id='laser_front'),
                         angle_min=-340*2*math.pi/1024,angle_increment=2*math.pi/1024,
@@ -188,6 +211,26 @@ class ContinuousNavigationROS(unittest.TestCase):
                     self.assertEqual(routes[-1].mode,1,[(r.mode,r.reason) for r in routes[-5:]])
                     self.assertGreater(len(routes[-1].points),1)
                     self.assertGreater(routes[-1].points[-1].x,.4)
+                    if measured:
+                        self.assertEqual(routes[-1].reason,'measured_approach')
+                        self.assertAlmostEqual(routes[-1].points[-1].x,.8,delta=.075)
+                        state['x']=.78
+                        spin(.9)
+                        self.assertNotIn(4,results)
+                        self.assertEqual(routes[-1].reason,'waiting_for_measured_approach')
+                        for i in (2,3):
+                            stamp=node.get_clock().now().to_msg()
+                            f.observation_id=f.detections.observation_id=i
+                            for part in (f.depth,f.camera_pose,f.robot_pose,f.detections,f.detections.point_clouds[0]):
+                                part.header.stamp=stamp
+                            f.robot_pose.pose.pose.position.x=state['x']
+                            f.camera_pose.pose.pose.position.x=state['x']-.12
+                            apply()
+                            spin(.15)
+                        spin(.8)
+                        self.assertEqual(results[-1],4)
+                        self.assertEqual(routes[-1].mode,0)
+                        return
                     if stable:
                         spin(2.)
                         paths = [r for r in routes if r.mode == 1]

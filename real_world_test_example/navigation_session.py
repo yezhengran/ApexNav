@@ -41,6 +41,8 @@ def planning_radius(mask, args):
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--execute', action='store_true')
+    p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
+    p.add_argument('--measured-approach', action='store_true', help='Plan and verify a 50 cm front-to-object gap')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
     p.add_argument('--visual-recovery', action=argparse.BooleanOptionalAction, default=None,
                    help='Bounded zero-speed recovery for adaptive direct RGB-D navigation')
@@ -96,6 +98,8 @@ def arguments(argv=None):
         p.error('ROS child needs explicit execution and shared positive token')
     args.odom_max_age_ms = odometry_age_ms(args.localization_source, args.scene_policy == 'adaptive')
     direct = args.odom_max_age_ms == 400 and args.navigation_style == 'smooth'
+    if (args.ground_free or args.measured_approach) and not direct:
+        p.error('Floor mapping and measured approach require smooth adaptive direct RGB-D')
     if args.visual_recovery is None:
         args.visual_recovery = direct
     if args.rgbd_interval_ms is None:
@@ -203,6 +207,8 @@ def ros_run(args):
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
             *(['visual_recovery:=true'] if args.visual_recovery else []),
             *(['dynamic_depth:=true'] if depth_clearing else []),
+            *(['ground_free:=true'] if args.ground_free else []),
+            *(['measured_approach:=true'] if args.measured_approach else []),
             *([f'odom_max_age_ms:={args.odom_max_age_ms}'] if visual and adaptive else []),
             f'stabilize_approach:={str(args.navigation_style == "smooth").lower()}',
             f'occupancy_source:={args.occupancy_source}',
@@ -210,6 +216,8 @@ def ros_run(args):
         task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
             *recovery,
             *(['--require-dynamic-depth'] if depth_clearing else []),
+            *(['--require-ground-free'] if args.ground_free else []),
+            *(['--require-measured-approach'] if args.measured_approach else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
             *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
             '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
@@ -239,6 +247,7 @@ def ros_run(args):
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
+            ground_free=args.ground_free, measured_approach=args.measured_approach,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
             **tolerance_config(args.tolerance_profile))
@@ -268,6 +277,9 @@ def host_run(args):
         ROOT/'src/planner/exploration_manager/src/exploration_fsm.cpp',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/exploration_fsm.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/approach_stability.h',
+        ROOT/'src/planner/exploration_manager/include/exploration_manager/physical_approach.h',
+        ROOT/'src/planner/plan_env/include/plan_env/physical_evidence.h',
+        ROOT/'src/planner/plan_env/include/plan_env/sdf_map2d.h',
         ROOT/'src/planner/plan_env/src/map_ros.cpp',
         ROOT/'src/planner/plan_env/src/sdf_map2d.cpp',
         ROOT/'src/planner/plan_env/msg/ContinuousRoute.msg',
@@ -285,9 +297,13 @@ def host_run(args):
             raise RuntimeError('Use the visual odometry 400 ms overlay before starting sensors')
         if args.visual_recovery and 'navigation.visual_recovery' not in launch.read_text():
             raise RuntimeError('Use the visual recovery overlay before starting sensors')
+        if ((args.ground_free and 'map_ros/ground_free' not in launch.read_text()) or
+                (args.measured_approach and 'navigation.measured_approach' not in launch.read_text())):
+            raise RuntimeError('Use a matching floor mapping / measured approach overlay before starting sensors')
         files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
+        ground_free=args.ground_free, measured_approach=args.measured_approach,
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
@@ -318,6 +334,8 @@ def host_run(args):
                     or read_json(args.output/'sensors/laser-scan.json')['state'] != 'scanning'):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
+            *(['--ground-free'] if args.ground_free else []),
+            *(['--measured-approach'] if args.measured_approach else []),
             '--visual-recovery' if args.visual_recovery else '--no-visual-recovery',
             *(['--robust-visual'] if args.robust_visual else []),
             '--rgbd-interval-ms',str(args.rgbd_interval_ms),
@@ -383,6 +401,7 @@ def main(argv=None):
             **tolerance_config(args.tolerance_profile),
             workflow='shared ObjectNav FSM, front150 collision checks, RGB-D target perception',
             localization_source=args.localization_source,scene_policy=args.scene_policy,
+            ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist, collision_source='lidar-plane',
