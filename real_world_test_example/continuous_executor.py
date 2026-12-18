@@ -57,6 +57,20 @@ class VisualRecovery:
         return 'visual_timeout'
 
 
+def post_stop_sample(pose, zero_since, now):
+    """Only an exposure after the first zero TX can witness the new pause."""
+    stamp = pose['exposure_monotonic_s']
+    if not math.isfinite(stamp) or stamp > now:
+        raise StopProbe('Invalid stop exposure timestamp')
+    return (stamp >= zero_since and now-stamp <= ADAPTIVE_VISUAL_AGE_MS / 1000
+            and not pose.get('selection_hold'))
+
+
+def quiet_interval(feedback, anchor, pose, since):
+    start = max(since, anchor['exposure_monotonic_s'], feedback.last_motion_stamp or since)
+    return min(feedback.latest[0x221][1], pose['exposure_monotonic_s'])-start >= .5
+
+
 class SettlingHold:
     """Latch zero after a failed pause check, even if a new path arrives."""
     def __init__(self):
@@ -64,17 +78,22 @@ class SettlingHold:
         self.anchor = None
         self.count = 0
 
-    def required(self, now, zero_since, feedback, pose):
+    def required(self, now, zero_since, feedback, pose, *, waiting=False):
         last = feedback.last_motion_stamp
         if self.started is None:
             if (zero_since is None or now-zero_since < .5 or last is None
                     or last < zero_since or now-last >= .5):
                 return False
             self.started = now
-            self.anchor = dict(pose)
             self.count += 1
         if now-self.started >= 2.:
             raise StopProbe('Chassis did not settle within the zero-only hold')
+        # Latch immediately, even on sensor backlog. Do not restart the
+        # deadline when the first usable camera/laser pair eventually arrives.
+        if waiting or not post_stop_sample(pose, zero_since, now):
+            return True
+        if self.anchor is None:
+            self.anchor = dict(pose)
         delta = relative_motion(self.anchor, pose)
         if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
             raise StopProbe('Environmental motion during zero-only hold')
@@ -83,10 +102,11 @@ class SettlingHold:
     def confirmed(self, feedback, pose, now):
         # Require a full quiet interval in actual feedback timestamps. The
         # caller still sends zero on this tick, then rechecks the next route.
-        since = max(self.started, feedback.last_motion_stamp)
-        if min(feedback.latest[0x221][1], pose['exposure_monotonic_s'])-since < .5:
+        if self.anchor is None or not quiet_interval(feedback, self.anchor, pose, self.started):
             return False
         feedback.check(now, stationary=True, commanded=True)
+        if not post_stop_sample(pose, self.started, now):
+            return False
         self.started = self.anchor = None
         return True
 
@@ -121,7 +141,8 @@ def run_stream(node, args, io, sensors, cancelled):
         alternative_turns=args.motion_profile == 'navigation', smooth_tracking=args.smooth_tracking)
     watchdog = CommandWatchdog(io)
     watchdog.start()
-    zero_since = time.monotonic(); zero_pose = sensors.pose(); published = 0.
+    zero_since = zero_pose = None
+    published = 0.
     blocked_since = clear_since = None
     last_block = None
     last_block_reason = None
@@ -149,7 +170,8 @@ def run_stream(node, args, io, sensors, cancelled):
                     pose_wait.hold(exc, tick)
                     waiting_for_pose = True
                     command = (0, 0)
-                zero_only = settling is not None and settling.required(tick, zero_since, io.feedback, pose)
+                zero_only = settling is not None and settling.required(
+                    time.monotonic(), zero_since, io.feedback, pose, waiting=waiting_for_pose)
                 recovering = recovery is not None and recovery.hold(tick,pose,current_route,waiting_for_pose)
                 if zero_only or recovering:
                     command = (0, 0)
@@ -174,28 +196,33 @@ def run_stream(node, args, io, sensors, cancelled):
                         last_block_reason = last_block
                     if command != (0, 0): zero_since = None
                 follower.accept_command(command, tick)
-                if command == (0, 0) and zero_since is None:
-                    zero_since, zero_pose = tick, dict(pose)
                 if blocked_since is not None and tick-blocked_since > 10.:
                     raise StopProbe('No collision-free route after 10 s of replanning: '+str(last_block_reason))
                 io.feedback.turning = command[0] == 0 and command[1] != 0
                 if cancelled(): break
                 watchdog.send(*command)
+                if command == (0, 0) and zero_since is None:
+                    zero_since = watchdog.tick
+                    zero_pose = None if settling else dict(pose)
                 # Archive the exact accepted polyline once per revision.
                 if not waiting_for_pose and follower.route_id != logged_route:
                     routes.write(json.dumps(current_route)+'\n')
                     routes.flush()
                     logged_route = follower.route_id
                 stopped = False
-                if not waiting_for_pose and zero_since is not None and tick-zero_since >= .5:
-                    delta = relative_motion(zero_pose, pose)
-                    if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
-                        zero_since, zero_pose = tick, dict(pose)
-                    elif zero_only:
+                if not waiting_for_pose and zero_since is not None:
+                    if zero_only:
                         stopped = settling.confirmed(io.feedback, pose, time.monotonic())
-                    else:
-                        io.feedback.check(time.monotonic(), stationary=True, commanded=True)
-                        stopped = True
+                    elif not settling or post_stop_sample(pose, zero_since, time.monotonic()):
+                        if zero_pose is None:
+                            zero_pose = dict(pose)
+                        if tick-zero_since >= .5:
+                            delta = relative_motion(zero_pose, pose)
+                            if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
+                                zero_since, zero_pose = tick, None if settling else dict(pose)
+                            elif not settling or quiet_interval(io.feedback, zero_pose, pose, zero_since):
+                                io.feedback.check(time.monotonic(), stationary=True, commanded=True)
+                                stopped = True
                 if tick-published >= .1:
                     published = tick
                     recovery_reason = recovery.status(current_route,stopped,io.feedback,pose) if recovery else ''

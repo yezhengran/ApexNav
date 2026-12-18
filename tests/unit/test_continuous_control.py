@@ -6,7 +6,7 @@ import time
 import unittest
 
 from real_world_test_example.continuous_control import Follower, InferenceSlot, lookahead
-from real_world_test_example.continuous_executor import SettlingHold
+from real_world_test_example.continuous_executor import SettlingHold, post_stop_sample, quiet_interval
 from real_world_test_example.action_executor_node import Feedback
 from real_world_test_example.action_execution import StopProbe, CollisionBlocked
 from tests.unit.test_environment_pose import pose
@@ -67,6 +67,54 @@ class SettlingTests(unittest.TestCase):
         p = self.sample(11.2)
         with self.assertRaisesRegex(StopProbe, 'stale'):
             self.guard.confirmed(self.can, p, 11.6)
+
+    def test_pause_014_ignores_pre_zero_and_late_exposures(self):
+        g, can = self.guard, self.can
+        for t, exposure, angle in ((.51, -.213, 64.35), (.52, -.013, 65.70),
+                                   (.841, .387, 66.03), (.911, .687, 66.06)):
+            p = dict(self.sample(10+t, 35), exposure_monotonic_s=10+exposure,
+                     yaw_rad=math.radians(angle))
+            self.assertTrue(g.required(10+t, 10., can, p))
+            self.assertFalse(g.confirmed(can, p, 10+t))
+            if t < .911:
+                self.assertIsNone(g.anchor)
+        self.assertEqual(g.anchor, p)
+        self.sample(11.197, -35)
+        for t, ready in ((11.78, False), (11.89, True)):
+            current = dict(self.sample(t), yaw_rad=p['yaw_rad'])
+            self.assertTrue(g.required(t, 10., can, current))
+            self.assertEqual(g.confirmed(can, current, t), ready)
+
+    def test_no_anchor_during_backlog_does_not_extend_hold(self):
+        g, can = self.guard, self.can
+        for t in (10.5, 11., 12.49):
+            p = self.sample(t, 35 if t == 10.5 else 0)
+            self.assertTrue(g.required(t, 10., can, p, waiting=True))
+            self.assertIsNone(g.anchor)
+            self.assertFalse(g.confirmed(can, p, t))
+        with self.assertRaisesRegex(StopProbe, 'did not settle'):
+            g.required(12.5, 10., can, self.sample(12.5))
+
+    def test_late_anchor_needs_its_own_quiet_window_and_detects_motion(self):
+        g, can = self.guard, self.can
+        p = self.sample(10.5, 35)
+        self.assertTrue(g.required(10.5, 10., can, p, waiting=True))
+        p = self.sample(11.2)
+        self.assertTrue(g.required(11.2, 10., can, p))
+        self.assertFalse(g.confirmed(can, p, 11.2))
+        self.assertFalse(quiet_interval(can, p, self.sample(11.55), 10.))
+        with self.assertRaisesRegex(StopProbe, 'Environmental motion'):
+            g.required(11.6, 10., can, dict(self.sample(11.6), xy_m=[.021, 0.]))
+
+    def test_pause_requires_valid_exposure_after_tx(self):
+        p = self.sample(10.1)
+        self.assertFalse(post_stop_sample(p, 10.01, 10.1))
+        self.assertFalse(post_stop_sample(dict(p, selection_hold=True), 9.9, 10.1))
+        self.assertFalse(post_stop_sample(p, 9.9, 10.41))
+        self.assertTrue(post_stop_sample(p, 9.9, 10.1))
+        for t in (float('nan'), float('inf'), 10.2):
+            with self.assertRaises(StopProbe):
+                post_stop_sample(dict(p, exposure_monotonic_s=t), 9.9, 10.1)
 
 
 class ContinuousControlTests(unittest.TestCase):
