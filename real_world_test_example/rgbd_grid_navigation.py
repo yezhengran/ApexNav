@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 
-from .action_execution import CollisionBlocked, ObservedFloor, StopProbe, validate_pose
+from .action_execution import CollisionBlocked, ObservedFloor, StopProbe, validate_pose, validate_grid_time
 from .environment_pose import EnvironmentReceiver
 from .map_archive import grid_from_message
 from .sensor_geometry import CameraMount
@@ -82,8 +82,8 @@ class GridSensors(ObservedFloor):
     def check(self,pose,command):
         validate_pose(pose,time.monotonic())
         grid=self.grid()
-        if not 0<=time.time()-grid['stamp_ns']*1e-9<=.4:
-            raise StopProbe('RGB-D collision grid expired')
+        stamp=grid['stamp_ns']*1e-9
+        validate_grid_time(pose,stamp,time.time())
         data=grid['grid']
         for x,y in self.swept_cells(pose,command,.6):
             if not (-200<=x<200 and -200<=y<200):
@@ -91,6 +91,8 @@ class GridSensors(ObservedFloor):
             state=data[y+200,x+200]
             if state==100 or (state==-1 and (x,y) not in self.seed):
                 raise CollisionBlocked(f'RGB-D footprint blocked at ({x},{y}), occupancy={state}')
+        # The checked snapshot itself must remain fresh through rasterization.
+        validate_grid_time(pose,stamp,time.time())
 
     def checked_continuous_command(self,pose,command):
         if pose.get('selection_hold'): return (0,0)

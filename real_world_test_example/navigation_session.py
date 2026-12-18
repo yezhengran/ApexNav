@@ -120,6 +120,9 @@ def arguments(argv=None):
         args.visual_recovery = direct
     if args.rgbd_interval_ms is None:
         args.rgbd_interval_ms = 200 if direct else 100
+    # Leave time for pose pairing, grid publication and transport inside the
+    # unchanged 400 ms age bound. The host archive keeps its own interval.
+    args.map_interval_ms = 100 if args.rgbd_only and args.visual_recovery else args.rgbd_interval_ms
     if (args.visual_recovery or args.robust_visual or args.rgbd_interval_ms != 100) and not direct:
         p.error('Timed visual recovery and RGB-D sampling require smooth adaptive direct RGB-D')
     return args
@@ -211,7 +214,7 @@ def ros_run(args):
         if not visual:
             children.launch('laser-bridge', module('lidar_mapping_node','--run','--sensor-directory',sensors,'--seconds',865))
         children.launch('camera-bridge', module('sensor_node','--run',
-            *recovery, '--rgbd-interval-ms',args.rgbd_interval_ms,
+            *recovery, '--rgbd-interval-ms',args.map_interval_ms,
             *(['--dynamic-depth'] if depth_clearing else []),
             *(['--direct-visual'] if visual else ['--camera-only']),
             *(['--publish-map-depth'] if not visual and args.occupancy_source == 'rgbd' else []),
@@ -283,6 +286,7 @@ def ros_run(args):
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
+            map_interval_ms=args.map_interval_ms,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
@@ -348,6 +352,7 @@ def host_run(args):
         files.extend([lib,launch,ROOT/'src/planner/plan_env/include/plan_env/map_ros.h'])
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
+        map_interval_ms=args.map_interval_ms,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
@@ -442,6 +447,7 @@ def main(argv=None):
             workflow=('RGB-D occupancy, turn and replan, camera-only perception' if args.rgbd_only else
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
+            map_interval_ms=args.map_interval_ms,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,

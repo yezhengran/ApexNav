@@ -72,6 +72,25 @@ class PoseTimingError(StopProbe):
                          f'{self.diagnostics}')
 
 
+class GridTimingError(PoseTimingError):
+    """Only an expired, previously validated occupancy snapshot is recoverable."""
+    def __init__(self, pose, stamp, now):
+        super().__init__(pose, now-stamp, .4)
+        self.stamp = stamp
+        self.transient = (self.age_s > .4 and math.isfinite(self.age_s) and stamp > 0 and
+                          pose.get('scan_profile') == 'rgbd_grid' and pose.get('source') == 'rgbd' and
+                          pose.get('localization_mode') == 'rgbd_direct' and
+                          pose.get('adaptive_visual') is True and pose.get('visual_recovery') is True)
+        self.args = (f'RGB-D collision grid expired (age={self.age_s:.4f}s)',)
+
+
+def validate_grid_time(pose, stamp, now):
+    if not math.isfinite(stamp) or not math.isfinite(now) or stamp<=0 or stamp>now:
+        raise StopProbe('Invalid RGB-D grid timestamp')
+    if now-stamp>.4:
+        raise GridTimingError(pose,stamp,now)
+
+
 class PoseBacklogWait:
     """A bounded zero-motion wait, only for navigation-profile scheduling age."""
     def __init__(self): self.since = None

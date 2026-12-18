@@ -17,7 +17,7 @@ import threading
 import time
 
 from . import tracer_move_10cm as can
-from .action_execution import (ActionGuard, StopProbe, MOTION_TOLERANCES,
+from .action_execution import (ActionGuard, StopProbe, GridTimingError, MOTION_TOLERANCES,
     motion_payload, validate_pose, validate_request)
 from .environment_pose import relative_motion
 
@@ -262,6 +262,22 @@ def arguments(argv=None):
     return args
 
 
+def check_starting_footprint(io, sensors, cancelled, allow_grid_wait):
+    """A late first map may recover while CAN is still passive."""
+    deadline=time.monotonic()+3.
+    while True:
+        if cancelled(): raise StopProbe('Cancelled before enable')
+        io.feedback.check(time.monotonic(),stationary=True)
+        pose=sensors.pose()
+        validate_pose(pose,time.monotonic())
+        try:
+            sensors.check(pose,(0,0))
+            return
+        except GridTimingError as exc:
+            if not allow_grid_wait or not exc.transient or time.monotonic()>=deadline: raise
+            io.receive(.02)
+
+
 def wait_initial_hold(node, args, cancelled):
     """Keep the CAN socket closed through model startup and first inference."""
     from plan_env.msg import ContinuousRoute
@@ -395,9 +411,7 @@ def main(argv=None):
         while time.monotonic()-passive_start < 2.:
             if cancelled(): raise StopProbe('Cancelled before enable')
             io.receive(.02)
-        io.feedback.check(time.monotonic(), stationary=True)
-        pose = sensors.pose(); validate_pose(pose, time.monotonic())
-        sensors.check(pose, (0, 0))  # Unknown floor rejects even BEFORE enable.
+        check_starting_footprint(io,sensors,cancelled,args.visual_recovery and args.collision_source=='rgbd-grid')
         if cancelled(): raise StopProbe('Cancelled before enable')
         io.send(0x111, motion_payload(0, 0))
         if io.feedback.latest[0x211][0][1] == 0:

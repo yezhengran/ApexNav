@@ -4,7 +4,7 @@ from copy import deepcopy
 import threading
 import time
 
-from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, validate_pose
+from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, validate_pose, validate_grid_time
 from .environment_pose import relative_motion
 
 
@@ -155,10 +155,10 @@ class Follower:
             stamp = pose.get('collision_stamp_s')
             if stamp is None:
                 raise StopProbe('Direct RGB-D requires a paired collision map or scan')
-            age = wall_ns*1e-9-stamp
-            limit=.4 if self.grid_only else .23
-            if not 0 <= age <= limit:
-                raise PoseTimingError(pose, age, limit)
+            if self.grid_only:
+                validate_grid_time(pose,stamp,wall_ns*1e-9)
+            elif not 0 <= wall_ns*1e-9-stamp <= .23:
+                raise PoseTimingError(pose,wall_ns*1e-9-stamp,.23)
         if pose['sequence'] != self.previous_pose['sequence']:
             delta = relative_motion(self.previous_pose, pose)
             if delta['drive_axle_displacement_m'] > .12 or abs(delta['yaw_rad']) > math.radians(10):

@@ -10,9 +10,11 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from real_world_test_example import navigation_session as session
-from real_world_test_example.action_execution import CollisionBlocked, StopProbe, PoseTimingError
-from real_world_test_example.action_executor_node import arguments
+from real_world_test_example.action_execution import (
+    CollisionBlocked, StopProbe, PoseTimingError, GridTimingError, validate_grid_time)
+from real_world_test_example.action_executor_node import arguments, check_starting_footprint
 from real_world_test_example.continuous_control import Follower
+from real_world_test_example.continuous_executor import VisualRecovery
 from real_world_test_example.probe_sensors import ProbeSensors
 from real_world_test_example.rgbd_grid_navigation import GridSensors, INFLATION
 from real_world_test_example.sensor_geometry import CameraMount
@@ -29,6 +31,8 @@ class GridMode(unittest.TestCase):
     def test_camera_only_pipeline_and_legacy_switch(self):
         a=session.arguments(['--rgbd-only','--calibration','mount.json','--output','test'])
         self.assertTrue(a.ground_free and a.measured_approach)
+        self.assertEqual((a.rgbd_interval_ms,a.map_interval_ms),(200,100))
+        self.assertEqual(session.arguments(['--no-visual-recovery']).map_interval_ms,200)
         cmd=session.acquisition_command(a)
         self.assertIn('real_world_test_example.rgbd_grid_navigation',cmd)
         self.assertFalse(any('laser' in s or 'lidar' in s for s in cmd))
@@ -68,7 +72,7 @@ class GridMode(unittest.TestCase):
                    heading=0.,rotation=0.,stamp_ns=200020000000)
         self.assertGreater(follower.command(route,p,100.02,route['stamp_ns'],route['stamp_ns'])[0],0)
         p['collision_stamp_s']=199.6
-        with self.assertRaises(PoseTimingError):follower.command(route,p,100.04,200040000000,200040000000)
+        with self.assertRaises(GridTimingError):follower.command(route,p,100.04,200040000000,200040000000)
         with self.assertRaises(StopProbe):Follower(42,p,100.)
         with self.assertRaises(StopProbe):Follower(42,dict(p,scan_profile='front150'),100.,grid_only=True)
 
@@ -95,3 +99,68 @@ class GridMode(unittest.TestCase):
         with self.assertRaises(StopProbe):sensors.check(p,(0,0))
         sensors.node.count_publishers.return_value=2
         with self.assertRaises(StopProbe):sensors.grid()
+
+    def test_grid_age_crossing_during_clearance_check(self):
+        p=dict(visual(time.monotonic(),100.),visual_recovery=True)
+        sensors=GridSensors('/tmp')
+        sensors.node=Mock()
+        sensors.node.count_publishers.return_value=1
+        sensors.current=dict(grid=np.zeros((400,400),np.int8),stamp_ns=100000000000)
+        with patch('real_world_test_example.rgbd_grid_navigation.time.time',side_effect=[100.399,100.401]):
+            with self.assertRaises(GridTimingError) as err:
+                sensors.checked_continuous_command(p,(0,100))
+        self.assertTrue(err.exception.transient)
+        for bad in (-1.,0.,100.5,float('inf'),float('nan')):
+            with self.assertRaises(StopProbe) as fault:validate_grid_time(p,bad,100.4)
+            self.assertNotIsInstance(fault.exception,PoseTimingError)
+
+    def test_recovery_deadline_not_extended_by_repeated_expiry(self):
+        r=VisualRecovery()
+        p=dict(visual(10.,100.),visual_recovery=True)
+        for i in range(4):
+            p.update(sequence=i+1,exposure_monotonic_s=10.+i)
+            r.grid_timeout(10.+i,p,GridTimingError(p,99.,100.+i),'follower')
+            if i<3:
+                self.assertTrue(r.hold(10.+i,p,None,True))
+        with self.assertRaisesRegex(StopProbe,'timed out'):r.hold(13.,p,None,True)
+        self.assertEqual((r.grid_count,r.grid_completed),(1,0))
+        disabled=dict(p,visual_recovery=False)
+        with self.assertRaises(GridTimingError):
+            VisualRecovery().grid_timeout(13.,disabled,GridTimingError(disabled,99.,103.),'footprint')
+
+    def test_new_pose_alone_or_intermediate_hold_cannot_release_grid_stop(self):
+        recovery=VisualRecovery()
+        p=dict(visual(10.,100.),visual_recovery=True)
+        recovery.grid_timeout(10.,p,GridTimingError(p,99.599,100.),'footprint')
+        hold=dict(mode=0,reason='visual_recovery',id=5)
+        feedback=Mock(last_motion_stamp=None,latest={0x221:(None,11.)})
+        for i in range(3,10):
+            p.update(sequence=i,exposure_monotonic_s=10.+i*.1,collision_stamp_s=99.99)
+            self.assertTrue(recovery.hold(10.+i*.1,p,hold,False))
+            self.assertEqual(recovery.status(hold,True,feedback,p),'visual_timeout')
+        for i in range(10,13):
+            p.update(sequence=i,exposure_monotonic_s=10.+i*.1,collision_stamp_s=100.+i*.1)
+            self.assertTrue(recovery.hold(10.+i*.1,p,hold,False))
+        self.assertEqual(recovery.status(hold,True,feedback,p),'visual_ready')
+        interim=dict(mode=0,reason='visual_replan',id=6)
+        self.assertTrue(recovery.hold(11.21,p,interim,False))
+        self.assertEqual(recovery.status(interim,True,feedback,p),'')
+        self.assertEqual(recovery.grid_completed,0)
+        path=dict(mode=2,reason='initial_panorama',id=7)
+        self.assertTrue(recovery.hold(11.22,p,path,False))
+        self.assertFalse(recovery.hold(11.24,p,path,False))
+        self.assertEqual((recovery.grid_count,recovery.grid_completed),(1,1))
+
+    def test_initial_grid_wait_is_passive_and_cannot_hide_obstacles(self):
+        p=dict(visual(time.monotonic(),time.time()),visual_recovery=True)
+        sensors=Mock()
+        sensors.pose.return_value=p
+        io=Mock()
+        sensors.check.side_effect=[GridTimingError(p,99.5,100.),None]
+        check_starting_footprint(io,sensors,lambda:False,True)
+        io.receive.assert_called_once()
+        io.send.assert_not_called()
+        sensors.check.side_effect=CollisionBlocked('occupied')
+        with self.assertRaises(CollisionBlocked):
+            check_starting_footprint(io,sensors,lambda:False,True)
+        io.send.assert_not_called()

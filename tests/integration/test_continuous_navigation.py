@@ -89,6 +89,25 @@ RECOVERY_CHILD=SETTLING_CHILD.replace("'--continuous',", "'--continuous','--visu
 DEFERRED_CHILD=STREAM_CHILD.replace("'--continuous',", "'--continuous','--defer-can-until-hold',").replace(
     'IO.instance=self;', "open(sys.argv[1]+'/opened','x').close(); IO.instance=self;")
 
+# Keep visual pose, heartbeat and CAN healthy. Delay only the occupancy input,
+# either at the controller's first check or at the final footprint check.
+GRID_CHILD=RECOVERY_CHILD.replace(
+    "'visual-delay','no-replan'", "'visual-delay','no-replan','grid-delay','grid-edge'").replace(
+    "'--continuous',", "'--continuous','--defer-can-until-hold','--scan-profile','rgbd_grid',"
+    "'--collision-source','rgbd-grid','--initial-clearance-m','.4','--padding','.08',").replace(
+    "def start(self):pass","def start(self,node):pass").replace(
+    "node.ActionCanIO=IO;", """from real_world_test_example import rgbd_grid_navigation
+rgbd_grid_navigation.GridSensors=Sensors
+node.ActionCanIO=IO;""").replace(
+    "        if io.x>.006 and not hasattr(self,'freeze'):", """        p.update(scan_profile='rgbd_grid')
+        if sys.argv[2]=='grid-delay' and io.x>.006 and not hasattr(self,'freeze'):""").replace(
+    "return dict(self.frozen)", "return dict(p,collision_stamp_s=self.frozen['collision_stamp_s'])").replace(
+    "        self.check(pose,cmd)", """        if sys.argv[2]=='grid-edge' and IO.instance.x>.006 and not hasattr(self,'late'):
+            self.late=True
+            from real_world_test_example.action_execution import validate_grid_time
+            validate_grid_time(pose,time.time()-.401,time.time())
+        self.check(pose,cmd)""")
+
 
 class ContinuousNavigationROS(unittest.TestCase):
     def test_real_shared_fsm_accepts_moving_observation_without_rewinding_laser_pose(self):
@@ -381,9 +400,10 @@ class ContinuousNavigationROS(unittest.TestCase):
                     script = STREAM_CHILD
                     if fault == 'settling':
                         script = SETTLING_CHILD
-                    recover = fault in ('visual-delay','no-replan','control-delay')
+                    grid_fault=fault in ('grid-delay','grid-edge')
+                    recover = grid_fault or fault in ('visual-delay','no-replan','control-delay')
                     if recover:
-                        script = RECOVERY_CHILD
+                        script = GRID_CHILD if grid_fault else RECOVERY_CHILD
                     if fault == 'control-delay':
                         script = script.replace("'visual-delay','no-replan'", "'visual-delay','no-replan','control-delay'").replace(
                             "if io.x>.006 and not hasattr(self,'freeze'):", "if False:").replace(
@@ -396,6 +416,9 @@ class ContinuousNavigationROS(unittest.TestCase):
                     child=subprocess.Popen([sys.executable,'-c',script,str(run),fault],cwd=ROOT,stdout=log,stderr=log)
                     until=time.monotonic()+8
                     while not (run/'ready.json').exists() and child.poll() is None and time.monotonic()<until:
+                        if grid_fault:
+                            pub.publish(ContinuousRoute(header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
+                                episode_token=42,route_id=0,mode=0,reason='waiting_for_trigger'))
                         rclpy.spin_once(node,timeout_sec=.02)
                     self.assertTrue((run/'ready.json').exists())
                     start=time.monotonic();last=0.
@@ -412,7 +435,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     revision=1
                                     if any(s.reason=='visual_timeout' for s in statuses):
                                         revision,mode,reason=2,0,'visual_recovery'
-                                    if fault in ('visual-delay','control-delay') and any(s.reason=='visual_ready' for s in statuses):
+                                    if fault!='no-replan' and any(s.reason=='visual_ready' for s in statuses):
                                         revision,mode,reason=3,1,'navigation'
                                 pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
                                     episode_token=42,route_id=revision,reason=reason,
@@ -420,7 +443,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     points=[Point(x=0.,y=0.),Point(x=1.,y=.12 if fault=='smooth' else 0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
                         if fault in ('ok','recover','pose-gap','turn-recover','smooth','settling') and elapsed>3.:stop.publish(Empty())
-                        if fault in ('visual-delay','control-delay') and elapsed>4.:stop.publish(Empty())
+                        if recover and fault!='no-replan' and elapsed>4.:stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -442,6 +465,13 @@ class ContinuousNavigationROS(unittest.TestCase):
                             self.assertTrue(report['completed'],detail)
                             self.assertTrue(resumed)
                             self.assertTrue(all(r['route_id']==3 for r in resumed))
+                            if grid_fault:
+                                m=json.loads((run/'continuous-metrics.json').read_text())
+                                self.assertEqual((m['grid_holds'],m['grid_replans']),(1,1))
+                                event=m['grid_events'][0]
+                                self.assertEqual(event['stage'],'footprint' if fault=='grid-edge' else 'follower')
+                                self.assertGreater(event['new_stamp_s'],event['expired_stamp_s'])
+                                self.assertEqual((event['hold_route'],event['new_route']),(2,3))
                             if fault == 'control-delay':
                                 m=json.loads((run/'continuous-metrics.json').read_text())
                                 self.assertEqual(m['early_brakes'], 1)
@@ -510,6 +540,8 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
     def test_rgbd_settling_hold_survives_new_route_and_releases_after_quiet(self):self.stream('settling')
     def test_visual_delay_resumes_only_on_new_planner_revision(self):self.stream('visual-delay')
+    def test_grid_delay_preserves_pose_but_requires_new_plan(self):self.stream('grid-delay')
+    def test_grid_expires_at_last_footprint_check(self):self.stream('grid-edge')
     def test_slow_control_brakes_then_resumes_only_after_replanning(self):self.stream('control-delay')
     def test_visual_delay_without_replan_exits_at_zero(self):self.stream('no-replan')
     def test_smooth_tracking_records_routes_and_limits_forward_steering(self):self.stream('smooth')

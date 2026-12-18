@@ -3,7 +3,7 @@ import json
 import math
 import time
 
-from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, PoseBacklogWait
+from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, PoseBacklogWait, GridTimingError
 from .action_executor_node import CommandWatchdog
 from .continuous_control import Follower
 from .environment_pose import ADAPTIVE_VISUAL_AGE_MS, relative_motion
@@ -16,6 +16,21 @@ class VisualRecovery:
         self.poses = 0
         self.sequence = -1
         self.count = self.completed = 0
+        self.grid_count = self.grid_completed = 0
+        self.grid_after = self.grid_fault = None
+        self.grid_events = []
+
+    def grid_timeout(self, now, pose, error, stage):
+        if not error.transient:
+            raise error
+        if self.grid_after is None:
+            self.grid_count += 1
+            self.grid_events.append(dict(stage=stage, start_s=now, age_s=error.age_s,
+                                         expired_stamp_s=error.stamp))
+        # A delayed map queued before the hold must not count as a new view.
+        self.grid_after = max(self.grid_after or error.stamp, error.stamp+error.age_s)
+        self.grid_fault = stage
+        self.interrupt(now,pose)
 
     def interrupt(self, now, pose):
         if self.started is None:
@@ -35,9 +50,18 @@ class VisualRecovery:
             self.interrupt(now, pose)
         if now-self.started >= 3.:
             raise StopProbe('Visual recovery timed out waiting for a fresh route')
+        if self.grid_after is not None and pose.get('collision_stamp_s',0.)<=self.grid_after:
+            waiting = True
         if waiting or expired or stale_route:
             self.interrupt(now, pose)
         elif self.ready_route is not None and route and route['id'] > self.ready_route:
+            if self.grid_after is not None:
+                if route['mode']==0:
+                    return True  # visual_replan is a HOLD, not a motion plan.
+                self.grid_completed += 1
+                self.grid_events[-1].update(replanned_s=now, new_stamp_s=pose['collision_stamp_s'],
+                                            hold_route=self.ready_route, new_route=route['id'])
+                self.grid_after = self.grid_fault = None
             # The old route is invalid. Even the first new command is held
             # for one tick so the next iteration rechecks all sensors.
             self.started = self.ready_route = None
@@ -50,6 +74,9 @@ class VisualRecovery:
     def status(self, route, stopped, feedback, pose):
         if self.started is None:
             return ''
+        if (self.grid_after is not None and self.ready_route is not None and route
+                and route['id']>self.ready_route and route['mode']==0):
+            return ''  # Planner already accepted the handshake and is replanning.
         if (stopped and self.poses >= 3 and route and route['mode'] == 0
                 and route['reason'] == 'visual_recovery'):
             since = max(self.started, feedback.last_motion_stamp or self.started)
@@ -174,6 +201,11 @@ def run_stream(node, args, io, sensors, cancelled):
                                                state['heartbeat'], braked=watchdog.inhibited)
                     if waiting_for_pose: command = (0, 0)
                     pose_wait.clear()
+                except GridTimingError as exc:
+                    if recovery is None: raise
+                    recovery.grid_timeout(tick,pose,exc,'follower')
+                    waiting_for_pose = True
+                    command = (0, 0)
                 except PoseTimingError as exc:
                     pose_wait.hold(exc, tick)
                     waiting_for_pose = True
@@ -199,6 +231,11 @@ def run_stream(node, args, io, sensors, cancelled):
                         clear_since = tick if clear_since is None else clear_since
                         if tick-clear_since > .5: blocked_since = None
                         last_block = None
+                    except GridTimingError as exc:
+                        if recovery is None: raise
+                        recovery.grid_timeout(tick,pose,exc,'footprint')
+                        waiting_for_pose = recovering = True
+                        command = (0, 0)
                     except CollisionBlocked as exc:
                         follower.try_alternative_turn(pose, command, sensors.checked_continuous_command)
                         command = (0, 0)
@@ -270,6 +307,8 @@ def run_stream(node, args, io, sensors, cancelled):
                         tracking_point_xy_m=follower.tracking_point,
                         distance_m=follower.distance, turn_rad=follower.turn,
                         raw_pose_path_length_m=follower.raw_distance,
+                        grid_stamp_s=pose.get('collision_stamp_s') if follower.grid_only else None,
+                        grid_timeout_stage=recovery.grid_fault if recovery else None,
                         waiting_for_fresh_pose=waiting_for_pose, settling_hold=zero_only,
                         alternative_turn_target_rad=follower.alternative_target,
                         blocked=status.blocked, reason=status.reason, visual_recovery=recovering))+'\n')
@@ -285,6 +324,9 @@ def run_stream(node, args, io, sensors, cancelled):
             settling_holds=settling.count if settling else 0,
             visual_holds=recovery.count if recovery else 0,
             visual_resumes=recovery.completed if recovery else 0,
+            grid_holds=recovery.grid_count if recovery else 0,
+            grid_replans=recovery.grid_completed if recovery else 0,
+            grid_events=recovery.grid_events if recovery else [],
             early_brakes=watchdog.brake_count, slow_ticks=slow_ticks,
             blocked_reason=last_block, last_collision_reason=last_block_reason,
             alternative_turn_count=follower.alternative_turn_count), indent=2)+'\n')
