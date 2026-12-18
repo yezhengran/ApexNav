@@ -61,9 +61,12 @@ class ActionCanIO(can.CanIO):
 
 
 class CommandWatchdog:
-    """Latched command lock: a stalled main loop cannot resume nonzero TX."""
-    def __init__(self, io):
+    """Hard faults latch. Optional early braking requires a new planner handshake."""
+    def __init__(self, io, *, early_brake=False):
         self.io = io
+        self.early_brake = early_brake
+        self.braked = self.inhibited = False
+        self.brake_count = 0
         self.lock, self.quit = threading.Lock(), threading.Event()
         self.tick = time.monotonic()
         self.reason = None
@@ -76,22 +79,53 @@ class CommandWatchdog:
             self.reason = self.reason or reason
             self.io.send(0x111, motion_payload(0, 0))
 
-    def send(self, v, w):
+    def _check_gap(self):
+        # Called under the TX lock. Only an independent zero already sent
+        # within the original deadline buys time for the main thread to wake.
+        gap = time.monotonic()-self.tick
+        if not 0 <= gap <= (.20 if self.braked else .10):
+            self.reason = self.reason or 'Independent command watchdog expired'
+        elif self.early_brake and gap >= .070 and not self.braked and not self.reason:
+            try:
+                self.io.send(0x111, motion_payload(0, 0))
+            except Exception:
+                self.reason = 'Early zero transmission failed'
+                return
+            if time.monotonic()-self.tick > .10:
+                self.reason = 'Independent command watchdog expired'
+                return
+            self.braked = self.inhibited = True
+            self.brake_count += 1
+
+    def send(self, v, w, *, resume=False):
+        """Return False when a late tick was replaced by a zero command."""
         with self.lock:
             if self.reason: raise StopProbe(self.reason)
-            if time.monotonic()-self.tick > .1:
-                self.reason = 'Independent command watchdog expired'
+            self._check_gap()
+            if self.inhibited and not self.braked and (v or w):
+                self.reason = self.reason or 'Motion requested before replanning after early brake'
+            if self.reason:
                 self.io.send(0x111, motion_payload(0, 0))
                 raise StopProbe(self.reason)
+            replaced = self.braked
+            if replaced:
+                v = w = 0
             self.io.send(0x111, motion_payload(v, w))
             self.tick = time.monotonic()
+            self.braked = False
+            if resume and not replaced and not (v or w):
+                self.inhibited = False
+            return not replaced
 
     def _watch(self):
         tripped = None
-        while not self.quit.wait(.02):
+        while not self.quit.wait(.01 if self.early_brake and not self.braked else .02):
             with self.lock:
-                if time.monotonic()-self.tick > .10:
-                    self.reason = self.reason or 'Independent command watchdog expired'
+                was_braked = self.braked
+                self._check_gap()
+                if was_braked and not self.reason:
+                    try: self.io.send(0x111, motion_payload(0, 0))
+                    except Exception: self.reason = 'Early zero transmission failed'
                 if self.reason:
                     tripped = time.monotonic() if tripped is None else tripped
                     try: self.io.send(0x111, motion_payload(0, 0))

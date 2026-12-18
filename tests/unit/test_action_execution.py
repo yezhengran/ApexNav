@@ -195,6 +195,51 @@ class ActionExecutionTests(unittest.TestCase):
             with self.assertRaises(StopProbe): watch.send(30,0)
         self.assertTrue(all(call.args[1]==motion_payload(0,0) for call in io.send.call_args_list))
 
+    def test_early_zero_discards_late_command_and_requires_resume_at_zero(self):
+        io = Mock()
+        with patch('time.monotonic', return_value=10.) as clock:
+            w = CommandWatchdog(io, early_brake=True)
+            clock.return_value = 10.078
+            w._check_gap()
+            self.assertTrue(w.inhibited)
+            clock.return_value = 10.103
+            self.assertFalse(w.send(0, 50, resume=True))
+            self.assertTrue(w.inhibited)
+            self.assertEqual(w.brake_count, 1)
+            self.assertTrue(all(c.args[1] == bytes(8) for c in io.send.call_args_list))
+            self.assertTrue(w.send(0, 0, resume=True))
+            self.assertFalse(w.inhibited)
+            self.assertTrue(w.send(0, 50))
+            self.assertEqual(io.send.call_args.args[1], motion_payload(0, 50))
+
+    def test_early_brake_does_not_allow_unverified_resume_or_long_gaps(self):
+        for gap, early, message in ((.103, False, 'expired'), (.201, True, 'expired'),
+                                    (.103, True, 'before replanning')):
+            with self.subTest(gap=gap, early=early), patch('time.monotonic', return_value=1.) as clock:
+                io = Mock()
+                w = CommandWatchdog(io, early_brake=True)
+                if early:
+                    clock.return_value = 1.075
+                    w._check_gap()
+                clock.return_value = 1.+gap
+                with self.assertRaisesRegex(StopProbe, message):
+                    if not w.send(20, 0):
+                        w.send(20, 0)
+                with self.assertRaises(StopProbe):
+                    w.send(0, 0, resume=True)
+                self.assertTrue(all(c.args[1] == bytes(8) for c in io.send.call_args_list))
+
+    def test_failed_early_brake_latches(self):
+        io = Mock()
+        io.send.side_effect = [OSError('send failed'), None]
+        with patch('time.monotonic', return_value=10.) as clock:
+            w = CommandWatchdog(io, early_brake=True)
+            clock.return_value = 10.08
+            with self.assertRaisesRegex(StopProbe, 'transmission failed'):
+                w.send(20, 0)
+            self.assertFalse(w.braked)
+            self.assertEqual(w.brake_count, 0)
+
     def test_independent_watchdog_sends_zero_when_control_thread_stalls(self):
         io=Mock(); watch=CommandWatchdog(io); watch.start()
         try:

@@ -262,12 +262,19 @@ class ObservedFloor:
         self.scan_stamp = stamp
 
     def footprint(self, x, y, yaw):
+        return self._footprints([(x, y, yaw)])
+
+    def _footprints(self, poses):
         # Dense samples include both edges; padding includes cell discretization
         # and mounting error, in addition to the actual rectangular body size.
         xx, yy = np.meshgrid(np.linspace(-.21375-self.padding, .21375+self.padding, 29),
                              np.linspace(-self.right_extent-self.padding, self.left_extent+self.padding, 29))
-        c, s = math.cos(yaw), math.sin(yaw)
-        return self.cells(np.column_stack((x+c*xx.ravel()-s*yy.ravel(), y+s*xx.ravel()+c*yy.ravel())))
+        x, y, c, s = np.asarray([(x, y, math.cos(yaw), math.sin(yaw))
+                                 for x, y, yaw in poses]).T[:, :, None]
+        # One rasterization for the union, with the same arithmetic order at
+        # cell boundaries and no interpolation or reduction in samples.
+        return self.cells(np.stack((x+c*xx.ravel()-s*yy.ravel(),
+                                    y+s*xx.ravel()+c*yy.ravel()), axis=-1))
 
     def check(self, pose, command, now, *, horizon=.6):
         self.check_fresh(now)
@@ -278,14 +285,14 @@ class ObservedFloor:
                 or not 0 <= now-self.frame_stamp <= .5 or not 0 <= now-self.scan_stamp <= .25):
             raise StopProbe('Collision sensors stale or missing')
 
-    def check_geometry(self, pose, command, *, horizon=.6):
+    def swept_cells(self, pose, command, horizon):
         # Both profiles check all body corners and the new swept area. Coverage
         # comes only from that profile's measured inputs and explicit start seed.
         v, w = np.array(command)/1000
         x, y = pose['xy_m']; yaw = pose['yaw_rad']
         offset = pose.get('drive_axle_offset_m', [0., 0.])
         ax, ay = x+math.cos(yaw)*offset[0]-math.sin(yaw)*offset[1], y+math.sin(yaw)*offset[0]+math.cos(yaw)*offset[1]
-        swept = set()
+        poses = []
         for t in np.linspace(0., horizon, 13):
             theta = yaw+w*t
             if abs(w) > 1e-8:
@@ -294,7 +301,11 @@ class ObservedFloor:
                 px, py = ax+v*t*math.cos(yaw), ay+v*t*math.sin(yaw)
             px -= math.cos(theta)*offset[0]-math.sin(theta)*offset[1]
             py -= math.sin(theta)*offset[0]+math.cos(theta)*offset[1]
-            swept.update(self.footprint(px, py, theta))
+            poses.append((px, py, theta))
+        return self._footprints(poses)
+
+    def check_geometry(self, pose, command, *, horizon=.6):
+        swept = self.swept_cells(pose, command, horizon)
         if swept & self.obstacles:
             raise CollisionBlocked('Obstacle intersects inflated swept footprint')
         unknown = swept-self.free
@@ -323,11 +334,14 @@ class LaserPlane(ObservedFloor):
     def cells(self, points):
         if not self.dynamic_obstacles:
             return super().cells(points)
-        # Deduplicate packed pairs rather than sorting two structured columns
-        # for tens of thousands of rays. Retain both full signed indices.
-        cells = np.ascontiguousarray(np.floor(np.asarray(points).reshape(-1,2)/self.resolution),dtype=np.int64)
-        pairs = cells.view(np.dtype((np.void, 2*cells.itemsize))).ravel()
-        return set(map(tuple, np.unique(pairs).view(np.int64).reshape(-1,2)))
+        values = np.floor(np.asarray(points).reshape(-1, 2)/self.resolution)
+        if not np.isfinite(values).all():
+            raise StopProbe('Invalid laser map coordinates')
+        if np.any(np.abs(values) > 2**31-1):
+            return super().cells(points)
+        # Sort one integer per cell. Both signed components fit exactly.
+        pairs = np.ascontiguousarray(values, dtype=np.int32)
+        return set(map(tuple, np.unique(pairs.view(np.int64)).view(np.int32).reshape(-1, 2).tolist()))
 
     def update_scan(self, ranges, angles, valid, mount, pose, stamp):
         ranges, angles, valid = np.asarray(ranges), np.asarray(angles), np.asarray(valid)

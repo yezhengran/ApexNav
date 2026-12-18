@@ -136,10 +136,11 @@ class Follower:
                 or pose['sequence'] < self.previous_pose['sequence']):
             raise StopProbe('Continuous navigation requires the same live localization session')
 
-    def command(self, route, pose, now, wall_ns, heartbeat_ns):
+    def command(self, route, pose, now, wall_ns, heartbeat_ns, *, braked=False):
         self.tracking_point = None
         dt = now-self.previous_tick
-        if not 0 <= dt <= .1: raise StopProbe('Continuous control loop delayed')
+        if not 0 <= dt <= (.2 if braked else .1):
+            raise StopProbe('Continuous control loop delayed')
         self.previous_tick = now
         # Count the last sent command even when this tick detects stale pose
         # and the executor switches to zero instead of accepting a new pose.

@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import io
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -73,6 +74,29 @@ class DynamicSceneTests(unittest.TestCase):
         points=np.random.default_rng(7).uniform(-4.,4.,(9000,2))
         for a in (points,np.empty((0,2)),points[::3],np.array([[1.,-1.],[-1.,1.]])):
             self.assertEqual(plane.cells(a),ObservedFloor.cells(plane,a))
+        wide = np.array([[2**32, -.05], [0., 0.]])
+        self.assertEqual(plane.cells(wide), ObservedFloor.cells(plane, wide))
+
+    def test_batch_sweep_matches_original_grid_at_boundaries_and_offsets(self):
+        plane = LaserPlane(dynamic_obstacles=True, left_extent=.435, right_extent=.365)
+        for margin in (.04, .08):
+            plane.padding = margin
+            for angle in (0., math.pi/2, -.765, math.pi):
+                p = dict(xy_m=[-.1, .05], yaw_rad=angle, drive_axle_offset_m=[.13, 0.])
+                for v, w in ((0, 0), (30, 0), (0, -100), (30, 60), (0, 50)):
+                    captured = []
+                    original = plane._footprints
+                    with patch.object(plane, '_footprints', side_effect=lambda poses: captured.extend(poses) or original(poses)):
+                        actual = plane.swept_cells(p, (v,w), .6)
+                    self.assertEqual(len(captured), 13)
+                    old = set()
+                    for x,y,theta in captured:
+                        xx, yy = np.meshgrid(np.linspace(-.21375-margin, .21375+margin, 29),
+                                             np.linspace(-.365-margin, .435+margin, 29))
+                        c,s = math.cos(theta),math.sin(theta)
+                        coords = np.column_stack((x+c*xx.ravel()-s*yy.ravel(), y+s*xx.ravel()+c*yy.ravel()))
+                        old.update(ObservedFloor.cells(plane, coords))
+                    self.assertEqual(actual, old)
 
     def stream(self):
         meta=fixture()[0]

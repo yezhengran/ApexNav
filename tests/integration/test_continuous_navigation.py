@@ -320,9 +320,16 @@ class ContinuousNavigationROS(unittest.TestCase):
                     script = STREAM_CHILD
                     if fault == 'settling':
                         script = SETTLING_CHILD
-                    recover = fault in ('visual-delay','no-replan')
+                    recover = fault in ('visual-delay','no-replan','control-delay')
                     if recover:
                         script = RECOVERY_CHILD
+                    if fault == 'control-delay':
+                        script = script.replace("'visual-delay','no-replan'", "'visual-delay','no-replan','control-delay'").replace(
+                            "if io.x>.006 and not hasattr(self,'freeze'):", "if False:").replace(
+                            "        self.check(pose,cmd)", """        if IO.instance.x>.006 and not hasattr(self,'lag'):
+            self.lag=True
+            time.sleep(.108)
+        self.check(pose,cmd)""")
                     if fault == 'smooth':
                         script = script.replace("'--continuous',", "'--continuous','--smooth-tracking',")
                     child=subprocess.Popen([sys.executable,'-c',script,str(run),fault],cwd=ROOT,stdout=log,stderr=log)
@@ -344,7 +351,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     revision=1
                                     if any(s.reason=='visual_timeout' for s in statuses):
                                         revision,mode,reason=2,0,'visual_recovery'
-                                    if fault=='visual-delay' and any(s.reason=='visual_ready' for s in statuses):
+                                    if fault in ('visual-delay','control-delay') and any(s.reason=='visual_ready' for s in statuses):
                                         revision,mode,reason=3,1,'navigation'
                                 pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
                                     episode_token=42,route_id=revision,reason=reason,
@@ -352,7 +359,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     points=[Point(x=0.,y=0.),Point(x=1.,y=.12 if fault=='smooth' else 0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
                         if fault in ('ok','recover','pose-gap','turn-recover','smooth','settling') and elapsed>3.:stop.publish(Empty())
-                        if fault=='visual-delay' and elapsed>4.:stop.publish(Empty())
+                        if fault in ('visual-delay','control-delay') and elapsed>4.:stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -374,6 +381,10 @@ class ContinuousNavigationROS(unittest.TestCase):
                             self.assertTrue(report['completed'],detail)
                             self.assertTrue(resumed)
                             self.assertTrue(all(r['route_id']==3 for r in resumed))
+                            if fault == 'control-delay':
+                                m=json.loads((run/'continuous-metrics.json').read_text())
+                                self.assertEqual(m['early_brakes'], 1)
+                                self.assertTrue(any(t['geometry_s'] >= .1 for t in m['slow_ticks']))
                     elif fault=='settling':
                         self.assertTrue(report['completed'],detail)
                         rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
@@ -438,6 +449,7 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_stream_replans_without_stopping_and_ros_stop_is_final(self):self.stream('ok')
     def test_rgbd_settling_hold_survives_new_route_and_releases_after_quiet(self):self.stream('settling')
     def test_visual_delay_resumes_only_on_new_planner_revision(self):self.stream('visual-delay')
+    def test_slow_control_brakes_then_resumes_only_after_replanning(self):self.stream('control-delay')
     def test_visual_delay_without_replan_exits_at_zero(self):self.stream('no-replan')
     def test_smooth_tracking_records_routes_and_limits_forward_steering(self):self.stream('smooth')
     def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')
