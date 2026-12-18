@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the ApexNav Jazzy container without starting long-running servers."""
+"""Verify the FAV Jazzy container without starting long-running servers."""
 
 from __future__ import annotations
 

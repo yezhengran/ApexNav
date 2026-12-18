@@ -14,7 +14,7 @@
 `urg_access_setup.py`默认只读预览；操作者一次执行以下安装命令：
 
 ```bash
-sudo /usr/bin/python3 -I /home/yezhengran/My_projects/ApexNav/real_world_test_example/urg_access_setup.py --install
+sudo /usr/bin/python3 -I /home/yezhengran/My_projects/FAV/real_world_test_example/urg_access_setup.py --install
 ```
 
 只创建root所有、0644的`/etc/udev/rules.d/99-apexnav-urg-access.rules`：匹配
@@ -120,7 +120,7 @@ URG_SDK_PREFIX="$PWD/experiment_notes/tracer-mini-bringup-20261207/urg-sdk/root/
 每次执行前另行通知并等待现场准备。命令模式如下（OUTPUT必须为新的本地目录）：
 
 ```bash
-cd /home/yezhengran/My_projects/ApexNav
+cd /home/yezhengran/My_projects/FAV
 set -o pipefail
 /usr/bin/timeout --signal=INT --kill-after=2s 15s experiment_notes/tracer-mini-bringup-20261207/urg-sdk/urg_capture --capture | /usr/bin/python3 -m real_world_test_example.record_static_sensors --record --output OUTPUT
 ```

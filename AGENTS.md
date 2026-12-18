@@ -1,4 +1,4 @@
-# ApexNav 实验协作规则
+# FAV 实验协作规则
 
 开始工作前阅读 [设计与模块维护](docs/OBJECTNAV_DESIGN.zh-CN.md)、[最终实验总结](docs/EXPERIMENT_SUMMARY.zh-CN.md)，再按需查 [历史交接](docs/OBJECTNAV_HANDOFF.zh-CN.md) 和 [实验指令](docker/experiment_commands.zh-CN.md)。历史运行、暂停和恢复段落不是新启动授权；始终核对真实进程与最新用户要求。
 

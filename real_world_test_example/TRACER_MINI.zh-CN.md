@@ -32,13 +32,13 @@ SDK 的大端字段定义。有界实测的左转与停车已获现场确认，�
 先只读预览匹配的适配器和待安装路径：
 
 ```bash
-/usr/bin/python3 -I /home/yezhengran/My_projects/ApexNav/real_world_test_example/can0_autosetup.py
+/usr/bin/python3 -I /home/yezhengran/My_projects/FAV/real_world_test_example/can0_autosetup.py
 ```
 
 在**本机终端**运行一次，并在终端输入 sudo 密码：
 
 ```bash
-sudo /usr/bin/python3 -I /home/yezhengran/My_projects/ApexNav/real_world_test_example/can0_autosetup.py --install
+sudo /usr/bin/python3 -I /home/yezhengran/My_projects/FAV/real_world_test_example/can0_autosetup.py --install
 ```
 
 安装器从实际 USB 设备读取序列号，安装 root 所有、普通用户不可写的三个文件：
@@ -72,14 +72,14 @@ sudo /bin/sh -c 'systemctl stop apexnav-can0.service && rm /etc/udev/rules.d/80-
 默认只显示离线计划，不打开 CAN：
 
 ```bash
-python3 /home/yezhengran/My_projects/ApexNav/real_world_test_example/tracer_move_10cm.py
+python3 /home/yezhengran/My_projects/FAV/real_world_test_example/tracer_move_10cm.py
 ```
 
 执行入口（每次使用新的本地输出目录）：
 
 ```bash
-python3 /home/yezhengran/My_projects/ApexNav/real_world_test_example/tracer_move_10cm.py \
-  --execute --output /home/yezhengran/My_projects/ApexNav/experiment_notes/tracer-mini-bringup-20261207/move-10cm-01
+python3 /home/yezhengran/My_projects/FAV/real_world_test_example/tracer_move_10cm.py \
+  --execute --output /home/yezhengran/My_projects/FAV/experiment_notes/tracer-mini-bringup-20261207/move-10cm-01
 ```
 
 程序先纯接收 3 秒，要求系统状态 `0x211`、速度 `0x221`、轮里程 `0x311` 均正常、新鲜且静止。然后保持零速 1 秒并确认 CAN 控制模式。前进最高 0.03 m/s，70 mm 和 90 mm 后分别降到 0.015、0.008 m/s，以左右轮平均增量达到 100 mm 为目标；运动阶段总时限 8 秒，不自动重试。

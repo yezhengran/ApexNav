@@ -15,7 +15,7 @@ def generate_launch_description():
 
     # RViz2 config file
     rviz_config = os.path.join(
-        exploration_manager_share, 'config', 'ApexNav.rviz'
+        exploration_manager_share, 'config', 'FAV.rviz'
     )
 
     # RViz2 node

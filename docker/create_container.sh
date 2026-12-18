@@ -27,4 +27,4 @@ docker run -d \
     "$image" sleep infinity
 
 echo "Created: $container"
-echo "Open it with: docker/apexnav shell"
+echo "Open it with: docker/fav shell"

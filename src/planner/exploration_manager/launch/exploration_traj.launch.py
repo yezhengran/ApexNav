@@ -1,5 +1,5 @@
 """
-ROS2 Launch file for ApexNav exploration system (trajectory mode with MPC control).
+ROS2 Launch file for FAV exploration system (trajectory mode with MPC control).
 Converted from ROS1 exploration_traj.launch
 """
 

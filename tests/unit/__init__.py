@@ -1,1 +1,1 @@
-"""ApexNav regression suite, separate from runtime packages."""
+"""FAV regression suite, separate from runtime packages."""

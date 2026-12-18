@@ -1,5 +1,5 @@
 """
-ROS2 Launch file for ApexNav exploration system.
+ROS2 Launch file for FAV exploration system.
 Converted from ROS1 exploration.launch
 """
 

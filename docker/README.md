@@ -1,20 +1,22 @@
-# ApexNav Jazzy container workflow
+# FAV Jazzy container workflow
 
 The tested development container is named `apexnav-jazzy-egl`. It uses ROS 2
 Jazzy, Python 3.12, Habitat 0.3.3, PyTorch 2.10/CUDA 12.8, NVIDIA EGL, and the
 pinned VLM repositories recorded in `setup_container.sh`.
+
+The host project folder is `FAV`. The existing container name, `/workspace/ApexNav` mount, `APEXNAV_*` environment variables and ROS package names stay compatible with previous builds. `docker/apexnav` remains an alias for `docker/fav`.
 
 ## Daily commands
 
 Run these commands from the repository root on the Ubuntu host:
 
 ```bash
-docker/apexnav status
-docker/apexnav shell
-docker/apexnav build
-docker/apexnav doctor
-docker/apexnav check-data
-docker/apexnav smoke
+docker/fav status
+docker/fav shell
+docker/fav build
+docker/fav doctor
+docker/fav check-data
+docker/fav smoke
 ```
 
 The shell command automatically activates `/opt/apexnav_venv` and sources ROS
@@ -42,7 +44,7 @@ docker exec apexnav-jazzy-egl /opt/apexnav_venv/bin/python docker/profile_local_
 This runs isolated real-image inferences, not concurrent service loads or a
 worst-case navigation benchmark. Local service startup is always explicit;
 `smoke` and `run-one` never start local VLMs. Start individual chosen models with
-`docker/apexnav vlm-start-local --service sam` (or `yolo`, `dino`, `blip2`).
+`docker/fav vlm-start-local --service sam` (or `yolo`, `dino`, `blip2`).
 
 The isolated laptop measurements on 2026-10-27 were:
 
@@ -83,9 +85,9 @@ that a full navigation episode or every scene fits.
 ```bash
 # The current gitignored config/vlm.env already uses four localhost URLs.
 # On a fresh checkout only: cp config/vlm.env.example config/vlm.env
-docker/apexnav vlm-start-local
-docker/apexnav vlm-check --health-only
-docker/apexnav vlm-check
+docker/fav vlm-start-local
+docker/fav vlm-check --health-only
+docker/fav vlm-check
 docker exec --env-file config/vlm.env -e HABITAT_SIM_LOG=error -e MAGNUM_LOG=quiet \
   apexnav-jazzy-egl /opt/apexnav_venv/bin/python \
   docker/validate_habitat_dataset.py --local-vlm --views 6
@@ -105,7 +107,7 @@ with `APEXNAV_VLM_TIMEOUT`.
 | MobileSAM | `APEXNAV_SAM_URL` | `http://127.0.0.1:12183/mobile_sam` | pixel `bbox: [x1,y1,x2,y2]` |
 | YOLOv7 | `APEXNAV_YOLO_URL` | `http://127.0.0.1:12184/yolov7` | `agnostic_nms`, `conf_thres`, `iou_thres` |
 
-`image` is a base64 JPEG encoded by the existing ApexNav image transport.
+`image` is a base64 JPEG encoded by the existing FAV image transport.
 Detection responses contain normalized xyxy `boxes`, `logits`, and `phrases`;
 SAM returns `cropped_mask` as base64 uint8/bool bytes of the original image
 height and width. BLIP2 returns numeric `response` (ITC cosine) and `itm score`.
@@ -116,7 +118,7 @@ instead of terminating evaluation with a successful exit code.
 On a remote GPU server with this environment and checkout:
 
 ```bash
-docker/apexnav vlm-start-local
+docker/fav vlm-start-local
 ```
 
 By default, model services bind only to loopback. Forward all four ports from
@@ -139,7 +141,7 @@ secret in `APEXNAV_VLM_API_KEY`. Put a production gateway in front if exposing
 the service beyond a private network.
 
 Server logs and PID records are stored in `outputs/runtime/`. Startups are
-sequential to limit peak RAM. `docker/apexnav vlm-stop-local` stops only processes
+sequential to limit peak RAM. `docker/fav vlm-stop-local` stops only processes
 owned by the launcher and checks kernel start times before signaling them.
 
 For DINO and SAM, an explicit CPU option is available when local GPU inference
@@ -212,9 +214,9 @@ navmeshes, semantic meshes, semantic labels, and dataset config files are presen
 This is the validation split, not a download of HM3D training/test data or MP3D.
 
 ```bash
-docker/apexnav check-data
+docker/fav check-data
 docker exec apexnav-jazzy-egl /opt/apexnav_venv/bin/python docker/validate_habitat_dataset.py
-docker/apexnav smoke
+docker/fav smoke
 ```
 
 The strict check reports zero missing assets. The actual Habitat ObjectNav reset
@@ -254,7 +256,7 @@ data/scene_datasets/hm3d_v0.2/
 After data and local model APIs pass preflight:
 
 ```bash
-docker/apexnav run-one hm3dv2 0
+docker/fav run-one hm3dv2 0
 ```
 
 This command checks assets and all four API inferences before starting the ROS
@@ -268,8 +270,8 @@ simulation; override `APEXNAV_ROS_DOMAIN_ID` when needed.
 On the Ubuntu host, from the repository root:
 
 ```bash
-docker/apexnav vlm-start-local
-docker/apexnav run-batch hm3dv2 --episodes 50 --video \
+docker/fav vlm-start-local
+docker/fav run-batch hm3dv2 --episodes 50 --video \
   --output outputs/runs/hm3dv2-local-50
 ```
 
@@ -299,7 +301,7 @@ reused or overwritten. To continue an interrupted experiment with the same
 settings:
 
 ```bash
-docker/apexnav run-batch hm3dv2 --episodes 50 --video \
+docker/fav run-batch hm3dv2 --episodes 50 --video \
   --output outputs/runs/hm3dv2-local-50 --resume
 ```
 
@@ -331,7 +333,7 @@ it idempotently. The actual camera regression verifies RGB/depth pitch down/up
 30 degrees and restoration without moving the body.
 
 ```bash
-docker/apexnav run-batch hm3dv2 --episodes 50 --video --dry-run
+docker/fav run-batch hm3dv2 --episodes 50 --video --dry-run
 docker exec apexnav-jazzy-egl /opt/apexnav_venv/bin/python docker/test_batch.py
 ```
 
@@ -373,7 +375,7 @@ and NVIDIA graphics capability settings.
 ## Save the configured image
 
 ```bash
-docker/apexnav commit apexnav-jazzy:apexnav-v033-cu128
+docker/fav commit apexnav-jazzy:apexnav-v033-cu128
 ```
 
 Model weights under `data/` are in the host bind mount and are therefore not

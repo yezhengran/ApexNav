@@ -3,12 +3,12 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ApexNav"
+name = "FAV"
 version = "0.1"
 authors = [
     {name = "Zager-Zhang"},
 ]
-description = "ApexNav"
+description = "FAV object navigation for Habitat and Tracer Mini with ROS 2 Jazzy"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [

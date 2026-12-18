@@ -1,4 +1,4 @@
-"""Render a completed Tracer run from archived exposures, occupancy and planner messages.
+"""Render a FAV Tracer run from archived exposures, occupancy and planner messages.
 
 This module has no ROS, motor or network dependency. Run it after navigation_session exits.
 """
@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
+PROJECT = 'FAV'
 WIDTH, HEIGHT = 1920, 1080
 RESAMPLE = getattr(Image, 'Resampling', Image)
 SIDE = 956
@@ -194,8 +195,9 @@ class Replay:
     def background(self, target):
         canvas = Image.new('RGB', (WIDTH, HEIGHT), BG)
         draw = ImageDraw.Draw(canvas)
-        label(draw, (28,45), 'APEXNAV', 31, MINT)
-        label(draw, (215,45), '实机导航     /     '+target, 30)
+        label(draw, (32,44), PROJECT, 38, MINT)
+        draw.line((136,26,136,63), MUTED, width=2)
+        label(draw, (165,45), '实机导航     /     '+target, 30)
         run = self.root.name.split('-')[-1]
         if len(run) == 3 and run.isdecimal():
             label(draw, (642,45), '第 '+run+' 轮', 22, MUTED, align='rm')
@@ -306,6 +308,7 @@ def export(root, output, ffmpeg):
                    '-f','rawvideo','-pixel_format','rgb24','-video_size',f'{WIDTH}x{HEIGHT}',
                    '-framerate',str(replay.fps),'-i','pipe:0','-an','-c:v','libx264',
                    '-threads','4','-preset','veryfast','-crf','18','-pix_fmt','yuv420p',
+                   '-metadata',f'title={PROJECT} | Tracer Mini | {root.name.split("-")[-1]}',
                    '-movflags','+faststart',str(movie)]
         with subprocess.Popen(command,stdin=subprocess.PIPE) as writer:
             for i in range(len(replay.indices)):

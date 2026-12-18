@@ -2,6 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -9,6 +10,16 @@ from real_world_test_example.offline import navigation_video as video
 
 
 class NavigationVideoTests(unittest.TestCase):
+    def test_fav_title_keeps_target_and_round(self):
+        replay = video.Replay.__new__(video.Replay)
+        replay.root = Path('plant-run-016')
+        with patch.object(video, 'label') as label:
+            replay.background('盆栽')
+        headings = [call.args[2] for call in label.call_args_list]
+        self.assertEqual(headings[0], 'FAV')
+        self.assertIn('盆栽', headings[1])
+        self.assertIn('第 016 轮', headings)
+
     def test_never_display_a_future_map_or_pose(self):
         rows = [dict(stamp_ns=1), dict(stamp_ns=5)]
         stream = video.Stream(rows)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start, inspect, and stop only the ApexNav services owned by this launcher."""
+"""Start, inspect, and stop only the FAV services owned by this launcher."""
 
 from __future__ import annotations
 

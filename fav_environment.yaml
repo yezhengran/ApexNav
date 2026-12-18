@@ -1,4 +1,4 @@
-name: apexnav
+name: fav_ros2
 channels:
   - aihabitat
   - conda-forge

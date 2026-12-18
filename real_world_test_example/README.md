@@ -1,15 +1,14 @@
-# ApexNav Real-world Test Example
+# FAV Real-world Test Example
 
-整轮实机导航见[雷达主定位、视觉辅助与深度占据图](NAVIGATION_SESSION.zh-CN.md)。
-可独立启用 RGB-D 相邻帧运动修正和 RGB-D 规划地图。默认保留
-[前方 150° 雷达配置](LIDAR_FRONT150.zh-CN.md)，预览不启动设备。
+[整轮实机导航](NAVIGATION_SESSION.zh-CN.md)默认使用 RGB-D 直接定位与建图，
+[前方 150° 雷达](LIDAR_FRONT150.zh-CN.md)负责近场避障。预览不启动设备。
 
 Tracer Mini 实机首次接线、CAN 一次安装配置及 10 cm 有界测试，见
 [Tracer Mini 实机接入](TRACER_MINI.zh-CN.md)。下方原示例仍是 Habitat 连续控制入口。
 
 2026-12-08 实机复用最终版条件初审、Top5 和主动再观测的新入口见
 [共享 ObjectNav 状态机](OBJECTNAV_SHARED.zh-CN.md)。算法与真实传感器/执行回执接口已接入，
-整机环境定位和 CAN 执行器仍须完成对接及现场验收。
+实机验证记录见[实验目录](../docs/experiments/)。
 
 指定单名词或详细描述搜索目标的新实机入口，见
 [实机目标输入与感知](TARGET_SEARCH.zh-CN.md)。使用 `--target '靠窗的红色椅子'`；
@@ -19,14 +18,14 @@ This release contains trajectory-generation and MPC control code. Using the supp
 
 ## Dependencies
 
-Please follow [the main README](../README.md) to set up the ApexNav
+Please follow [the main README](../README.md) to set up the FAV
 environment and the Habitat simulator before running this example.
 
 ## Quick Start
 
 > **Note:** All 6 processes below must run in separate terminals with the conda environment and ROS2 sourced:
 > ```bash
-> conda activate apexnav_ros2
+> conda activate fav_ros2
 > source /opt/ros/jazzy/setup.bash
 > source install/setup.bash
 > ```
@@ -60,7 +59,7 @@ python -m vlm.detector.yolov7 --port 12184
 ros2 launch exploration_manager rviz_traj.launch.py
 ```
 
-### Step 3: Launch ApexNav Main Algorithm
+### Step 3: Launch FAV Main Algorithm
 ```bash
 # Terminal 6
 ros2 launch exploration_manager exploration_traj.launch.py

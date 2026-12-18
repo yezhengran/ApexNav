@@ -123,7 +123,7 @@ def runtime_sources():
             continue
         if (path.suffix in (".py", ".cpp", ".h", ".hpp", ".yaml", ".patch", ".sh", ".msg", ".srv") or
                 path.name in ("CMakeLists.txt", "package.xml") or
-                name == b"docker/apexnav"):
+                name in (b"docker/fav", b"docker/apexnav")):
             if not path.resolve().is_relative_to(ROOT.resolve()):
                 raise RuntimeError(f"Runtime source escapes checkout: {path}")
             if path.exists():  # Deleted tracked files are absent from this snapshot.

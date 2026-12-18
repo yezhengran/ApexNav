@@ -1,5 +1,5 @@
 """
-ROS2 Launch file for ApexNav algorithm nodes (trajectory mode).
+ROS2 Launch file for FAV algorithm nodes (trajectory mode).
 Converted from ROS1 algorithm_traj.xml
 """
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuild the tested ApexNav Jazzy environment inside the project container.
+# Rebuild the tested FAV Jazzy environment inside the project container.
 set -euo pipefail
 
 project_root="${APEXNAV_ROOT:-/workspace/ApexNav}"
@@ -8,7 +8,7 @@ deps="${APEXNAV_DEPS:-/opt/apexnav_deps}"
 cuda_home="${CUDA_HOME:-/usr/local/cuda-12.8}"
 
 if [[ "$(id -u)" -ne 0 ]]; then
-    echo "Run this script as root inside the ApexNav container." >&2
+    echo "Run this script as root inside the FAV container." >&2
     exit 1
 fi
 if [[ ! -x "$venv/bin/python" ]]; then
@@ -145,7 +145,7 @@ wget -q --show-progress -c -O "$project_root/data/yolov7-e6e.pt" \
 install -m 0644 "$deps/MobileSAM/weights/mobile_sam.pt" \
     "$project_root/data/mobile_sam.pt"
 
-echo "[9/9] ApexNav Python package and verification"
+echo "[9/9] FAV Python package and verification"
 python -m pip install --no-deps -e "$project_root"
 python -m pip install openai==3.37.0 ollama==0.6.3
 source /opt/ros/jazzy/setup.bash
@@ -156,4 +156,4 @@ colcon --log-base /opt/apexnav_ws/log build \
 source /opt/apexnav_ws/install/setup.bash
 python "$project_root/docker/verify_environment.py"
 
-echo "ApexNav container environment is ready."
+echo "FAV container environment is ready."

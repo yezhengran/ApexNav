@@ -1,4 +1,4 @@
-# ApexNav 测试入口
+# FAV 测试入口
 
 2026-12-11前方150°雷达配置验证：543项unit、6个C++程序、16项ROS与1项PTY管道通过。
 新增`test_laser_sector`、`test_front150_mapping`、`test_lidar_mapping_node`及相机只找物测试；

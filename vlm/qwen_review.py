@@ -1,4 +1,4 @@
-"""Bailian visual verification only; never replaces ApexNav's map ITM scores."""
+"""Bailian visual verification only; never replaces FAV's map ITM scores."""
 
 import base64
 import errno

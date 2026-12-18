@@ -1,33 +1,16 @@
 <div align="center">
-    <img src="assets/apexnav_logo_white.png" alt="ApexNav Logo" width="200">
-    <h2>ApexNav ROS2 Wrapper</h2>
-    <h4>An Adaptive Exploration Strategy for Zero-Shot Object Navigation with Target-centric Semantic Fusion</h4>
-    <strong>
-      <em>ROS2 Jazzy Migration of <a href="https://github.com/Robotics-STAR-Lab/ApexNav">ApexNav</a></em>
-    </strong>
-    <br>
-    <br>
-    <a href="https://ieeexplore.ieee.org/document/11150727"><img alt="Paper" src="https://img.shields.io/badge/Paper-IEEE-blue"/></a>
-    <a href="https://arxiv.org/abs/2504.14478"><img alt="Paper" src="https://img.shields.io/badge/Paper-arXiv-red"/></a>
-    <a href='https://robotics-star.com/ApexNav'><img src='https://img.shields.io/badge/Project_Page-ApexNav-green' alt='Project Page'></a>
-    <a href='https://github.com/Robotics-STAR-Lab/ApexNav'><img src='https://img.shields.io/badge/Original-ROS1_Version-orange' alt='Original'></a>
-
-<br>
-<br>
-
-<p align="center" style="font-size: 1.0em;">
-  <a href="">
-    <img src="assets/video_plant.gif" alt="apexnav_demo" width="80%">
-  </a>
-  <br>
-  <em>
-    ApexNav ensures highly <strong>reliable</strong> object navigation by leveraging <strong>Target-centric Semantic Fusion</strong>, and boosts <strong>efficiency</strong> with its <strong>Adaptive Exploration Strategy</strong>.
-  </em>
-</p>
-
+    <h1>FAV</h1>
+    <p>目标导航 · ROS 2 Jazzy · Habitat / Tracer Mini</p>
+    <p>基于 <a href="https://github.com/Robotics-STAR-Lab/ApexNav">ApexNav</a> 和社区 ROS 2 移植版开发</p>
 </div>
 
-## About This Repository
+## 运行入口
+
+- [Tracer Mini 实机导航](real_world_test_example/NAVIGATION_SESSION.zh-CN.md)使用 RGB-D 定位、建图和目标识别，前方 150° 雷达负责近场避障。
+- [录像与地图](real_world_test_example/RECORDING.zh-CN.md)说明如何从存档导出带 FAV 标识的同步回放，包含彩色图、深度图、占据地图、规划路线和轨迹。
+- [Docker 环境](docker/README.md)提供开发、构建与验证命令。已有容器保留内部目录 `/workspace/ApexNav`，对应主机上的 `FAV` 目录。
+
+## 仿真实验与项目文档
 
 本分支的最终开发基准为 **Q8-C2-semantic-v2**（2026-11-18）。床/沙发/电视新487例为385成功；全部替换原三类并保留其他513例后，混合1000成功率为 **77.20%（772/1000）**。混合结果不是全1000新跑v2，详见来源和比较边界。
 
@@ -36,9 +19,9 @@
 - [统一测试入口](tests/README.md)
 - [协作规则](AGENTS.md)；[历史交接](docs/OBJECTNAV_HANDOFF.zh-CN.md)与[版本档案](docs/OBJECTNAV_VERSIONS.zh-CN.md)
 
-当前工作分支为 `codex/objectnav-annular-top5`。正式实验已完成并退出；旧控制目录和启动脚本只作历史证据，不直接恢复。下方保留原项目介绍、安装说明与署名。
+实机分支为 `codex/tracer-mini-migration`，仿真基准分支为 `codex/objectnav-annular-top5`。历史评测已结束，旧启动脚本仅供溯源。
 
-This is the **ROS2 Jazzy** port of [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav), originally built on ROS1 Noetic. The entire codebase has been migrated to work with **Ubuntu 24.04 + ROS2 Jazzy**.
+FAV builds on the **ROS2 Jazzy** port of [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav), originally built on ROS1 Noetic. The entire codebase has been migrated to work with **Ubuntu 24.04 + ROS2 Jazzy**.
 
 **ROS2 Jazzy support is now available thanks to the community contribution from [romaster93](https://github.com/romaster93).** Please note that this ROS2 port is community-maintained and is not the official paper release.
 
@@ -55,7 +38,7 @@ This is the **ROS2 Jazzy** port of [ApexNav](https://github.com/Robotics-STAR-La
 > Tested on Ubuntu 24.04 with ROS2 Jazzy and Python 3.12
 
 For the reproducible NVIDIA EGL container used by this branch, see
-[`docker/README.md`](docker/README.md). The `docker/apexnav` helper provides a
+[`docker/README.md`](docker/README.md). The `docker/fav` helper provides a
 ready-to-use shell, ROS build command, full environment doctor, and image
 checkpoint command.
 
@@ -110,14 +93,14 @@ Download the following model weights and place them in the `data/` directory:
 
 #### 2.1 Clone Repository
 ``` bash
-git clone git@github.com:romaster93/ApexNav_ROS2_wrapper.git
-cd ApexNav_ROS2_wrapper
+git clone --branch codex/tracer-mini-migration git@github.com:yezhengran/ApexNav.git FAV
+cd FAV
 ```
 
 #### 2.2 Create Conda Environment
 ``` bash
-conda env create -f apexnav_environment.yaml -y
-conda activate apexnav_ros2
+conda env create -f fav_environment.yaml -y
+conda activate fav_ros2
 ```
 
 #### 2.3 Pytorch
@@ -181,7 +164,7 @@ unzip data/datasets/objectnav/mp3d/v1.zip -d data/datasets/objectnav/mp3d/v1 && 
 ## Usage
 > All following commands should be run in the conda environment with ROS2 sourced:
 > ```bash
-> conda activate apexnav_ros2
+> conda activate fav_ros2
 > source /opt/ros/jazzy/setup.bash
 > source install/setup.bash
 > ```
@@ -198,7 +181,7 @@ The current laptop deployment uses all four local services; see
 [`docker/README.md`](docker/README.md#all-local-vision-services-current-deployment)
 for the measured memory limits and startup commands. Individual services can
 also use remote endpoints configured in `config/vlm.env`; validate them with
-`docker/apexnav vlm-check` before evaluation.
+`docker/fav vlm-check` before evaluation.
 
 Each command should be run in a separate terminal.
 ``` bash
@@ -212,7 +195,7 @@ python -m vlm.detector.yolov7 --port 12184
 Each command should be run in a separate terminal.
 ```bash
 ros2 launch exploration_manager rviz.launch.py        # RViz2 visualization
-ros2 launch exploration_manager exploration.launch.py  # ApexNav main algorithm
+ros2 launch exploration_manager exploration.launch.py  # FAV main algorithm
 ```
 
 ### Evaluate Datasets in Habitat
@@ -244,7 +227,7 @@ For trajectory planning with MPC control (used in real-world deployment testing)
 # Terminal 1: RViz visualization (trajectory version)
 ros2 launch exploration_manager rviz_traj.launch.py
 
-# Terminal 2: ApexNav main algorithm (trajectory version)
+# Terminal 2: FAV main algorithm (trajectory version)
 ros2 launch exploration_manager exploration_traj.launch.py
 
 # Terminal 3: Habitat simulator with velocity control
@@ -278,13 +261,15 @@ This repository is a derivative work of [ApexNav](https://github.com/Robotics-ST
 > Mingjie Zhang, Yuheng Du, Chengkai Wu, Jinni Zhou, Zhenchao Qi, Jun Ma, Boyu Zhou
 > **Robotics-STAR Lab** — HKUST(GZ) & SUSTech
 
-This wrapper only provides ROS2 Jazzy compatibility. All core algorithms and intellectual property belong to the original authors.
+FAV extends the [community ROS 2 Jazzy port](https://github.com/romaster93/ApexNav_ROS2_wrapper) with object verification, active observation and Tracer Mini deployment. See the design notes for the boundary between upstream work and local changes.
 
 ## Acknowledgment
 
 - **[ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav)**: The original ROS1 implementation by Robotics-STAR Lab.
 - **[VLFM](https://github.com/bdaiinstitute/vlfm)**: For the concept of Vision-Language Frontier Maps.
 - **[FUEL](https://github.com/HKUST-Aerial-Robotics/FUEL)**: For the TSP-based efficient frontier exploration framework.
+
+The original ApexNav [project page](https://robotics-star.com/ApexNav), [IEEE paper](https://ieeexplore.ieee.org/document/11150727), [preprint](https://arxiv.org/abs/2504.14478) and [plant navigation demo](assets/video_plant.gif) describe the upstream method.
 
 ## Citation
 

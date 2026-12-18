@@ -1,4 +1,4 @@
-# 一次完整实机目标导航
+# FAV 实机目标导航
 
 `navigation_session`运行已有的 `objectnav_node --navigate` 与共享 Q8-C2 状态机。
 保留原融合、条件 Qwen、Top5 和主动再观测。实机取消 400 步后退化规则，失败不自动重启。

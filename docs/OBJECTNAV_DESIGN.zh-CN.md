@@ -1,4 +1,4 @@
-# ApexNav 最终版：创新点、架构与模块维护
+# FAV 设计与模块维护
 
 本文件是后续开发的主设计索引。2026-11-18用户选定 **Q8-C2-semantic-v2** 为当前最终基准；实际实现由`linked_choice`、`semantic_guard_v2`、`image_order_v1`及三个C2开关组合。默认baseline行为仍保留，不能仅凭运行当前HEAD就认为启用了最终方法。
 
@@ -93,7 +93,7 @@ Habitat目标真值只用于评测指标与离线检查，不进入在线Qwen请
 
 | 层 | 主要位置 | 输入 → 输出 / 职责 |
 | --- | --- | --- |
-| 运行入口 | `docker/apexnav`、`docker/run_batch.py` | 命令/配置 → 独立实验目录、精确来源、单份评测 |
+| 运行入口 | `docker/fav`、`docker/run_batch.py` | 命令/配置 → 独立实验目录、精确来源、单份评测 |
 | 仿真主循环 | `habitat_evaluation.py` | 离散动作 → RGB-D、位姿、调用感知/ROS、记录结果 |
 | 感知 | `vlm/utils/get_object_utils.py`、`get_itm_message.py` | 检测与分割、BLIP2 ITM → mask/置信度/语义信息 |
 | 模型服务 | `vlm/server_wrapper.py`及各模型服务脚本 | YOLO 12184、DINO 12181、SAM 12183、BLIP2 12182；健康/HTTP调用 |
@@ -188,7 +188,7 @@ SelectedTargetReviewer   active_view.py
 ## 6. 精简后的项目分工
 
 ```text
-ApexNav/
+FAV/
 ├── habitat_evaluation.py / habitat_vel_control.py  仿真与控制入口
 ├── habitat2ros/              观测与ROS适配
 ├── vlm/                     感知服务、复查状态机与Qwen接口

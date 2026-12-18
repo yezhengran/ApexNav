@@ -1,5 +1,5 @@
 """
-ROS2 Launch file for ApexNav algorithm nodes.
+ROS2 Launch file for FAV algorithm nodes.
 Converted from ROS1 algorithm.xml
 """
 

@@ -19,7 +19,7 @@ def observation_radius(extent, adaptive=True):
 
 
 def target_geometry(mask, observations, sensor, pitch):
-    """Robust horizontal bbox in ApexNav world coordinates, with camera pitch."""
+    """Robust horizontal bbox in FAV world coordinates, with camera pitch."""
     depth = np.asarray(observations["depth"]).squeeze()
     valid = np.asarray(mask, dtype=bool) & np.isfinite(depth)
     if sensor.normalize_depth:
