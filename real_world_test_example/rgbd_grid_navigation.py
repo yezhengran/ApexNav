@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 
-from .action_execution import CollisionBlocked, ObservedFloor, StopProbe, validate_pose, validate_grid_time
+from .action_execution import CollisionBlocked, MeasuredBlock, ObservedFloor, StopProbe, validate_pose, validate_grid_time
 from .environment_pose import EnvironmentReceiver
 from .map_archive import grid_from_message
 from .sensor_geometry import CameraMount
@@ -29,7 +29,11 @@ class GridSensors(ObservedFloor):
     """Check the full moving footprint on the raw map, without double inflation."""
     self_mask = None
 
-    def __init__(self,directory,*,measured_unknown=False,body_planning=False):
+    def __init__(self,directory,*,measured_unknown=False,body_planning=False,blind_zone_free=False):
+        if blind_zone_free and not (body_planning and measured_unknown):
+            raise ValueError('Blind zones require the revised body and independent clearance grid')
+        self.blind_zone_free=blind_zone_free
+        self.last_clearance=None
         self.topic=CLEARANCE_TOPIC if measured_unknown else TOPIC
         left,right=(REVISED_LEFT,REVISED_RIGHT) if body_planning else (LEFT,RIGHT)
         super().__init__(padding=MARGIN,left_extent=left,right_extent=right)
@@ -87,31 +91,61 @@ class GridSensors(ObservedFloor):
         p['selection_hold']=self.receiver.snapshot.get('selection_hold',False)
         return p
 
-    def check(self,pose,command):
+    def _unsupported(self,pose,command,horizon,unknown,retreat):
+        """Missing depth is not a hit. Check coverage only on newly entered ground."""
+        if not self.blind_zone_free:
+            return unknown if retreat else unknown-self.seed
+        current=(*pose['xy_m'],pose['yaw_rad'])
+        if command[0]<0:
+            # Keep the entire newly exposed rear strip subject to the rear check,
+            # even inside the startup rectangle. Do not move that rectangle.
+            return unknown-self.footprint(*current)
+        unresolved=unknown-self.seed
+        if not unresolved or command==(0,0):
+            return set()
+        # The padding still vetoes measured obstacles. It need not have ground
+        # pixels. A front camera also cannot see through the chassis itself.
+        entering=self.swept_cells(pose,command,horizon,body_only=True)
+        return (unresolved & entering)-self._footprints([current],body_only=True)
+
+    def _clearance(self,pose,command,horizon,*,retreat=False):
         validate_pose(pose,time.monotonic())
         grid=self.grid()
         stamp=grid['stamp_ns']*1e-9
         validate_grid_time(pose,stamp,time.time())
         data=grid['grid']
-        for x,y in self.swept_cells(pose,command,.6):
+        unknown=set()
+        hit=None
+        swept=self.swept_cells(pose,command,horizon)
+        for x,y in swept:
             if not (-200<=x<200 and -200<=y<200):
                 raise CollisionBlocked('Projected body outside occupancy grid')
-            state=data[y+200,x+200]
-            # Only unseen space can use the operator-checked blind area.
-            # An observed low surface (50) always blocks the swept body.
-            if state!=0 and not (state==-1 and (x,y) in self.seed):
-                raise CollisionBlocked(f'RGB-D footprint blocked at ({x},{y}), occupancy={state}')
-        # The checked snapshot itself must remain fresh through rasterization.
+            state=int(data[y+200,x+200])
+            if state==-1:
+                unknown.add((x,y))
+            elif state in (50,100):
+                if hit is None or state>hit[2]:
+                    hit=(int(x),int(y),state)
+            elif state!=0:
+                raise StopProbe('Invalid clearance cell')
+        unsupported=self._unsupported(pose,command,horizon,unknown,retreat) if unknown else set()
+        missing=tuple(map(int,min(unsupported))) if unsupported else None
+        self.last_clearance=dict(stamp_ns=grid['stamp_ns'],command=command,horizon_s=horizon,
+            cells=len(swept),unknown=len(unknown),unsupported=len(unsupported),
+            first_unsupported=missing,measured_hit=hit)
+        # Never turn a stale snapshot or an unobserved strip into retreat evidence.
         validate_grid_time(pose,stamp,time.time())
+        if hit is not None:
+            x,y,state=hit
+            raise MeasuredBlock(f'RGB-D footprint blocked at ({x},{y}), occupancy={state}')
+        if missing:
+            raise CollisionBlocked(f'No floor coverage for newly swept area at {missing}')
+
+    def check(self,pose,command):
+        self._clearance(pose,command,.6)
 
     def check_retreat(self,pose):
-        # Check the whole remaining corridor every tick. No startup blind-area
-        # exception, including for the rear edge, while moving backwards.
-        grid=self.grid()
-        validate_grid_time(pose,grid['stamp_ns']*1e-9,time.time())
-        for x,y in self.swept_cells(pose,(-10,0),7.):
-            if not (-200<=x<200 and -200<=y<200) or grid['grid'][y+200,x+200]!=0:
-                raise CollisionBlocked('Retreat corridor is unobserved or obstructed')
+        self._clearance(pose,(-10,0),7.,retreat=True)
 
     def checked_continuous_command(self,pose,command):
         if pose.get('selection_hold'): return (0,0)

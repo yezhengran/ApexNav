@@ -13,7 +13,7 @@ import numpy as np
 
 from real_world_test_example import navigation_session as session
 from real_world_test_example.action_execution import (
-    CollisionBlocked, StopProbe, PoseTimingError, GridTimingError, validate_grid_time)
+    CollisionBlocked, MeasuredBlock, StopProbe, PoseTimingError, GridTimingError, validate_grid_time)
 from real_world_test_example.action_executor_node import arguments, check_starting_footprint, Feedback
 from real_world_test_example.tracer_move_10cm import QueuedCanFrame
 from real_world_test_example.continuous_control import Follower
@@ -388,6 +388,80 @@ class GridMode(unittest.TestCase):
             self.assertTrue(rec.hold(10.+i,p,None,False))
         with self.assertRaisesRegex(StopProbe,'timed out'):
             rec.hold(13.,p,None,False)
+
+    def test_blind_zone_profile_is_physical_and_reversible(self):
+        self.assertTrue(session.arguments(['--rgbd-only']).blind_zone_free)
+        for flags in (['--no-body-planning'],['--no-rgbd-only'],['--visited-radius-m','0'],
+                      ['--height-policy','observed20']):
+            self.assertFalse(session.arguments(flags).blind_zone_free)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                session.arguments([*flags,'--blind-zone-free'])
+        self.assertFalse(session.arguments(['--no-blind-zone-free']).blind_zone_free)
+
+    @staticmethod
+    def blind_grid(enabled=True):
+        g=GridSensors('/tmp',measured_unknown=True,body_planning=True,blind_zone_free=enabled)
+        g.node=Mock()
+        g.node.count_publishers.return_value=1
+        g.current=dict(grid=np.zeros((400,400),np.int8),stamp_ns=time.time_ns())
+        return g
+
+    def test_round_028_front_blind_cells_do_not_veto_retreat(self):
+        # Recreate the 27 unknowns at the last recorded pose. No live I/O.
+        old=self.blind_grid(False)
+        g=self.blind_grid()
+        pose=dict(visual(time.monotonic(),time.time()),xy_m=[.269185,-.024807],yaw_rad=5.600448)
+        data=g.current['grid']
+        for x,lo,hi in [(9,2,2),(10,-3,3),(11,-3,3),(12,-2,4),(13,-1,3)]:
+            data[lo+200:hi+201,x+200]=-1
+        old.current=g.current
+        with self.assertRaises(CollisionBlocked): old.check_retreat(pose)
+        g.check_retreat(pose)
+        self.assertEqual(g.last_clearance['unknown'],27)
+        self.assertEqual(g.last_clearance['unsupported'],0)
+        for cmd in [(0,0),(0,100),(0,-100),(30,0),(-10,0)]:
+            g.check(pose,cmd)
+        self.assertEqual(np.count_nonzero(data==-1),27)
+        for risk in (50,100):
+            data[200,210]=risk
+            with self.assertRaises(MeasuredBlock):g.check_retreat(pose)
+            with self.assertRaises(MeasuredBlock):g.check(pose,(0,-100))
+            self.assertEqual(g.last_clearance['measured_hit'],(10,0,risk))
+
+    def test_shadow_and_padding_outside_seed_never_hide_measured_hits(self):
+        g=self.blind_grid()
+        p=dict(visual(time.monotonic(),time.time()),xy_m=[1.533,0.])
+        data=g.current['grid']
+        for cmd in [(0,0),(30,0),(0,100),(0,-100)]:
+            padded=g.swept_cells(p,cmd,.6)
+            body=g.swept_cells(p,cmd,.6,body_only=True)
+            self.assertFalse(padded & g.seed)
+            for x,y in [next(iter(padded-body)),(30,0)]:
+                data[y+200,x+200]=-1
+                g.check(p,cmd)
+                for risk in (50,100):
+                    data[y+200,x+200]=risk
+                    with self.assertRaises(MeasuredBlock):g.check(p,cmd)
+                data[y+200,x+200]=0
+            if cmd!=(0,0):
+                x,y=next(iter(body-g._footprints([(1.533,0.,0.)],body_only=True)))
+                data[y+200,x+200]=-1
+                with self.assertRaises(CollisionBlocked) as err:g.check(p,cmd)
+                self.assertNotIsInstance(err.exception,MeasuredBlock)
+                data[y+200,x+200]=0
+
+    def test_new_rear_strip_unknown_is_not_retreat_evidence(self):
+        g=self.blind_grid()
+        pose=visual(time.monotonic(),time.time())
+        strip=g.swept_cells(pose,(-10,0),7.)-g.footprint(0.,0.,0.)
+        x,y=next(iter(strip))
+        g.current['grid'][y+200,x+200]=-1
+        with self.assertRaises(CollisionBlocked) as err:g.check_retreat(pose)
+        self.assertNotIsInstance(err.exception,MeasuredBlock)
+        self.assertEqual(g.last_clearance['first_unsupported'],(x,y))
+        g.current['stamp_ns']-=500000000
+        with self.assertRaises(StopProbe) as err:g.check_retreat(pose)
+        self.assertNotIsInstance(err.exception,CollisionBlocked)
 
     def test_footprint_unknown_seed_and_rotation(self):
         sensors=GridSensors('/tmp')

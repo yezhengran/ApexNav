@@ -54,6 +54,10 @@ class CollisionBlocked(StopProbe):
     """Recoverable geometric refusal; stale sensors and protocol faults are not."""
 
 
+class MeasuredBlock(CollisionBlocked):
+    """Live occupancy or a measured low surface/drop, never a missing observation."""
+
+
 class PoseTimingError(StopProbe):
     def __init__(self, pose, age_s, limit_s):
         self.age_s, self.limit_s = age_s, limit_s
@@ -283,11 +287,12 @@ class ObservedFloor:
     def footprint(self, x, y, yaw):
         return self._footprints([(x, y, yaw)])
 
-    def _footprints(self, poses):
+    def _footprints(self, poses, *, body_only=False):
         # Dense samples include both edges; padding includes cell discretization
         # and mounting error, in addition to the actual rectangular body size.
-        xx, yy = np.meshgrid(np.linspace(-.21375-self.padding, .21375+self.padding, 29),
-                             np.linspace(-self.right_extent-self.padding, self.left_extent+self.padding, 29))
+        pad=0. if body_only else self.padding
+        xx, yy = np.meshgrid(np.linspace(-.21375-pad, .21375+pad, 29),
+                             np.linspace(-self.right_extent-pad, self.left_extent+pad, 29))
         x, y, c, s = np.asarray([(x, y, math.cos(yaw), math.sin(yaw))
                                  for x, y, yaw in poses]).T[:, :, None]
         # One rasterization for the union, with the same arithmetic order at
@@ -304,7 +309,7 @@ class ObservedFloor:
                 or not 0 <= now-self.frame_stamp <= .5 or not 0 <= now-self.scan_stamp <= .25):
             raise StopProbe('Collision sensors stale or missing')
 
-    def swept_cells(self, pose, command, horizon):
+    def swept_cells(self, pose, command, horizon, *, body_only=False):
         # Both profiles check all body corners and the new swept area. Coverage
         # comes only from that profile's measured inputs and explicit start seed.
         v, w = np.array(command)/1000
@@ -321,6 +326,8 @@ class ObservedFloor:
             px -= math.cos(theta)*offset[0]-math.sin(theta)*offset[1]
             py -= math.sin(theta)*offset[0]+math.cos(theta)*offset[1]
             poses.append((px, py, theta))
+        if body_only:
+            return self._footprints(poses,body_only=True)
         return self._footprints(poses)
 
     def check_geometry(self, pose, command, *, horizon=.6):

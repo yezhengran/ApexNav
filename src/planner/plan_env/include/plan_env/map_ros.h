@@ -225,6 +225,7 @@ private:
   bool soft_inflation_ = false;
   double horizontal_range_m_ = 0.;
   double visited_radius_m_ = 0.;
+  bool blind_zone_free_ = false;
   Eigen::Vector3d base_in_optical_ = Eigen::Vector3d::Zero();
   bool async_mapping_ = false;
 

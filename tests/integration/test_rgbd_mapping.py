@@ -55,8 +55,11 @@ class RgbdMappingROS(unittest.TestCase):
     def test_async_isolated_residual_restores_live_obstacles(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,residual=True)
 
+    def test_inspected_blind_zone_is_fixed_and_preserves_clearance_evidence(self):
+        self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True,blind=True)
+
     def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False,
-                       residual=False):
+                       residual=False,blind=False):
         policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
@@ -64,6 +67,7 @@ class RgbdMappingROS(unittest.TestCase):
                    'planning_inflation:=0.30'] if asynchronous else []),
                 *(['height_policy:='+policy] if height20 else []),
                 *(['isolated_residuals:=true'] if residual else []),
+                *(['blind_zone_free:=true','body_planning:=true'] if blind else []),
                 *(['visited_radius_m:=0.25','base_in_optical_x:=0.15',
                    'base_in_optical_z:=0.76'] if visited else []),
                 *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
@@ -122,8 +126,8 @@ class RgbdMappingROS(unittest.TestCase):
                     return g['grid'][j,i]
                 self.assertEqual(state(.22),0)
                 self.assertEqual(state(.12),0 if visited else -1)
-                self.assertEqual(state(-.22),-1)
-                self.assertEqual(state(.62),-1)
+                self.assertEqual(state(-.22),0 if blind else -1)
+                self.assertEqual(state(.62),0 if blind else -1)
                 for _ in range(3):
                     stamp=node.get_clock().now().to_msg()
                     od.header.stamp=img.header.stamp=stamp
@@ -196,6 +200,9 @@ class RgbdMappingROS(unittest.TestCase):
                     # follows the base origin, 15 cm ahead of the camera.
                     y,x=np.indices(g['grid'].shape)*.05-10.+.025
                     disc=(x-.15)**2+y**2 <= .25**2+1e-12
+                    if blind:
+                        disc|=(x>=-.58)&(x<=.78)&(y>=-.68)&(y<=.73)
+                        self.assertEqual(guard.grid()['grid'][202,212],-1)
                     raw=guard.grid()['grid']
                     self.assertEqual(np.count_nonzero(raw==0),1)
                     np.testing.assert_array_equal(g['grid']==0,disc|(raw==0))
@@ -211,7 +218,8 @@ class RgbdMappingROS(unittest.TestCase):
                     raw=guard.grid()['grid']
                     self.assertEqual(np.count_nonzero(raw==0),2)
                     np.testing.assert_array_equal(g['grid']==0,disc|(raw==0))
-                    self.assertEqual(state(.62),-1)
+                    self.assertEqual(state(.62),0 if blind else -1)
+                    if blind: self.assertEqual(state(1.52),-1)
                     od.pose.pose.position.x=od.pose.pose.position.y=0.
                     q.x,q.y=1.,0.
                     g=publish(frame)
@@ -223,7 +231,13 @@ class RgbdMappingROS(unittest.TestCase):
                     g=publish(np.full_like(frame,round((.76-height)/4.99*65535)))
                     self.assertEqual(state(.22),0 if observed else -1)
                     self.assertEqual(guard.grid()['grid'][202,204],50)
-                    self.assertEqual(state(.62),-1)
+                    self.assertEqual(state(.62),0 if blind else -1)
+                    if blind:
+                        self.assertEqual(guard.grid()['grid'][202,212],-1)
+                        # The second exposure visited (.875,.125), but the cell
+                        # just behind the starting rectangle has never been seen.
+                        self.assertEqual(state(.87),0)
+                        self.assertEqual(state(-.63),-1)
                 if observed:
                     # Missing depth cannot revoke prior visibility or clear a hazard.
                     other=np.zeros_like(frame)

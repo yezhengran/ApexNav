@@ -30,10 +30,21 @@ class SupervisedRetreatTests(unittest.TestCase):
         self.route=dict(id=9,token=71,mode=4,reason='supervised_retreat',points=[])
         self.bus=Mock(latest={0x311:((120,120),self.now)})
 
-    def offer(self):
+    def trail(self):
         for i in range(51):
             self.guard.record(dict(self.p,sequence=i,xy_m=[(i-50)*.0025,0.]),(25,0),self.now+(i-50)*.1)
-        msg=self.guard.offer_for_pivot('pivot_left_blocked synthetic',dict(id=8,mode=3),self.p,self.now)
+
+    def forward(self):
+        return self.guard.measured_block('synthetic',dict(id=7,mode=1,token=71),self.p,(20,0),self.now-.1)
+
+    def pivot(self,pose=None):
+        return self.guard.measured_block('pivot_left_blocked synthetic',dict(id=8,mode=3,token=71),
+                                         pose or self.p,(0,50),self.now)
+
+    def offer(self):
+        self.trail()
+        self.assertTrue(self.forward().startswith('forward_blocked '))
+        msg=self.pivot()
         self.assertIn('retreat_available',msg)
 
     def step(self,t=0.,stopped=True,p=None,remaining=1.):
@@ -64,14 +75,31 @@ class SupervisedRetreatTests(unittest.TestCase):
         self.route['id']+=1
         with self.assertRaises(StopProbe):self.step(7.)
 
-    def test_preempted_turn_requires_recent_straight_and_new_ack(self):
+    def test_precheck_and_straight_history_cannot_open_retreat(self):
+        self.trail()
         self.route['reason']='turn_clearance_retreat'
-        self.offer()
         with self.assertRaises(StopProbe):self.step()
-        self.assertTrue(self.guard.recent_straight(dict(id=7,mode=1),self.p,self.now))
-        self.assertEqual(self.step(.2),(0,0))
-        self.assertTrue((self.root/'retreat-request.json').exists())
-        self.assertIsNone(self.guard.started)
+        self.assertFalse((self.root/'retreat-request.json').exists())
+
+    def test_requires_two_measured_rejections_here_without_motion_in_between(self):
+        self.trail()
+        self.assertNotIn('retreat_available',self.pivot())
+        self.forward()
+        with self.assertRaises(StopProbe):self.step()
+        self.assertNotIn('retreat_available',self.pivot(dict(self.p,xy_m=[.04,0.])))
+        self.guard.record(self.p,(0,30),self.now)
+        self.assertNotIn('retreat_available',self.pivot())
+        self.forward()
+        self.guard.clear_block()
+        self.assertNotIn('retreat_available',self.pivot())
+        with self.assertRaises(StopProbe):self.step()
+
+    def test_stale_wrong_route_or_foreign_forward_is_not_a_trigger(self):
+        self.trail()
+        for rid,token,dt in [(7,72,0),(8,71,0),(7,71,11)]:
+            self.guard.measured_block('test',dict(id=rid,mode=1,token=token),self.p,(30,0),self.now-dt)
+            self.assertNotIn('retreat_available',self.pivot())
+        self.assertFalse((self.root/'retreat-request.json').exists())
 
     def test_no_motion_without_new_approval_or_missing_trail(self):
         with self.assertRaises(StopProbe):self.step()

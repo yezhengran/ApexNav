@@ -288,27 +288,38 @@ void SDFMap2D::markVisited(Eigen::Vector2d& lower, Eigen::Vector2d& upper)
   // Same planar consistency bound as RGB-D odometry (including archived 6-DoF poses).
   if (!base.allFinite() || std::abs(base.z())>.06 || !isInMap(center)) return;
 
-  Eigen::Vector2i lo,hi;
-  posToIndex(center-Eigen::Vector2d::Constant(radius),lo);
-  posToIndex(center+Eigen::Vector2d::Constant(radius),hi);
-  boundIndex(lo);
-  boundIndex(hi);
-  for (int x=lo.x();x<=hi.x();++x) {
-    for (int y=lo.y();y<=hi.y();++y) {
-      const Eigen::Vector2i cell(x,y);
-      const int adr=toAddress(cell);
-      if (md_->count_hit_[adr] || md_->count_miss_[adr] || md_->virtual_ground_buffer_[adr] ||
-          map_ros_->ground_.uncertain[adr] || getOccupancy(cell)!=UNKNOWN) continue;
-      Eigen::Vector2d point;
-      indexToPos(cell,point);
-      if ((point-center).squaredNorm()>radius*radius+1e-12) continue;
-      // Neutral prior. The first real observation takes over without a
-      // confidence penalty, even after many stationary mapping frames.
-      md_->occupancy_buffer_[adr]=0.;
-      md_->visited_only_[adr]=true;
-      lower=lower.cwiseMin(point);
-      upper=upper.cwiseMax(point);
+  const auto fill=[&](const Eigen::Vector2d& low,const Eigen::Vector2d& high,bool disc) {
+    Eigen::Vector2i lo,hi;
+    posToIndex(low,lo);
+    posToIndex(high,hi);
+    boundIndex(lo);
+    boundIndex(hi);
+    for (int x=lo.x();x<=hi.x();++x) {
+      for (int y=lo.y();y<=hi.y();++y) {
+        const Eigen::Vector2i cell(x,y);
+        const int adr=toAddress(cell);
+        if (md_->count_hit_[adr] || md_->count_miss_[adr] || md_->virtual_ground_buffer_[adr] ||
+            map_ros_->ground_.uncertain[adr] || getOccupancy(cell)!=UNKNOWN) continue;
+        Eigen::Vector2d point;
+        indexToPos(cell,point);
+        if (disc && (point-center).squaredNorm()>radius*radius+1e-12) continue;
+        if (!disc && ((point.array()<low.array()).any() || (point.array()>high.array()).any()))
+          continue;
+        // No votes or new frontier source. The first actual return takes over.
+        md_->occupancy_buffer_[adr]=0.;
+        md_->visited_only_[adr]=true;
+        lower=lower.cwiseMin(point);
+        upper=upper.cwiseMax(point);
+      }
     }
+  };
+  const auto extent=Eigen::Vector2d::Constant(radius);
+  fill(center-extent,center+extent,true);
+  if (map_ros_->blind_zone_free_) {
+    // The operator checked this rectangle at the RGB-D world origin.
+    // Never translate or rotate it with later poses. Only include whole cells.
+    const double half=.5*mp_->resolution_;
+    fill({-.21375-.40+half,-.315-.40+half},{.21375+.60-half,.385+.40-half},false);
   }
 }
 

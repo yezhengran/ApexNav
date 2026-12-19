@@ -82,7 +82,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   body_planning_=node_->get_parameter("navigation.body_planning").as_bool();
   supervised_retreat_=node_->get_parameter("navigation.supervised_retreat").as_bool();
   retreat_used_=false;
-  straight_since_={};
+  forward_block_route_=0;
   if ((body_planning_ && !turn_replan_) || (supervised_retreat_ && !body_planning_))
     throw std::invalid_argument("Body planning and supervised retreat require physical recovery");
   recovery_={};
@@ -374,10 +374,11 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
             return;
           }
         }
-        if (supervised_retreat_ && !retreat_used_ && msg->reason=="recent_straight" &&
-            !msg->blocked && msg->episode_token && msg->episode_token==continuous_route_.episode_token &&
-            msg->route_id==continuous_route_.route_id && age>=0 && age<=300000000)
-          straight_since_=std::chrono::steady_clock::now();
+        if (forward_block_route_ && !msg->blocked && msg->episode_token &&
+            msg->episode_token==continuous_route_.episode_token && msg->route_id==continuous_route_.route_id &&
+            age>=0 && age<=300000000 && (msg->reached || msg->reason=="visual_timeout" ||
+              (msg->route_id>forward_block_route_ && continuous_route_.mode==1 && !msg->stopped)))
+          forward_block_route_=0;
         if (continuous_route_.mode==4 && msg->stopped && msg->reached && !msg->blocked &&
             msg->episode_token && msg->episode_token==continuous_route_.episode_token &&
             msg->route_id==continuous_route_.route_id && age>=0 && age<=300000000 &&
@@ -411,10 +412,23 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
             if (msg->reason.rfind("pivot_right_blocked ",0)==0) blocked_turn=-1;
           }
           recovery_.reject(expl_manager_->ed_->next_pos_,blocked_turn);
-          if (supervised_retreat_ && !retreat_used_ && blocked_turn &&
+          const auto now=std::chrono::steady_clock::now();
+          const Vector2d here=fd_->odom_pos_.head<2>();
+          if (supervised_retreat_ && continuous_route_.mode==1 &&
+              msg->reason.rfind("forward_blocked ",0)==0) {
+            forward_block_route_=msg->route_id;
+            forward_block_time_=now;
+            forward_block_position_=here;
+          }
+          // Only measured, rejected commands count. Never infer a blockage from
+          // a route-search failure, a grid timeout or merely having a straight trail.
+          if (supervised_retreat_ && !retreat_used_ && blocked_turn && forward_block_route_ &&
+              msg->route_id>forward_block_route_ && now-forward_block_time_<=10s &&
+              (here-forward_block_position_).norm()<=.02 &&
               msg->reason.find(" retreat_available")!=std::string::npos) {
+            forward_block_route_=0;
             retreat_used_=true;
-            retreat_since_=std::chrono::steady_clock::now();
+            retreat_since_=now;
             continuousMotion(4,"supervised_retreat");
           } else continuousHold("obstacle_replan");
         }
@@ -912,21 +926,30 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
       r.active=false;
       r.looked_back=r.turning=true;
       const int side=r.preferred_turn ? r.preferred_turn : 1;
-      r.heading=std::remainder(fd_->odom_yaw_+side*5.*M_PI/6.,2.*M_PI);
-      if (body_planning_ && !footprint.pivot(base,fd_->odom_yaw_,r.heading)) {
-        r.heading=std::remainder(fd_->odom_yaw_-side*5.*M_PI/6.,2.*M_PI);
-        if (!footprint.pivot(base,fd_->odom_yaw_,r.heading)) {
-          const auto now=std::chrono::steady_clock::now();
-          if (supervised_retreat_ && !retreat_used_ && now-straight_since_<500ms) {
-            // No viable frontier or turn. Request a pause, never a motor command.
-            retreat_used_=true;
-            retreat_since_=now;
-            continuousMotion(4,"turn_clearance_retreat");
-            kept_frontier=true;
-            return FINAL_RESULT::EXPLORE;
+      bool found=false;
+      auto test_turn=footprint;
+      Eigen::Vector2i hit(-1,-1);
+      test_turn.risk=[&](const Eigen::Vector2i& cell) {
+        if (!map->bodyRisk(cell)) return false;
+        hit=cell;
+        return true;
+      };
+      for (int degrees : {150,90,60,30}) {
+        for (int sign : {side,-side}) {
+          r.heading=std::remainder(fd_->odom_yaw_+sign*degrees*M_PI/180.,2.*M_PI);
+          if (!body_planning_ || test_turn.pivot(base,fd_->odom_yaw_,r.heading)) {
+            found=true;
+            break;
           }
-          return FINAL_RESULT::STUCKING;
+          RCLCPP_INFO(node_->get_logger(),"Pivot precheck rejected %+d deg at grid index (%d,%d), occupancy=%d",
+                      sign*degrees,hit.x(),hit.y(),map->getOccupancy(hit));
         }
+        if (found) break;
+      }
+      if (!found) {
+        RCLCPP_WARN(node_->get_logger(),"No feasible frontier or pivot at (%.3f, %.3f), no retreat from planner precheck",
+                    base.x(),base.y());
+        return FINAL_RESULT::STUCKING;
       }
       r.goal=base;
     } else {

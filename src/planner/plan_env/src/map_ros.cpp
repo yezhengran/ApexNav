@@ -143,6 +143,13 @@ void MapROS::init()
   visited_radius_m_=node_->get_parameter("map_ros/visited_radius_m").as_double();
   if (!std::isfinite(visited_radius_m_) || visited_radius_m_<0. || visited_radius_m_>.25)
     throw std::invalid_argument("Invalid visited radius");
+  if (!node_->has_parameter("map_ros/blind_zone_free"))
+    node_->declare_parameter("map_ros/blind_zone_free",false);
+  blind_zone_free_=node_->get_parameter("map_ros/blind_zone_free").as_bool();
+  if (blind_zone_free_ && (visited_radius_m_<=0. || !binary20_ ||
+      !node_->has_parameter("navigation.body_planning") ||
+      !node_->get_parameter("navigation.body_planning").as_bool()))
+    throw std::invalid_argument("Blind zone requires a physical binary20 session with body planning and visited cells");
   if (visited_radius_m_>0.) {
     if (!binary20_ || map_->mp_->min_occupancy_log_<=0.)
       throw std::invalid_argument("Visited cells require binary20 with an occupancy threshold above 0.5");
@@ -434,7 +441,8 @@ void MapROS::publishOccupancyGrids()
       if (!ground_.uncertain[i] && !inferred && !suppressed) continue;
       const auto cell=map_->addressToIdx(i);
       auto& value=grid.data[cell.y()*grid.info.width+cell.x()];
-      // Pose-derived free space must not authorize motion into unmeasured cells.
+      // Keep inferred cells distinct from measured floor. The local guard
+      // has its own body geometry and the operator-verified start region.
       if (suppressed) value=100;
       else if (value!=100) value=ground_.uncertain[i] ? 50 : -1;
     }

@@ -151,6 +151,9 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_frontier_heartbeats_keep_route_until_reached_or_blocked(self):
         self.shared_planner(stable=True,measured=True,soft=True,asynchronous=True,progress=True)
 
+    def test_pivot_without_rejected_forward_never_enters_retreat(self):
+        self.shared_planner(visible=True,stable=True,measured=True,reroute=True,directional=True,retreat='pivot')
+
     def test_supervised_pivot_pause_replans_only_on_stopped_ack(self):
         self.shared_planner(visible=True,stable=True,measured=True,reroute=True,directional=True,retreat=True)
 
@@ -308,11 +311,20 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 status_pub.publish(ContinuousStatus(
                                     header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
                                     episode_token=42,route_id=routes[-1].route_id,blocked=True,stopped=True,
-                                    reason=('pivot_left_blocked synthetic retreat_available' if retreat else
+                                    reason=('forward_blocked synthetic' if retreat is True else
+                                            'pivot_left_blocked synthetic retreat_available' if retreat else
                                             'pivot_left_blocked synthetic' if directional else '')))
                                 spin(.05)
                             spin(.8)
                             if retreat:
+                                self.assertFalse(any(r.mode==4 for r in routes))
+                            if retreat is True:
+                                self.assertEqual(routes[-1].mode,3)
+                                status_pub.publish(ContinuousStatus(
+                                    header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
+                                    episode_token=42,route_id=routes[-1].route_id,blocked=True,stopped=True,
+                                    reason='pivot_left_blocked synthetic retreat_available'))
+                                spin(.5)
                                 self.assertEqual((routes[-1].mode,routes[-1].reason),(4,'supervised_retreat'))
                                 rid=routes[-1].route_id
                                 for stopped in (False,True):
@@ -537,9 +549,12 @@ class ContinuousNavigationROS(unittest.TestCase):
         if self.v!=0:self.last_move=now""").replace(
                             "    def checked_continuous_command(self,pose,cmd):", """    def check_retreat(self,p):pass
     def checked_continuous_command(self,pose,cmd):
+        from real_world_test_example.action_execution import MeasuredBlock
+        if cmd[0]>0 and IO.instance.x>.11 and not getattr(self,'turned',False):
+            raise MeasuredBlock('synthetic forward conflict')
         if cmd[1] and not cmd[0]:
-            from real_world_test_example.action_execution import CollisionBlocked
-            raise CollisionBlocked('synthetic pivot conflict')""")
+            self.turned=True
+            raise MeasuredBlock('synthetic pivot conflict')""")
                         self.assertIn('node.SupervisedCanIO=IO;',script)
                     if fault == 'async-can-delay':
                         script = script.replace("'--max-turn-deg','360',","'--no-turn-limit',").replace(
@@ -582,7 +597,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                                             and any(s.reason=='visual_ready' for s in statuses)):
                                         revision,mode,reason=3,1,'navigation'
                                 if fault=='retreat':
-                                    if elapsed>5.: revision,mode,reason=2,3,'turn_to_replan'
+                                    if any(s.reason.startswith('forward_blocked ') for s in statuses):
+                                        revision,mode,reason=2,3,'turn_to_replan'
                                     if any(s.reason.endswith(' retreat_available') for s in statuses):
                                         revision,mode,reason=3,4,'supervised_retreat'
                                     if (root/'retreat-request.json').exists() and not (root/'retreat-clear.json').exists():
@@ -611,6 +627,10 @@ class ContinuousNavigationROS(unittest.TestCase):
                         rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
                         rev=[r for r in rows if r['command_mm_mrad_s'][0]<0]
                         self.assertTrue(rev,detail)
+                        forward=next(r for r in rows if r['reason'].startswith('forward_blocked '))
+                        turn=next(r for r in rows if r['reason'].endswith(' retreat_available'))
+                        self.assertLess(forward['stamp_ns'],turn['stamp_ns'])
+                        self.assertLess(turn['stamp_ns'],rev[0]['stamp_ns'])
                         self.assertTrue(all(r['route_id']==3 and r['command_mm_mrad_s']==[-10,0] for r in rev))
                         self.assertTrue(any(r['reason']=='retreat_complete' and r['stopped'] for r in rows))
                         self.assertTrue(any(r['route_id']==4 and r['command_mm_mrad_s'][0]>0 for r in rows))

@@ -153,7 +153,9 @@ private:
   int planMeasuredApproach(const Vector2d& base, double yaw);
   bool turn_replan_=false, directional_replan_=false, fallback_path_=false;
   bool body_planning_=false, supervised_retreat_=false, retreat_used_=false;
-  std::chrono::steady_clock::time_point retreat_since_{}, straight_since_{};
+  std::chrono::steady_clock::time_point retreat_since_{}, forward_block_time_{};
+  uint64_t forward_block_route_=0;
+  Vector2d forward_block_position_=Vector2d::Zero();
   FrontierRecovery recovery_;
   FrontierProgress frontier_progress_;
   double frontier_progress_s_=0.;

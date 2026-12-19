@@ -5,7 +5,7 @@ import math
 import threading
 import time
 
-from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, PoseBacklogWait, GridTimingError
+from .action_execution import StopProbe, CollisionBlocked, MeasuredBlock, PoseTimingError, PoseBacklogWait, GridTimingError
 from .action_executor_node import CommandWatchdog
 from .continuous_control import Follower
 from .environment_pose import ADAPTIVE_VISUAL_AGE_MS, relative_motion
@@ -347,6 +347,8 @@ def run_stream(node, args, io, sensors, cancelled):
                     blocked_since = clear_since = last_block = None
                 backing = current_route is not None and current_route['mode']==4
                 if retreat:
+                    if recovering or waiting_for_pose or watchdog.inhibited:
+                        retreat.clear_block()
                     if backing:
                         if recovering or waiting_for_pose or watchdog.inhibited:
                             raise StopProbe('Retreat needs uninterrupted localization and map')
@@ -388,7 +390,11 @@ def run_stream(node, args, io, sensors, cancelled):
                         if backing: raise StopProbe('Retreat obstructed') from exc
                         follower.try_alternative_turn(pose, command, sensors.checked_continuous_command)
                         last_block = blocked_reason(exc, command, follower.grid_only)
-                        if retreat: last_block = retreat.offer_for_pivot(last_block,current_route,pose,tick)
+                        if retreat:
+                            if isinstance(exc,MeasuredBlock):
+                                last_block=retreat.measured_block(last_block,current_route,pose,command,tick)
+                            else:
+                                retreat.clear_block()
                         command = (0, 0)
                         blocked_since = tick if blocked_since is None else blocked_since
                         clear_since = None
@@ -465,9 +471,6 @@ def run_stream(node, args, io, sensors, cancelled):
                     recovery_reason = recovery.status(current_route,stopped,feedback,pose) if recovery else ''
                     if recovery_reason:
                         stopped = recovery_reason == 'visual_ready'
-                    if (retreat and not recovering and not waiting_for_pose and not last_block and
-                            not recovery_reason and retreat.recent_straight(current_route,pose,tick)):
-                        recovery_reason='recent_straight'
                     if retreat and backing and retreat.result and stopped:
                         io.feedback.reversing=False
                         follower.reached=True
@@ -485,6 +488,7 @@ def run_stream(node, args, io, sensors, cancelled):
                         distance_m=follower.distance, turn_rad=follower.turn,
                         raw_pose_path_length_m=follower.raw_distance,
                         grid_stamp_s=pose.get('collision_stamp_s') if follower.grid_only else None,
+                        clearance=getattr(sensors,'last_clearance',None) if follower.grid_only else None,
                         grid_timeout_stage=recovery.grid_fault if recovery else None,
                         waiting_for_fresh_pose=waiting_for_pose, settling_hold=zero_only,
                         alternative_turn_target_rad=follower.alternative_target,
@@ -518,6 +522,7 @@ def run_stream(node, args, io, sensors, cancelled):
             rematch_events=recovery.rematch_events if recovery else [],
             early_brakes=watchdog.brake_count, slow_ticks=slow_ticks,
             blocked_reason=last_block, last_collision_reason=last_block_reason,
+            last_clearance=getattr(sensors,'last_clearance',None) if follower.grid_only else None,
             retreat_result=retreat.result if retreat else None,
             alternative_turn_count=follower.alternative_turn_count), indent=2)+'\n')
         node.destroy_subscription(route_sub); node.destroy_subscription(heartbeat_sub)

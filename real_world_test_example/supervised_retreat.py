@@ -17,11 +17,13 @@ class Retreat:
         self.root, self.token = root, token
         self.trail = deque(maxlen=600)
         self.offer = self.route = self.request = self.started = self.result = None
-        self.anchor = self.wheels = self.recent = self.reason = None
+        self.anchor = self.wheels = self.forward_block = None
 
     def record(self, pose, command, now):
         if self.route is not None:
             return
+        if command!=(0,0):
+            self.clear_block()
         if not self.trail or self.trail[-1][0] != pose['sequence']:
             self.trail.append((pose['sequence'], now, dict(pose), command[0]))
 
@@ -41,31 +43,38 @@ class Retreat:
                 return advanced
         return False
 
-    def recent_straight(self, route, pose, now):
-        if self.route is None and route and route['mode'] in (1,3) and self.straight(pose,now):
-            self.recent=(route['id'],now,dict(pose))
-            return True
-        return False
+    def clear_block(self):
+        self.forward_block=self.offer=None
 
-    def offer_for_pivot(self, reason, route, pose, now):
-        if (self.route is None and reason.startswith(('pivot_left_blocked ', 'pivot_right_blocked '))
-                and route['mode'] in (1,3) and self.straight(pose,now)):
-            self.offer = (route['id'], now, dict(pose))
+    def measured_block(self, reason, route, pose, command, now):
+        """Called only when a nonzero reference was rejected by a measured cell."""
+        if self.route is not None or not route or route['token']!=self.token:
+            return reason
+        v,w=command
+        if v>0 and route['mode']==1:
+            self.offer=None
+            self.forward_block=(route['id'],now,dict(pose))
+            return 'forward_blocked '+reason
+        if (not self.forward_block or v or not w or route['mode'] not in (1,3) or
+                not reason.startswith(('pivot_left_blocked ', 'pivot_right_blocked '))):
+            return reason
+        revision,stamp,anchor=self.forward_block
+        delta=relative_motion(anchor,pose)
+        if (revision<route['id'] and 0<=now-stamp<=10. and delta['displacement_m']<=.02
+                and abs(delta['angle_deg'])<=2 and self.straight(pose,now)):
+            self.offer=(route['id'],now,dict(pose))
             return reason+' retreat_available'
         return reason
 
     def step(self, route, pose, now, stopped, feedback, remaining):
         if self.route is None:
-            self.reason=route['reason']
-            if self.reason=='turn_clearance_retreat':
-                self.offer = self.recent if self.straight(pose,now) else None
-            elif self.reason!='supervised_retreat':
+            if route['reason']!='supervised_retreat':
                 raise StopProbe('Invalid retreat request')
             if not self.offer or not (self.offer[0] < route['id'] and 0 <= now-self.offer[1] < 1.):
                 raise StopProbe('No matching local retreat offer')
             self.route = route['id']
         if (self.route != route['id'] or route['token'] != self.token or route['mode'] != 4 or
-                route['reason'] != self.reason or route['points']):
+                route['reason'] != 'supervised_retreat' or route['points']):
             raise StopProbe('Unexpected retreat revision')
         if self.result:
             if now-self.started > 9.:
