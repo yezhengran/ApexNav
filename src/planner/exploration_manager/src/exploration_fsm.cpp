@@ -33,6 +33,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.stabilize_approach", false);
     node_->declare_parameter("navigation.measured_approach", false);
     node_->declare_parameter("navigation.turn_replan", false);
+    node_->declare_parameter("navigation.directional_replan", false);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
     node_->declare_parameter("review.late_step", 350);
@@ -59,6 +60,9 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   turn_replan_=node_->get_parameter("navigation.turn_replan").as_bool();
   if (turn_replan_ && !measured_approach_)
     throw std::invalid_argument("Frontier recovery requires measured physical approach");
+  directional_replan_=node_->get_parameter("navigation.directional_replan").as_bool();
+  if (directional_replan_ && !turn_replan_)
+    throw std::invalid_argument("Directional replanning requires physical turn recovery");
   recovery_={};
   approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
@@ -358,7 +362,12 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
         approach_.reset();
         if (turn_replan_ && !active_view_.id &&
             (continuous_route_.mode==1 || continuous_route_.mode==3)) {
-          recovery_.reject(expl_manager_->ed_->next_pos_);
+          int blocked_turn=0;
+          if (directional_replan_) {
+            if (msg->reason.rfind("pivot_left_blocked ",0)==0) blocked_turn=1;
+            if (msg->reason.rfind("pivot_right_blocked ",0)==0) blocked_turn=-1;
+          }
+          recovery_.reject(expl_manager_->ed_->next_pos_,blocked_turn);
           continuousHold("obstacle_replan");
         }
         if (continuous_route_.mode == 2) {
@@ -764,7 +773,8 @@ int ExplorationFSM::validatePhysicalRoute(int result)
       if (r.looked_back || !free(index(base))) return FINAL_RESULT::STUCKING;
       r.active=false;
       r.looked_back=r.turning=true;
-      r.heading=std::remainder(fd_->odom_yaw_+5.*M_PI/6.,2.*M_PI);
+      const int side=r.preferred_turn ? r.preferred_turn : 1;
+      r.heading=std::remainder(fd_->odom_yaw_+side*5.*M_PI/6.,2.*M_PI);
       r.goal=base;
     } else {
       const Vector2d delta=path[1]-base;
@@ -772,6 +782,7 @@ int ExplorationFSM::validatePhysicalRoute(int result)
       r.turning=std::abs(std::remainder(r.heading-fd_->odom_yaw_,2*M_PI))>.35;
     }
     r.needs_turn=false;
+    r.preferred_turn=0;
     ed->next_best_path_=std::move(path);
   }
   ed->selected_object_id_=-1;

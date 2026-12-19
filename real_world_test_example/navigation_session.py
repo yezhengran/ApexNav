@@ -53,6 +53,8 @@ def arguments(argv=None):
     p.add_argument('--execute', action='store_true')
     p.add_argument('--rgbd-only', action=argparse.BooleanOptionalAction, default=None,
                    help='Use live RGB-D occupancy for planning and clearance, without opening the laser')
+    p.add_argument('--directional-replan', action='store_true',
+                   help='After a blocked pivot, search for paths starting in the other direction')
     p.add_argument('--async-can-receive', action=argparse.BooleanOptionalAction, default=None)
     p.add_argument('--recovery-seconds', type=int, choices=(3,6,12))
     p.add_argument('--async-mapping', action=argparse.BooleanOptionalAction, default=None,
@@ -123,6 +125,8 @@ def arguments(argv=None):
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
     observed = args.rgbd_only and args.height_policy=='observed20'
+    if args.directional_replan and not observed:
+        p.error('Directional replanning requires pure RGB-D observed20 navigation')
     if args.async_mapping is None: args.async_mapping=observed
     if args.horizontal_range_m is None: args.horizontal_range_m=3. if observed else 0.
     if (args.async_mapping or args.horizontal_range_m!=0.) and not observed:
@@ -302,6 +306,7 @@ def ros_run(args):
             *(['measured_approach:=true'] if args.measured_approach else []),
             *(['soft_inflation:=true'] if args.soft_inflation else []),
             *(['turn_replan:=true'] if args.rgbd_only else []),
+            *(['directional_replan:=true'] if args.directional_replan else []),
             *([f'odom_max_age_ms:={args.odom_max_age_ms}'] if visual and adaptive else []),
             f'stabilize_approach:={str(args.navigation_style == "smooth").lower()}',
             f'occupancy_source:={args.occupancy_source}',
@@ -317,6 +322,7 @@ def ros_run(args):
             *(['--require-measured-approach'] if args.measured_approach else []),
             *(['--require-soft-inflation'] if args.soft_inflation else []),
             *(['--require-turn-replan'] if args.rgbd_only else []),
+            *(['--require-directional-replan'] if args.directional_replan else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
             *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
             '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
@@ -346,6 +352,7 @@ def ros_run(args):
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+            directional_replan=args.directional_replan,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
@@ -425,6 +432,7 @@ def host_run(args):
                 ROOT/'src/planner/exploration_manager/src/exploration_manager.cpp'])
         if ((args.height_policy!='legacy' and 'map_ros/height_policy' not in launch.read_text()) or
                 (args.rgbd_only and 'navigation.turn_replan' not in launch.read_text()) or
+                (args.directional_replan and 'navigation.directional_replan' not in launch.read_text()) or
                 (args.ground_free and 'map_ros/ground_free' not in launch.read_text()) or
                 (args.measured_approach and 'navigation.measured_approach' not in launch.read_text())):
             raise RuntimeError('Use a matching floor mapping / measured approach overlay before starting sensors')
@@ -432,6 +440,7 @@ def host_run(args):
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
         map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+        directional_replan=args.directional_replan,
         async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
         horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
@@ -464,6 +473,7 @@ def host_run(args):
             '--horizontal-range-m',str(args.horizontal_range_m),
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--rgbd-only'] if args.rgbd_only else []),
+            *(['--directional-replan'] if args.directional_replan else []),
             *(['--ground-free'] if args.ground_free else []),
             *(['--measured-approach'] if args.measured_approach else []),
             '--visual-recovery' if args.visual_recovery else '--no-visual-recovery',
@@ -535,6 +545,7 @@ def main(argv=None):
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+            directional_replan=args.directional_replan,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
             ground_free=args.ground_free, measured_approach=args.measured_approach,

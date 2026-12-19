@@ -150,7 +150,7 @@ private:
   bool measured_approach_ = false, terminal_route_ = false, approach_wait_ = false;
   std::chrono::steady_clock::time_point wait_since_{};
   int planMeasuredApproach(const Vector2d& base, double yaw);
-  bool turn_replan_=false, fallback_path_=false;
+  bool turn_replan_=false, directional_replan_=false, fallback_path_=false;
   FrontierRecovery recovery_;
   int validatePhysicalRoute(int result);
   ApproachStability approach_;

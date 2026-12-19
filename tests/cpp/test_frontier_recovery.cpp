@@ -24,4 +24,25 @@ int main() {
   assert(r.plan(start,0.,origin,.05,free,unknown).empty());
   assert(FrontierRecovery{}.plan(start,0.,origin,.05,[](Vector2i){return false;},unknown).empty());
   assert(FrontierRecovery{}.plan(start,0.,origin,.05,free,[](Vector2i){return false;}).empty());
+
+  // The nearer opening requires a right pivot. A right obstruction must
+  // select the other opening, even if that route scores lower.
+  auto room=[](Vector2i c) {
+    return c.x()>=190 && c.x()<=210 && c.y()>=179 && c.y()<=235;
+  };
+  auto edges=[](Vector2i c){return c.x()==200 && (c.y()==178 || c.y()==236);};
+  auto south=[](Vector2i c){return c.x()==200 && c.y()==178;};
+  auto band=[](Vector2i){return false;};
+  for (int blocked : {-1,1}) {
+    FrontierRecovery f;
+    f.reject(Vector2d(1.,0.),blocked);
+    auto p=f.plan(start,2*M_PI,origin,.05,room,edges,band);
+    assert(p.size()>=2 && (p[1]-start).y()*blocked<0);
+    assert(approachClear(start,p,.05,index,room));
+  }
+  FrontierRecovery f;
+  f.reject(Vector2d(1.,0.),-1);
+  assert(f.plan(start,0.,origin,.05,room,south,band).empty());
+  f.reject(Vector2d(1.,0.));
+  assert(f.preferred_turn==0 && f.plan(start,0.,origin,.05,room,south,band).size()>=2);
 }

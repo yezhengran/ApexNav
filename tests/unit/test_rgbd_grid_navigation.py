@@ -16,7 +16,7 @@ from real_world_test_example.action_execution import (
 from real_world_test_example.action_executor_node import arguments, check_starting_footprint, Feedback
 from real_world_test_example.tracer_move_10cm import QueuedCanFrame
 from real_world_test_example.continuous_control import Follower
-from real_world_test_example.continuous_executor import CanFeedbackReader, VisualRecovery
+from real_world_test_example.continuous_executor import CanFeedbackReader, VisualRecovery, blocked_reason
 from real_world_test_example.environment_pose import EnvironmentReceiver
 from real_world_test_example.probe_sensors import ProbeSensors
 from real_world_test_example.rgbd_grid_navigation import GridSensors, INFLATION
@@ -99,6 +99,17 @@ class GridMode(unittest.TestCase):
         self.assertEqual(session.arguments(['--no-rgbd-only']).height_policy,'legacy')
         with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
             session.arguments(['--no-rgbd-only','--height-policy','floor20'])
+
+    def test_pivot_direction_only_for_pure_turns_in_camera_profiles(self):
+        error=CollisionBlocked('occupied')
+        self.assertEqual(blocked_reason(error,(0,4),True),'pivot_left_blocked occupied')
+        self.assertEqual(blocked_reason(error,(0,-4),True),'pivot_right_blocked occupied')
+        self.assertEqual(blocked_reason(error,(1,-4),True),'occupied')
+        self.assertEqual(blocked_reason(error,(0,-4),False),'occupied')
+        self.assertFalse(session.arguments(['--rgbd-only']).directional_replan)
+        self.assertTrue(session.arguments(['--rgbd-only','--directional-replan']).directional_replan)
+        with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+            session.arguments(['--no-rgbd-only','--directional-replan'])
 
     def test_async_camera_defaults_and_legacy_replay(self):
         new=session.arguments(['--rgbd-only'])

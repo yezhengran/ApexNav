@@ -38,6 +38,7 @@ def generate_launch_description():
     range_arg = DeclareLaunchArgument('horizontal_range_m', default_value='0.0')
     soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
+    directional_arg = DeclareLaunchArgument('directional_replan', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     odom_age_arg = DeclareLaunchArgument('odom_max_age_ms', default_value='250', choices=['250','400'])
     visual_recovery_arg = DeclareLaunchArgument('visual_recovery', default_value='false', choices=['true','false'])
@@ -113,6 +114,7 @@ def generate_launch_description():
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
                 'navigation.soft_inflation': ParameterValue(LaunchConfiguration('soft_inflation'), value_type=bool),
                 'navigation.turn_replan': ParameterValue(LaunchConfiguration('turn_replan'), value_type=bool),
+                'navigation.directional_replan': ParameterValue(LaunchConfiguration('directional_replan'), value_type=bool),
                 'map_ros/publish_occupancy_grid': True,
                 'map_ros/cx': LaunchConfiguration('cx_'),
                 'map_ros/cy': LaunchConfiguration('cy_'),
@@ -205,6 +207,7 @@ def generate_launch_description():
         height_arg,
         measured_arg,
         reroute_arg,
+        directional_arg,
         soft_arg,
         async_arg,
         range_arg,

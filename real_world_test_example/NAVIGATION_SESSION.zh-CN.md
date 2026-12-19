@@ -48,6 +48,16 @@
 使用 `--height-policy floor20` 复查第 022 轮低矮表面记未知的逻辑，`--height-policy legacy` 复查第 021 轮。仿真、雷达和直接启动的历史 ROS
 映射测试保持原配置。运行前通过 `source.json` 及规划节点参数核对使用的模式。
 
+### 受阻后按转向方向重规划
+
+纯 RGB-D 的 `observed20` 可显式加 `--directional-replan`。执行器先停车，把受阻的原地转向
+方向随对应路线编号上报。规划器在下一次恢复时，按连通性和探索得分检查最多 64 个候选，
+只接受简化路径的首段转向与受阻方向相反且角度明确的路线。若无合适路径，
+沿用一次转身观察的机会，转向同样避开受阻方向。最多三次恢复，不倒车，不跳过实时避障。
+带线速度的行驶、全景补图和主动观测保留各自原有的受阻处理。未加开关时沿用第 024 轮行为。
+需要包含 `navigation.directional_replan` 的新构建，例如 `outputs/build/fav-pivot-20261219/install/setup.bash`。
+[第 024 轮记录与回放](../docs/experiments/2026-12-19-tracer-plant-024.zh-CN.md)列出了转向角度与车身外廓假设。
+
 ### 异步建图与水平距离
 
 纯相机 `observed20` 默认使用 `--async-mapping --horizontal-range-m 3.0`。

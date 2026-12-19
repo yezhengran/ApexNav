@@ -237,6 +237,15 @@ class SettlingHold:
         return True
 
 
+def blocked_reason(error, command, grid_only):
+    # Send the rejected, pre-brake pivot direction to the planner. A moving
+    # curve, even with steering, must not rule out an in-place turn.
+    linear, angular = command
+    if grid_only and not linear and angular:
+        return ('pivot_left_blocked ' if angular>0 else 'pivot_right_blocked ')+str(error)
+    return str(error)
+
+
 def route_data(msg):
     return dict(token=msg.episode_token, id=msg.route_id, mode=msg.mode,
         stamp_ns=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec,
@@ -358,10 +367,10 @@ def run_stream(node, args, io, sensors, cancelled):
                         command = (0, 0)
                     except CollisionBlocked as exc:
                         follower.try_alternative_turn(pose, command, sensors.checked_continuous_command)
+                        last_block = blocked_reason(exc, command, follower.grid_only)
                         command = (0, 0)
                         blocked_since = tick if blocked_since is None else blocked_since
                         clear_since = None
-                        last_block = str(exc)
                         last_block_reason = last_block
                     geometry_end = time.monotonic()
                 if blocked_since is not None and tick-blocked_since > 10.:

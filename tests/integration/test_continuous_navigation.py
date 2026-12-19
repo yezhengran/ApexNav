@@ -139,6 +139,9 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_grid_block_invokes_turn_and_replan_without_backing(self):
         self.shared_planner(visible=True,stable=True,measured=True,reroute=True)
 
+    def test_directional_replan_responds_to_signed_pivot_block(self):
+        self.shared_planner(visible=True,stable=True,measured=True,reroute=True,directional=True)
+
     def test_soft_inflation_accepts_known_free_approach_inside_band(self):
         self.shared_planner(visible=True,stable=True,measured=True,soft=True)
 
@@ -146,11 +149,12 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True)
 
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
-                       asynchronous=False):
+                       asynchronous=False, directional=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
                 *(['turn_replan:=true','planning_inflation:=0.515'] if reroute else []),
+                *(['directional_replan:=true'] if directional else []),
                 # Widen the synthetic wall's preference band to cover the 50 cm stop pose.
                 *(['turn_replan:=true','planning_inflation:=0.85','soft_inflation:=true',
                    'height_policy:='+('observed20' if asynchronous else 'floor20')] if soft else []),
@@ -280,12 +284,14 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 if routes[-1].reason!='measured_approach': break
                                 status_pub.publish(ContinuousStatus(
                                     header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
-                                    episode_token=42,route_id=routes[-1].route_id,blocked=True,stopped=True))
+                                    episode_token=42,route_id=routes[-1].route_id,blocked=True,stopped=True,
+                                    reason='pivot_left_blocked synthetic' if directional else ''))
                                 spin(.05)
                             spin(.8)
                             self.assertEqual(routes[-1].reason,'turn_to_replan')
                             self.assertEqual(routes[-1].mode,3)
                             self.assertGreater(abs(routes[-1].heading),.35)
+                            if directional:self.assertLess(routes[-1].heading,-.35)
                             self.assertFalse(routes[-1].points)
                             self.assertNotIn(4,results)
                             return
@@ -531,7 +537,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 self.assertEqual((event['hold_route'],event['new_route']),(2,3))
                             if fault in ('control-delay','async-can-delay'):
                                 m=json.loads((run/'continuous-metrics.json').read_text())
-                                self.assertEqual(m['early_brakes'], 1)
+                                self.assertEqual(m['early_brakes'], 1, m['slow_ticks'])
                                 if fault=='async-can-delay':
                                     self.assertTrue(m['async_can_receive'])
                                     self.assertIsNone(m['can_reader_error'])

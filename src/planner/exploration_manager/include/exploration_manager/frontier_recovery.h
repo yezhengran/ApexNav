@@ -1,5 +1,6 @@
 #pragma once
 #include <exploration_manager/approach_stability.h>
+#include <algorithm>
 #include <queue>
 #include <tuple>
 #include <limits>
@@ -42,12 +43,14 @@ struct FrontierRecovery {
   bool active=false, turning=false, needs_turn=false, looked_back=false;
   double heading=0.;
   int attempts=0;
+  int preferred_turn=0;  // +1 left, -1 right, for the next recovery only.
 
   bool excluded(const Point& p) const {
     for (const auto& banned:rejected) if ((p-banned).norm()<.55) return true;
     return false;
   }
-  void reject(const Point& end) {
+  void reject(const Point& end, int blocked_turn=0) {
+    preferred_turn=blocked_turn>0 ? -1 : (blocked_turn<0 ? 1 : 0);
     if (end.allFinite() && !excluded(end)) {
       rejected.push_back(end);
       if (rejected.size()>8) rejected.erase(rejected.begin());
@@ -79,6 +82,8 @@ struct FrontierRecovery {
     int best=-1;
     bool retaining=false;
     double score=-1e9;
+    const int side=needs_turn ? preferred_turn : 0;
+    std::vector<std::pair<double,int>> candidates;
     while (!open.empty()) {
       const auto [g,order,k]=open.top();
       open.pop();
@@ -109,19 +114,36 @@ struct FrontierRecovery {
       const Point d=p-base;
       const double diff=std::abs(std::remainder(std::atan2(d.y(),d.x())-yaw,2.*M_PI));
       if (needs_turn && diff<.8) continue;
-      const double value=.12*gain-res*cost[k]+(needs_turn ? .35 : -.12)*diff;
+      const double value=.12*gain-res*cost[k]+(needs_turn && !side ? .35 : -.12)*diff;
+      if (side) candidates.emplace_back(value,k);
       if (value>score) {score=value;best=k;}
     }
     if (best<0) return {};
-    std::vector<Point> backward;
-    for (int k=best;k!=root;k=parent[k]) backward.push_back(point(k));
-    if (inflated && retaining && !backward.empty()) backward.front()=goal;
-    auto path=simplifyGridPath(base,backward,res,index,free,inflated);
-    if (inflated && !retaining && !trimFrontierView(path,point(best))) return {};
-    if (path.size()<2) return {};
-    active=true;
-    goal=path.back();
-    return path;
+    if (!side) candidates.emplace_back(score,best);
+    else std::stable_sort(candidates.begin(),candidates.end(),
+        [](const auto& a,const auto& b){return a.first>b.first;});
+    // The frontier bearing can disagree with the first leg around a corner.
+    // Check the actual simplified path. Bound work on a highly fragmented map.
+    size_t tested=0;
+    for (const auto& candidate : candidates) {
+      if (++tested>64) break;
+      const int dest=candidate.second;
+      std::vector<Point> backward;
+      for (int k=dest;k!=root;k=parent[k]) backward.push_back(point(k));
+      if (inflated && retaining && !backward.empty()) backward.front()=goal;
+      auto path=simplifyGridPath(base,backward,res,index,free,inflated);
+      if (inflated && !retaining && !trimFrontierView(path,point(dest))) continue;
+      if (path.size()<2) continue;
+      if (side) {
+        const Point first=path[1]-base;
+        const double turn=side*std::remainder(std::atan2(first.y(),first.x())-yaw,2.*M_PI);
+        if (!(turn>.35 && turn<M_PI-.12)) continue;
+      }
+      active=true;
+      goal=path.back();
+      return path;
+    }
+    return {};
   }
 };
 }  // namespace apexnav_planner
