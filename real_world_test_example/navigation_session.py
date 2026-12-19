@@ -59,6 +59,8 @@ def arguments(argv=None):
     p.add_argument('--recovery-seconds', type=int, choices=(3,6,12))
     p.add_argument('--async-mapping', action=argparse.BooleanOptionalAction, default=None,
                    help='Integrate RGB-D independently and plan on complete snapshots')
+    p.add_argument('--visited-radius-m', type=float,
+                   help='Fill planning unknowns around the exposure-time base position (binary20 default 0.25 m, 0 disables)')
     p.add_argument('--horizontal-range-m', type=float,
                    help='Horizontal camera range for new occupancy and object evidence (default 3 m, 0 disables)')
     p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
@@ -126,6 +128,10 @@ def arguments(argv=None):
         args.height_policy='binary20' if args.rgbd_only else 'legacy'
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
+    if args.visited_radius_m is None:
+        args.visited_radius_m=.25 if args.height_policy=='binary20' else 0.
+    if not 0. <= args.visited_radius_m <= .25 or (args.visited_radius_m and args.height_policy!='binary20'):
+        p.error('Visited radius requires binary20 and a distance of 0–0.25 metres')
     observed = args.rgbd_only and args.height_policy in ('binary20','observed20')
     if args.directional_replan and not observed:
         p.error('Directional replanning requires binary20 or observed20 RGB-D navigation')
@@ -247,6 +253,18 @@ def read_json(path):
     return json.loads(path.read_text()) if path.is_file() else None
 
 
+def visited_map_args(radius, calibration):
+    """Use the same rigid mount as the exposure-time camera bridge."""
+    if not radius:
+        return []
+    from .sensor_geometry import CameraMount
+    from .target_perception import quaternion_matrix
+    mount=CameraMount.from_dict(read_json(calibration), allow_diagnostic=True)
+    origin=-quaternion_matrix(mount.quaternion).T @ mount.translation
+    return [f'visited_radius_m:={radius}',
+            *(f'base_in_optical_{axis}:={value}' for axis,value in zip('xyz',origin))]
+
+
 def ros_run(args):
     import numpy as np
     root = args.output
@@ -304,6 +322,7 @@ def ros_run(args):
             mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
             inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+            *visited_map_args(args.visited_radius_m,args.calibration),
             *(['async_mapping:=true'] if args.async_mapping else []),
             *([f'horizontal_range_m:={args.horizontal_range_m}'] if args.horizontal_range_m else []),
             *(['height_policy:='+args.height_policy] if args.height_policy!='legacy' else []),
@@ -323,6 +342,7 @@ def ros_run(args):
             *(['--require-dynamic-depth'] if depth_clearing else []),
             *(['--require-async-mapping'] if args.async_mapping else []),
             *(['--recovery-seconds',args.recovery_seconds] if args.visual_recovery else []),
+            *(['--require-visited-radius-m',args.visited_radius_m] if args.visited_radius_m else []),
             *(['--require-horizontal-range-m',args.horizontal_range_m] if args.horizontal_range_m else []),
             *(['--require-height-policy',args.height_policy] if args.height_policy!='legacy' else []),
             *(['--require-ground-free'] if args.ground_free else []),
@@ -361,7 +381,7 @@ def ros_run(args):
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
             directional_replan=args.directional_replan,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
-            horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
+            horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
@@ -402,6 +422,7 @@ def host_run(args):
         ROOT/'src/planner/exploration_manager/include/exploration_manager/physical_approach.h',
         ROOT/'src/planner/plan_env/include/plan_env/physical_evidence.h',
         ROOT/'src/planner/plan_env/include/plan_env/sdf_map2d.h',
+        ROOT/'src/planner/plan_env/include/plan_env/frontier_map2d.h',
         ROOT/'src/planner/plan_env/src/map_ros.cpp',
         ROOT/'src/planner/plan_env/src/sdf_map2d.cpp',
         ROOT/'src/planner/plan_env/msg/ContinuousRoute.msg',
@@ -424,6 +445,8 @@ def host_run(args):
         if ((args.async_mapping and 'map_ros/async_mapping' not in launch.read_text()) or
                 (args.horizontal_range_m and 'map_ros/horizontal_range_m' not in launch.read_text())):
             raise RuntimeError('Use the asynchronous RGB-D and horizontal range overlay before starting sensors')
+        if args.visited_radius_m and 'visited_radius_m' not in launch.read_text():
+            raise RuntimeError('Use the visited-radius mapping overlay before starting sensors')
         if args.height_policy in ('binary20','observed20') and args.height_policy not in launch.read_text():
             raise RuntimeError(f'Use a {args.height_policy} mapping overlay before starting sensors')
         if args.soft_inflation:
@@ -449,7 +472,7 @@ def host_run(args):
         map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
         directional_replan=args.directional_replan,
         async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
-        horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
+        horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
@@ -478,6 +501,7 @@ def host_run(args):
             '--async-can-receive' if args.async_can_receive else '--no-async-can-receive',
             *(['--recovery-seconds',str(args.recovery_seconds)] if args.async_mapping and args.visual_recovery else []),
             '--horizontal-range-m',str(args.horizontal_range_m),
+            '--visited-radius-m',str(args.visited_radius_m),
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--directional-replan'] if args.directional_replan else []),
@@ -555,7 +579,7 @@ def main(argv=None):
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
             directional_replan=args.directional_replan,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
-            horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
+            horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,

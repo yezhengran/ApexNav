@@ -14,6 +14,11 @@ int main() {
         !(c.y()<205 && c.x()==234);
   };
   auto unknown=[](Vector2i c){return (c.x()==271 || c.x()==125) && c.y()==200;};
+  // A visited-only strip is traversable but cannot produce a frontier
+  // at its outer edge. Keep the opposite, measured opening available.
+  auto inferred=[](Vector2i c){return c.x()>=270 || c.x()==199;};
+  auto other=FrontierRecovery{}.plan(start,0.,origin,.05,free,unknown,{},inferred);
+  assert(!other.empty() && other.back().x() < -3.);
   auto a=r.plan(start,0.,origin,.05,free,unknown);
   assert(!a.empty() && a.back().x()>3. && approachClear(start,a,.05,index,free));
   assert(!approachClear(start,{start,a.back()},.05,index,free));

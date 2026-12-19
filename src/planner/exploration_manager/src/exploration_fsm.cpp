@@ -765,7 +765,7 @@ int ExplorationFSM::validatePhysicalRoute(int result)
     map->getRegion(origin,size);
     auto path=r.plan(base,fd_->odom_yaw_,origin,map->getResolution(),free,
         [&](const Eigen::Vector2i& c){return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN;},
-        inflationQuery(map));
+        inflationQuery(map), [&](const Eigen::Vector2i& c){return map->visitedOnly(c);});
     if (r.needs_turn && ++r.attempts>3) return FINAL_RESULT::STUCKING;
     if (path.empty()) {
       // A single look back can reveal a different opening. Only issue FACE,

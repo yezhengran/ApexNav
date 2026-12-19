@@ -43,13 +43,21 @@ class RgbdMappingROS(unittest.TestCase):
     def test_async_binary20_preserves_knowledge_and_range(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True)
 
-    def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False):
+    def test_visited_disc_only_changes_planning_unknowns(self):
+        self.floor_sequence(True,observed=True,binary=True,visited=True)
+
+    def test_async_visited_disc_tracks_base_and_keeps_clearance(self):
+        self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True)
+
+    def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False):
         policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 *(['async_mapping:=true','soft_inflation:=true','horizontal_range_m:=1.5',
                    'planning_inflation:=0.30'] if asynchronous else []),
                 *(['height_policy:='+policy] if height20 else []),
+                *(['visited_radius_m:=0.25','base_in_optical_x:=0.15',
+                   'base_in_optical_z:=0.76'] if visited else []),
                 *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                 'measured_approach:=true','stabilize_approach:=true','turn_replan:=true',
@@ -105,7 +113,7 @@ class RgbdMappingROS(unittest.TestCase):
                     i,j=np.floor(([x,.12]-g['origin_xy_m'])/g['resolution_m']).astype(int)
                     return g['grid'][j,i]
                 self.assertEqual(state(.22),0)
-                self.assertEqual(state(.12),-1)
+                self.assertEqual(state(.12),0 if visited else -1)
                 self.assertEqual(state(-.22),-1)
                 self.assertEqual(state(.62),-1)
                 for _ in range(3):
@@ -134,6 +142,32 @@ class RgbdMappingROS(unittest.TestCase):
                         after=grids[-1]['grid']
                         self.assertFalse(np.any((before!=-1)&(after==-1)))
                     return grids[-1]
+
+                if visited:
+                    # One real floor pixel, otherwise a blind area. The disc
+                    # follows the base origin, 15 cm ahead of the camera.
+                    y,x=np.indices(g['grid'].shape)*.05-10.+.025
+                    disc=(x-.15)**2+y**2 <= .25**2+1e-12
+                    raw=guard.grid()['grid']
+                    self.assertEqual(np.count_nonzero(raw==0),1)
+                    np.testing.assert_array_equal(g['grid']==0,disc|(raw==0))
+                    self.assertEqual(raw[202,202],-1)
+
+                    # Move and rotate the mount 90 degrees. No filling along
+                    # the unobserved jump. Include grid centers exactly 25 cm away.
+                    od.pose.pose.position.x,od.pose.pose.position.y=1.025,.025
+                    q=od.pose.pose.orientation
+                    q.x=q.y=2**-.5
+                    g=publish(frame)
+                    disc|=(x-1.025)**2+(y-.175)**2 <= .25**2+1e-12
+                    raw=guard.grid()['grid']
+                    self.assertEqual(np.count_nonzero(raw==0),2)
+                    np.testing.assert_array_equal(g['grid']==0,disc|(raw==0))
+                    self.assertEqual(state(.62),-1)
+                    od.pose.pose.position.x=od.pose.pose.position.y=0.
+                    q.x,q.y=1.,0.
+                    g=publish(frame)
+                    np.testing.assert_array_equal(g['grid']==0,disc|(raw==0))
 
                 # Low returns are distinct from unobserved cells even in
                 # the operator-checked starting area. Only planning differs.
@@ -167,6 +201,10 @@ class RgbdMappingROS(unittest.TestCase):
                 self.assertEqual(state(.12),100)
                 if observed:
                     self.assertEqual(guard.grid()['grid'][202,202],100)
+                    if visited:
+                        g=publish(frame)
+                        self.assertEqual(state(.12),100)  # Within the visited disc.
+                        self.assertEqual(guard.grid()['grid'][202,202],100)
                     # One low view cannot erase a previously occupied surface.
                     g=publish(np.full_like(frame,round(.66/4.99*65535)))
                     self.assertEqual(state(.12),100)

@@ -62,7 +62,8 @@ struct FrontierRecovery {
   template<class Free,class Unknown>
   std::vector<Point> plan(const Point& base, double yaw, const Point& origin,
                           double res, Free free, Unknown unknown,
-                          const InflationQuery& inflated={}) {
+                          const InflationQuery& inflated={},
+                          const std::function<bool(const Cell&)>& visited_only={}) {
     if (!base.allFinite() || !origin.allFinite() || !std::isfinite(yaw) ||
         !(res>=.02 && res<=.10)) return {};
     const auto index=[&](const Point& p)->Cell{return ((p-origin)/res).array().floor().cast<int>();};
@@ -106,6 +107,8 @@ struct FrontierRecovery {
         retaining=true;
         break;
       }
+      // Pose-only cells connect paths but provide no new view boundary.
+      if (visited_only && visited_only(c)) continue;
       if ((p-base).norm()<(inflated ? frontier_view_gap+.16 : .32)) continue;
       int gain=0;
       for (int x=-1;x<=1;++x) for (int y=-1;y<=1;++y)

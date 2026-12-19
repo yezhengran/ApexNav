@@ -67,6 +67,7 @@ public:
   bool isInMap(const Eigen::Vector2i& idx);
   int getOccupancy(const Eigen::Vector2d& pos);
   int getOccupancy(const Eigen::Vector2i& id);
+  bool visitedOnly(const Eigen::Vector2i& id);
   double getDistance(const Eigen::Vector2d& pos);
   double getDistance(const Eigen::Vector2i& id);
   double getDistWithGrad(const Eigen::Vector2d& pos, Eigen::Vector2d& grad);
@@ -100,6 +101,7 @@ public:
 private:
   // Internal map processing functions
   bool observedLow(int adr) const;
+  void markVisited(Eigen::Vector2d& lower, Eigen::Vector2d& upper);
   void clearAndInflateLocalMap();
   void inflatePoint(const Eigen::Vector2i& pt, int step, vector<Eigen::Vector2i>& pts);
   void setCacheOccupancy(const int& adr, const int& occ);
@@ -143,6 +145,7 @@ struct MapParam2D {
 
 struct MapData2D {
   // Main map data structures
+  std::vector<bool> visited_only_;  ///< Planning prior, never a depth or clearance observation
   std::vector<double> occupancy_buffer_;        ///< Primary occupancy probability map
   std::vector<char> occupancy_buffer_inflate_;  ///< Inflated occupancy map for collision checking
   std::vector<double> distance_buffer_neg_;     ///< Negative distance field (inside obstacles)
@@ -227,7 +230,12 @@ inline bool SDFMap2D::isInMap(const Eigen::Vector2i& idx)
   return true;
 }
 
-/// Get occupancy state at grid index (UNKNOWN=-1, FREE=0, OCCUPIED=1)
+inline bool SDFMap2D::visitedOnly(const Eigen::Vector2i& id)
+{
+  return !md_->visited_only_.empty() && isInMap(id) && md_->visited_only_[toAddress(id)];
+}
+
+/// Get occupancy state at grid index
 inline int SDFMap2D::getOccupancy(const Eigen::Vector2i& id)
 {
   if (!isInMap(id))

@@ -220,6 +220,8 @@ private:
   bool height20_ = false, observed20_ = false, binary20_ = false;
   bool soft_inflation_ = false;
   double horizontal_range_m_ = 0.;
+  double visited_radius_m_ = 0.;
+  Eigen::Vector3d base_in_optical_ = Eigen::Vector3d::Zero();
   bool async_mapping_ = false;
 
   // The worker is the only writer of the live grid. The planner owns a

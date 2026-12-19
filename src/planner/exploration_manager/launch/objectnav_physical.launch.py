@@ -36,6 +36,8 @@ def generate_launch_description():
     measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
     async_arg = DeclareLaunchArgument('async_mapping', default_value='false', choices=['true','false'])
     range_arg = DeclareLaunchArgument('horizontal_range_m', default_value='0.0')
+    visit_keys = ['visited_radius_m', *('base_in_optical_'+axis for axis in 'xyz')]
+    visit_args = [DeclareLaunchArgument(key, default_value='0.0') for key in visit_keys]
     soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
     directional_arg = DeclareLaunchArgument('directional_replan', default_value='false', choices=['true','false'])
@@ -109,6 +111,8 @@ def generate_launch_description():
                 'map_ros/dynamic_depth': ParameterValue(LaunchConfiguration('dynamic_depth'), value_type=bool),
                 'map_ros/ground_free': ParameterValue(LaunchConfiguration('ground_free'), value_type=bool),
                 'map_ros/height_policy': LaunchConfiguration('height_policy'),
+                **{'map_ros/'+key: ParameterValue(LaunchConfiguration(key), value_type=float)
+                   for key in visit_keys},
                 'map_ros/async_mapping': ParameterValue(LaunchConfiguration('async_mapping'), value_type=bool),
                 'map_ros/horizontal_range_m': ParameterValue(LaunchConfiguration('horizontal_range_m'), value_type=float),
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
@@ -211,6 +215,7 @@ def generate_launch_description():
         soft_arg,
         async_arg,
         range_arg,
+        *visit_args,
         map_size_x_arg,
         map_size_y_arg,
         odometry_topic_arg,

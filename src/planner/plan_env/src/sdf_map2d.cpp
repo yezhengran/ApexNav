@@ -267,6 +267,42 @@ bool SDFMap2D::measuredTarget(int id, int64_t now, Eigen::Vector2d& target, bool
   return it!=tracks.end() && it->second.estimate(now,target,for_stop);
 }
 
+// A valid depth/pose pair locates the body at exposure time. Do not
+// interpolate between fixes, count extra misses, or feed the semantic map.
+void SDFMap2D::markVisited(Eigen::Vector2d& lower, Eigen::Vector2d& upper)
+{
+  const double radius=map_ros_->visited_radius_m_;
+  if (radius<=0.) return;
+  const Eigen::Vector3d base=map_ros_->camera_pos_+
+      map_ros_->camera_q_.normalized()*map_ros_->base_in_optical_;
+  const Eigen::Vector2d center=base.head<2>();
+  // Same planar consistency bound as RGB-D odometry (including archived 6-DoF poses).
+  if (!base.allFinite() || std::abs(base.z())>.06 || !isInMap(center)) return;
+
+  Eigen::Vector2i lo,hi;
+  posToIndex(center-Eigen::Vector2d::Constant(radius),lo);
+  posToIndex(center+Eigen::Vector2d::Constant(radius),hi);
+  boundIndex(lo);
+  boundIndex(hi);
+  for (int x=lo.x();x<=hi.x();++x) {
+    for (int y=lo.y();y<=hi.y();++y) {
+      const Eigen::Vector2i cell(x,y);
+      const int adr=toAddress(cell);
+      if (md_->count_hit_[adr] || md_->count_miss_[adr] || md_->virtual_ground_buffer_[adr] ||
+          map_ros_->ground_.uncertain[adr] || getOccupancy(cell)!=UNKNOWN) continue;
+      Eigen::Vector2d point;
+      indexToPos(cell,point);
+      if ((point-center).squaredNorm()>radius*radius+1e-12) continue;
+      // Neutral prior. The first real observation takes over without a
+      // confidence penalty, even after many stationary mapping frames.
+      md_->occupancy_buffer_[adr]=0.;
+      md_->visited_only_[adr]=true;
+      lower=lower.cwiseMin(point);
+      upper=upper.cwiseMax(point);
+    }
+  }
+}
+
 void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& points,
     const Eigen::Vector3d& camera_pos, vector<Eigen::Vector2i>& free_grids)
 {
@@ -457,6 +493,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     setCacheOccupancy(adr, 0);
   }
 
+  markVisited(update_mind,update_maxd);
+
   // Update map boundaries based on processed points
   md_->local_update_mind_ = update_mind;
   md_->local_update_maxd_ = update_maxd;
@@ -491,6 +529,7 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
                md_->occupancy_buffer_[adr] > mp_->min_occupancy_log_) log_odds_update = 0.;
     }
     md_->count_hit_[adr] = md_->count_miss_[adr] = 0;
+    if (!md_->visited_only_.empty()) md_->visited_only_[adr]=false;
     
     // UNKNOWN denotes no evidence, never an extra vote. Start binary
     // fusion with neutral odds. A verified new foreground return must be
@@ -525,6 +564,7 @@ void SDFMap2D::setForceOccGrid(const Eigen::Vector2d& pos)
   posToIndex(pos, idx);
   int adr = toAddress(idx);
   md_->occupancy_buffer_[adr] = mp_->clamp_max_log_;
+  if (!md_->visited_only_.empty()) md_->visited_only_[adr]=false;
 }
 
 Eigen::Vector2d SDFMap2D::closetPointInMap(

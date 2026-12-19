@@ -91,6 +91,32 @@ class FeedbackReaderTests(unittest.TestCase):
 
 
 class GridMode(unittest.TestCase):
+    def test_visited_radius_is_bounded_and_reversible(self):
+        self.assertEqual(session.arguments(['--rgbd-only']).visited_radius_m,.25)
+        self.assertEqual(session.arguments(['--visited-radius-m','0']).visited_radius_m,0.)
+        self.assertEqual(session.visited_map_args(0.,None),[])
+        for policy in ('legacy','observed20','floor20'):
+            self.assertEqual(session.arguments(['--height-policy',policy]).visited_radius_m,0.)
+        for opts in (['--height-policy','observed20','--visited-radius-m','.25'],
+                     ['--no-rgbd-only','--visited-radius-m','.25'],
+                     *(['--visited-radius-m',x] for x in ('nan','-1','.251','inf'))):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(opts)
+
+    def test_visited_center_uses_rigid_mount_at_exposure(self):
+        from real_world_test_example.target_perception import quaternion_matrix
+        data=dict(parent_frame='base_link',child_frame='camera_color_optical_frame',
+                  diagnostic_only=True,source='synthetic',translation_m=[-.15,.03,.76],
+                  quaternion_xyzw=[-.5,.5,-.5,.5])
+        mount=CameraMount.from_dict(data,True)
+        with patch.object(session,'read_json',return_value=data):
+            opts=dict(arg.split(':=') for arg in session.visited_map_args(.25,None))
+        self.assertEqual(float(opts['visited_radius_m']),.25)
+        offset=np.array([float(opts['base_in_optical_'+axis]) for axis in 'xyz'])
+        for yaw in (0.,math.pi/2,3.8):
+            pos,q=mount.world_pose(1.,-2.,yaw)
+            np.testing.assert_allclose(pos+quaternion_matrix(q)@offset,[1.,-2.,0.],atol=1e-10)
+
     def test_height_policy_is_camera_only_and_preserves_legacy(self):
         self.assertEqual(session.arguments(['--rgbd-only']).height_policy,'binary20')
         for name in ('binary20','observed20'):

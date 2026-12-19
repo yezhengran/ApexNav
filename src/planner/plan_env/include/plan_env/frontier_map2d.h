@@ -160,10 +160,10 @@ inline bool FrontierMap2D::isNeighborUnknown(const Eigen::Vector2i& idx)
 
 inline bool FrontierMap2D::isNeighborFree(const Eigen::Vector2i& idx)
 {
-  // At least one neighbor is unknown
+  // A pose-only fill must not seed a new frontier ring around itself.
   auto nbrs = fourNeighbors(idx);
   for (auto nbr : nbrs) {
-    if (sdf_map_->getOccupancy(nbr) == SDFMap2D::FREE)
+    if (sdf_map_->getOccupancy(nbr) == SDFMap2D::FREE && !sdf_map_->visitedOnly(nbr))
       return true;
   }
   return false;

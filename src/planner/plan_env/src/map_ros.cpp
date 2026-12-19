@@ -131,6 +131,23 @@ void MapROS::init()
   if (height20_ && (!dynamic_depth_ || !ground_free_ || filter_max_height_<=.20))
     throw std::invalid_argument("Height classification requires physical RGB-D ground processing");
   if (height20_) filter_min_height_=.20;
+  if (!node_->has_parameter("map_ros/visited_radius_m"))
+    node_->declare_parameter("map_ros/visited_radius_m", 0.);
+  visited_radius_m_=node_->get_parameter("map_ros/visited_radius_m").as_double();
+  if (!std::isfinite(visited_radius_m_) || visited_radius_m_<0. || visited_radius_m_>.25)
+    throw std::invalid_argument("Invalid visited radius");
+  if (visited_radius_m_>0.) {
+    if (!binary20_ || map_->mp_->min_occupancy_log_<=0.)
+      throw std::invalid_argument("Visited cells require binary20 with an occupancy threshold above 0.5");
+    for (int i=0;i<3;++i) {
+      const auto key=std::string("map_ros/base_in_optical_")+"xyz"[i];
+      if (!node_->has_parameter(key)) node_->declare_parameter(key, 0.);
+      base_in_optical_[i]=node_->get_parameter(key).as_double();
+    }
+    if (!base_in_optical_.allFinite() || base_in_optical_.norm()<=.1 || base_in_optical_.norm()>2.)
+      throw std::invalid_argument("Visited cells require the calibrated base origin in optical coordinates");
+    map_->md_->visited_only_.resize(map_->mp_->buffer_size_,false);
+  }
   if (!node_->has_parameter("map_ros/async_mapping"))
     node_->declare_parameter("map_ros/async_mapping", false);
   if (!node_->has_parameter("map_ros/horizontal_range_m"))
@@ -405,10 +422,12 @@ void MapROS::publishOccupancyGrids()
     // All height policies preserve the same clearance veto for a measured low
     // surface, regardless of the public map's free/unknown classification.
     for (size_t i=0;i<ground_.uncertain.size();++i) {
-      if (!ground_.uncertain[i]) continue;
+      const bool inferred=visited_radius_m_>0. && map_->md_->visited_only_[i];
+      if (!ground_.uncertain[i] && !inferred) continue;
       const auto cell=map_->addressToIdx(i);
       auto& value=grid.data[cell.y()*grid.info.width+cell.x()];
-      if (value!=100) value=50;
+      // Pose-derived free space must not authorize motion into unmeasured cells.
+      if (value!=100) value=ground_.uncertain[i] ? 50 : -1;
     }
     clearance_pub_->publish(grid);
   }
