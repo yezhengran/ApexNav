@@ -287,12 +287,17 @@ class ObservedFloor:
     def footprint(self, x, y, yaw):
         return self._footprints([(x, y, yaw)])
 
+    def _lateral_extents(self, body_only):
+        pad=0. if body_only else self.padding
+        return self.left_extent+pad, self.right_extent+pad
+
     def _footprints(self, poses, *, body_only=False):
         # Dense samples include both edges; padding includes cell discretization
         # and mounting error, in addition to the actual rectangular body size.
         pad=0. if body_only else self.padding
+        left,right=self._lateral_extents(body_only)
         xx, yy = np.meshgrid(np.linspace(-.21375-pad, .21375+pad, 29),
-                             np.linspace(-self.right_extent-pad, self.left_extent+pad, 29))
+                             np.linspace(-right, left, 29))
         x, y, c, s = np.asarray([(x, y, math.cos(yaw), math.sin(yaw))
                                  for x, y, yaw in poses]).T[:, :, None]
         # One rasterization for the union, with the same arithmetic order at

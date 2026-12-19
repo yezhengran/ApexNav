@@ -16,7 +16,8 @@ BodyRoute bodyRoute(const SDFMap2D::Ptr& map)
 {
   Vector2d origin,size;
   map->getRegion(origin,size);
-  return {origin,map->getResolution(),[map](const Eigen::Vector2i& c){return map->bodyRisk(c);}};
+  return {origin,map->getResolution(),[map](const Eigen::Vector2i& c){return map->bodyRisk(c);},
+          tracerFootprint(map->compactBody())};
 }
 
 InflationQuery inflationQuery(const SDFMap2D::Ptr& map)

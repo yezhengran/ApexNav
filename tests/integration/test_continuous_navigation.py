@@ -152,6 +152,10 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True,
                             progress=True,remote=True)
 
+    def test_compact_room_body_still_uses_known_free_remote_approach(self):
+        self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True,
+                            progress=True,remote=True,compact=True)
+
     def test_frontier_heartbeats_keep_route_until_reached_or_blocked(self):
         self.shared_planner(stable=True,measured=True,soft=True,asynchronous=True,progress=True)
 
@@ -162,7 +166,8 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,reroute=True,directional=True,retreat=True)
 
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
-                       asynchronous=False, directional=False, progress=False, retreat=False, remote=False):
+                       asynchronous=False, directional=False, progress=False, retreat=False, remote=False,
+                       compact=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
@@ -177,6 +182,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                 *(['async_mapping:=true','horizontal_range_m:=3.0'] if asynchronous else []),
                 *(['independent_target_range:=true','flat_room:=true','body_planning:=true',
                    'blind_zone_free:=true'] if remote else []),
+                *(['compact_body:=true'] if compact else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                    'measured_approach:=true'] if measured else []),
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],

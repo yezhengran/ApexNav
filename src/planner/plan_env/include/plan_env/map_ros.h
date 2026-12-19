@@ -228,6 +228,7 @@ private:
   bool flat_room_ = false;
   double visited_radius_m_ = 0.;
   bool blind_zone_free_ = false;
+  bool compact_body_ = false;
   Eigen::Vector3d base_in_optical_ = Eigen::Vector3d::Zero();
   bool async_mapping_ = false;
 

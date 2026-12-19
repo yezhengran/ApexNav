@@ -44,6 +44,7 @@ def generate_launch_description():
     soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
     blind_arg = DeclareLaunchArgument('blind_zone_free', default_value='false', choices=['true','false'])
+    compact_arg = DeclareLaunchArgument('compact_body', default_value='false', choices=['true','false'])
     body_arg = DeclareLaunchArgument('body_planning', default_value='false', choices=['true','false'])
     retreat_arg = DeclareLaunchArgument('supervised_retreat', default_value='false', choices=['true','false'])
     progress_arg = DeclareLaunchArgument('frontier_progress_s', default_value='0.0')
@@ -128,6 +129,7 @@ def generate_launch_description():
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
                 'navigation.soft_inflation': ParameterValue(LaunchConfiguration('soft_inflation'), value_type=bool),
                 'map_ros/blind_zone_free': ParameterValue(LaunchConfiguration('blind_zone_free'), value_type=bool),
+                'navigation.compact_body': ParameterValue(LaunchConfiguration('compact_body'), value_type=bool),
                 'navigation.body_planning': ParameterValue(LaunchConfiguration('body_planning'), value_type=bool),
                 'navigation.supervised_retreat': ParameterValue(LaunchConfiguration('supervised_retreat'), value_type=bool),
                 'navigation.frontier_progress_s': ParameterValue(LaunchConfiguration('frontier_progress_s'), value_type=float),
@@ -227,6 +229,7 @@ def generate_launch_description():
         reroute_arg,
         directional_arg,
         blind_arg,
+        compact_arg,
         body_arg,
         retreat_arg,
         progress_arg,

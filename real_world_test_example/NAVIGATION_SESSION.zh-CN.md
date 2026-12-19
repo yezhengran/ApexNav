@@ -8,11 +8,11 @@
 第 017 轮结束后，默认预览改用相机占据图检查障碍。只做离线预览可运行
 
 ```bash
-/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-only --robust-visual --flat-room
+/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-only --robust-visual --flat-room --compact-body
 ```
 
 实机运行需显式指定 `--rgbd-only`，不传 `--laser-self-mask` 或 `--rgbd-assist`。
-新版使用 `outputs/build/fav-room-target-20261219/install/setup.bash`。预览中的
+新版使用 `outputs/build/fav-body20-20261219/install/setup.bash`。预览中的
 `collision_source` 为 `rgbd-grid`，`registration_profile` 为空。进程不启动激光、读取雷达回波或等待雷达心跳。
 此模式同时开启单帧地面补图、实测停靠和受阻转向重规划。
 
@@ -20,13 +20,17 @@
 该参数关闭疑似落差拦截，保留凸起、低矮物、障碍物和新进入区域的覆盖检查。
 普通场景省略 `--flat-room` 即恢复原落差检查。实机启动前仍要逐轮确认。
 
-- 默认纯 RGB-D `binary20` 使用 30 cm 规划膨胀半径（沿坐标轴 6 格）。膨胀区内已知空闲格
+- 默认纯 RGB-D `binary20` 使用 45 cm 规划膨胀半径（欧氏距离，沿坐标轴 9 格，含边界）。
+  用 `--soft-radius-m 0.30` 可回放原 30 cm 半径。膨胀区内已知空闲格
   按 3 倍代价选路，允许通行。前沿观察点距候选边界约 40 cm。使用 `--no-soft-inflation`
   或 `--height-policy legacy` 保留原来的 51.5 cm 禁行半径。
-- `binary20` 默认开启 `--body-planning`。从车身中线到左右最外缘估计为 38.5、31.5 cm，
-  较第 027 轮各收进 5 cm。前后半长均为 21.375 cm，轮轴在中心前方约 13 cm。实机前核对
-  装载外廓。用 `--no-body-planning` 恢复 43.5、36.5 cm 以及原中心线规划。
-- 对已知障碍、低表面风险及独立避障层保留的回波，规划直行与转角时在外廓另留 15 cm。
+- `binary20` 默认开启 `--body-planning`。本车已确认电脑、支架、传感器和线缆均未超出底盘左右外缘，
+  使用 `--compact-body`。装载变化后需重新核对。省略此参数可恢复第 030 轮的左右半宽 38.5、31.5 cm 和规划余量 15 cm。
+  前后半长均为 21.375 cm，轮轴在中心前方约 13 cm。
+- 新配置左右名义半宽各 20 cm，规划余量 12 cm，实时避障余量 8 cm。
+  直行时规划和执行分别检查至中线两侧各 32 cm 和 28 cm。两项独立生效，不能把 20 cm 理解为车外净距。
+  裸车实宽 41.6 cm，地面覆盖检查保留 20.8 cm 实体半宽，按实际外缘折算两项净距分别为 11.2 和 7.2 cm。
+  固定起步补图区只覆盖左右各 60 cm 内的完整格，不沿用旧车宽。
   转角按轮轴采样，覆盖相邻角度之间的角点位移。原路线不合适时检查其他候选。
   实时执行仍另加 8 cm 检查未来 0.6 秒的车身扫掠，余量受外参、定位与 5 cm 栅格影响。
   规划余量和执行余量不累加。规划阶段无法证明未观测处的通行性。
@@ -145,7 +149,7 @@
 只接受简化路径的首段转向与受阻方向相反且角度明确的路线。若无合适路径，
 沿用一次转身观察的机会，转向同样避开受阻方向。原模式最多三次恢复，默认不倒车，始终检查实时避障。
 带线速度的行驶、全景补图和主动观测保留各自原有的受阻处理。未加开关时沿用第 024 轮行为。
-需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-room-target-20261219/install/setup.bash` 已包含此参数。
+需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-body20-20261219/install/setup.bash` 已包含此参数。
 [第 024 轮记录与回放](../docs/experiments/2026-12-19-tracer-plant-024.zh-CN.md)列出了转向角度与车身外廓假设。
 
 ### 异步建图与水平距离

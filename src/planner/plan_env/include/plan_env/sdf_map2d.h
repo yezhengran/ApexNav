@@ -68,6 +68,7 @@ public:
   int getOccupancy(const Eigen::Vector2d& pos);
   int getOccupancy(const Eigen::Vector2i& id);
   bool bodyRisk(const Eigen::Vector2i& id);
+  bool compactBody() const;
   bool visitedOnly(const Eigen::Vector2i& id);
   double getDistance(const Eigen::Vector2d& pos);
   double getDistance(const Eigen::Vector2i& id);

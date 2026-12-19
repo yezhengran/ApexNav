@@ -146,6 +146,12 @@ void MapROS::init()
   if (!node_->has_parameter("map_ros/blind_zone_free"))
     node_->declare_parameter("map_ros/blind_zone_free",false);
   blind_zone_free_=node_->get_parameter("map_ros/blind_zone_free").as_bool();
+  if (!node_->has_parameter("navigation.compact_body"))
+    node_->declare_parameter("navigation.compact_body",false);
+  compact_body_=node_->get_parameter("navigation.compact_body").as_bool();
+  if (compact_body_ && (!binary20_ || !node_->has_parameter("navigation.body_planning") ||
+      !node_->get_parameter("navigation.body_planning").as_bool()))
+    throw std::invalid_argument("Compact body requires physical binary20 body planning");
   if (blind_zone_free_ && (visited_radius_m_<=0. || !binary20_ ||
       !node_->has_parameter("navigation.body_planning") ||
       !node_->get_parameter("navigation.body_planning").as_bool()))

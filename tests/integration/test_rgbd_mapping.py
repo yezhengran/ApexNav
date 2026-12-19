@@ -33,6 +33,9 @@ class RgbdMappingROS(unittest.TestCase):
     def test_soft_radius_includes_six_cells_in_both_directions(self):
         self.floor_sequence(True,soft=True)
 
+    def test_soft_radius_covers_nine_cells_but_not_ten(self):
+        self.floor_sequence(True,soft=True,soft_cells=9)
+
     def test_observed20_planning_and_physical_layers(self):
         self.floor_sequence(True,observed=True)
 
@@ -60,23 +63,27 @@ class RgbdMappingROS(unittest.TestCase):
     def test_inspected_blind_zone_is_fixed_and_preserves_clearance_evidence(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True,blind=True)
 
+    def test_compact_body_bounds_the_inspected_start_rectangle(self):
+        self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True,blind=True,compact=True)
+
     def test_level_room_and_far_target_keep_geometry_separate(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,room=True)
 
     def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False,
-                       residual=False,blind=False,room=False):
+                       residual=False,blind=False,room=False,compact=False,soft_cells=6):
         policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 *(['async_mapping:=true','soft_inflation:=true','horizontal_range_m:='+('3.0' if room else '1.5'),
-                   'planning_inflation:=0.30'] if asynchronous else []),
+                   'planning_inflation:='+('0.45' if compact else '0.30')] if asynchronous else []),
                 *(['flat_room:=true','independent_target_range:=true'] if room else []),
                 *(['height_policy:='+policy] if height20 else []),
                 *(['isolated_residuals:=true'] if residual else []),
                 *(['blind_zone_free:=true','body_planning:=true'] if blind else []),
+                *(['compact_body:=true'] if compact else []),
                 *(['visited_radius_m:=0.25','base_in_optical_x:=0.15',
                    'base_in_optical_z:=0.76'] if visited else []),
-                *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
+                *(['soft_inflation:=true',f'planning_inflation:={soft_cells*.05:.2f}'] if soft else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                 'measured_approach:=true','stabilize_approach:=true','turn_replan:=true',
                 'fx_:=128.0','fy_:=128.0','cx_:=64.0','cy_:=64.0'],
@@ -279,7 +286,8 @@ class RgbdMappingROS(unittest.TestCase):
                     y,x=np.indices(g['grid'].shape)*.05-10.+.025
                     disc=(x-.15)**2+y**2 <= .25**2+1e-12
                     if blind:
-                        disc|=(x>=-.58)&(x<=.78)&(y>=-.68)&(y<=.73)
+                        sides=(abs(y)<.60) if compact else (y>=-.68)&(y<=.73)
+                        disc|=(x>=-.58)&(x<=.78)&sides
                         self.assertEqual(guard.grid()['grid'][202,212],-1)
                     raw=guard.grid()['grid']
                     self.assertEqual(np.count_nonzero(raw==0),1)
@@ -366,12 +374,13 @@ class RgbdMappingROS(unittest.TestCase):
                     while not inflated or inflated[-1]['stamp_ns']!=g['stamp_ns']:
                         self.assertLess(time.monotonic(),end)
                         spin(.02)
-                    # Every occupied cell contributes an inclusive six-cell disc.
+                    # Compare the complete inclusive Euclidean disc, including diagonals.
                     wall=g['grid']==100
+                    self.assertTrue(wall.any())
                     expected=np.zeros_like(wall)
-                    for i in range(-6,7):
-                        for j in range(-6,7):
-                            if i*i+j*j<=36:
+                    for i in range(-soft_cells,soft_cells+1):
+                        for j in range(-soft_cells,soft_cells+1):
+                            if i*i+j*j<=soft_cells**2:
                                 expected |= np.roll(wall,(i,j),axis=(0,1))
                     np.testing.assert_array_equal(inflated[-1]['grid']==100,expected)
                     return

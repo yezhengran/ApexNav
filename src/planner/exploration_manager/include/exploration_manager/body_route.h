@@ -1,5 +1,6 @@
 #pragma once
 #include <Eigen/Core>
+#include <plan_env/tracer_footprint.h>
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -15,15 +16,15 @@ struct BodyRoute {
   Point origin;
   double res;
   std::function<bool(const Cell&)> risk;
-  static constexpr double half_length=.21375, left=.385, right=.315;
-  static constexpr double allowance=.15, axle=.13;
+  TracerFootprint body=tracerFootprint(false);
+  static constexpr double half_length=TracerFootprint::half_length, axle=.13;
 
   // Separating axes for an oriented rectangle and an axis-aligned map cell.
   bool clearBox(Point p, double yaw, double front, double rear, double side) const {
     if (!p.allFinite() || !std::isfinite(yaw) || !(res>=.02 && res<=.1)) return false;
     const Point u(std::cos(yaw),std::sin(yaw)), v(-u.y(),u.x());
-    const double hx=(front+rear)/2., hy=(left+right)/2.+side;
-    const Point center=p+u*((front-rear)/2.)+v*((left-right)/2.);
+    const double hx=(front+rear)/2., hy=(body.left+body.right)/2.+side;
+    const Point center=p+u*((front-rear)/2.)+v*((body.left-body.right)/2.);
     const Point extent=hx*u.cwiseAbs()+hy*v.cwiseAbs();
     const Cell lo=((center-extent-origin)/res).array().floor().cast<int>();
     const Cell hi=((center+extent-origin)/res).array().floor().cast<int>();
@@ -44,7 +45,7 @@ struct BodyRoute {
     const int steps=std::max(1,int(std::ceil(std::abs(delta)/.06)));
     // Farthest padded corner is < 0.8 m from the drive axle. Enclose
     // intermediate poses between the yaw samples, including the rear swing.
-    const double pad=allowance+.8*std::abs(delta)/steps/2.;
+    const double pad=body.allowance+.8*std::abs(delta)/steps/2.;
     const Point center=at+axle*dir(yaw);
     for (int i=0;i<=steps;++i) {
       const double a=yaw+delta*i/steps;
@@ -66,8 +67,8 @@ struct BodyRoute {
       // Include both the nominal polyline and the offset after rotating.
       const Point shifted=axle*(dir(yaw)-dir(a));
       const double extra=std::abs(shifted.dot(Point(-std::sin(a),std::cos(a))));
-      if (!clearBox(at,a,length+half_length+allowance,
-                    half_length+allowance-shifted.dot(dir(a)),allowance+extra)) return false;
+      if (!clearBox(at,a,length+half_length+body.allowance,
+                    half_length+body.allowance-shifted.dot(dir(a)),body.allowance+extra)) return false;
       advanced=true;
       at=points[i];
       yaw=a;

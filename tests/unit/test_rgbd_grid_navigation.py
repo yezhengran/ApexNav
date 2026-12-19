@@ -216,7 +216,7 @@ class GridMode(unittest.TestCase):
         # padded back edge. Forward motion moves away from the obstacle.
         p['xy_m']=[.049,0.]
         data[200,194]=100
-        self.assertAlmostEqual(6*.05,INFLATION)
+        self.assertLess(6*.05,INFLATION)
         guard.check(p,(30,0))
         guard.node.count_publishers.assert_called_with('/grid_map/rgbd_clearance')
         for state in (50,100):
@@ -243,12 +243,18 @@ class GridMode(unittest.TestCase):
         cmd=session.acquisition_command(a)
         self.assertIn('real_world_test_example.rgbd_grid_navigation',cmd)
         self.assertFalse(any('laser' in s or 'lidar' in s for s in cmd))
-        self.assertAlmostEqual(INFLATION,.30)
-        for flags,expected in [([], .30),(['--height-policy','floor20'], .30),
+        self.assertAlmostEqual(INFLATION,9*.05)
+        for flags in (['--no-soft-inflation'],['--height-policy','legacy'],['--no-rgbd-only']):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments([*flags,'--soft-radius-m','0.45'])
+        for flags,expected in [([], .45),(['--height-policy','floor20'], .45),
+                               (['--compact-body','--soft-radius-m','0.45'], .45),
+                               (['--soft-radius-m','0.30'], .30),
                                (['--no-soft-inflation'], .515),
                                (['--height-policy','legacy'], .515)]:
             profile=session.arguments(['--rgbd-only',*flags])
-            config=session.tolerance_config(profile.tolerance_profile,True,profile.soft_inflation)
+            config=session.tolerance_config(profile.tolerance_profile,True,profile.soft_inflation,
+                                            profile.soft_radius_m)
             self.assertAlmostEqual(config['grid_inflation_m'],expected)
             self.assertAlmostEqual(config['body_clearance_m'],.08)
         old=session.arguments(['--no-rgbd-only','--output','test'])
@@ -400,6 +406,33 @@ class GridMode(unittest.TestCase):
             self.assertTrue(rec.hold(10.+i,p,None,False))
         with self.assertRaisesRegex(StopProbe,'timed out'):
             rec.hold(13.,p,None,False)
+
+    def test_compact_profile_reserves_nominal_margins_and_covers_stock_body(self):
+        args=session.arguments(['--rgbd-only','--compact-body'])
+        cfg=session.body_config(args)
+        self.assertEqual(cfg['nominal_sides_m'],[.20,.20])
+        self.assertEqual(cfg['plan_sides_m'],[.32,.32])
+        self.assertEqual(cfg['executor_sides_m'],[.28,.28])
+        self.assertFalse(session.arguments(['--rgbd-only']).compact_body)
+        with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+            session.arguments(['--compact-body','--no-body-planning'])
+        g=GridSensors('/tmp',measured_unknown=True,body_planning=True,blind_zone_free=True,compact_body=True)
+        self.assertAlmostEqual(cfg['plan_clearance_m']+g.padding,.20)
+        self.assertEqual(g._lateral_extents(True),(.208,.208))
+        self.assertEqual(g._lateral_extents(False),(.28,.28))
+        self.assertEqual(g.seed,{(x,y) for x in range(-12,16) for y in range(-12,12)})
+        g.node=Mock()
+        g.node.count_publishers.return_value=1
+        data=np.zeros((400,400),np.int8)
+        g.current=dict(grid=data,stamp_ns=time.time_ns())
+        p=visual(time.monotonic(),time.time())
+        for y in (5,-6):
+            data[200+y,200]=100
+            with self.assertRaises(MeasuredBlock):g.check(p,(30,0))
+            with self.assertRaises(MeasuredBlock):g.check_retreat(p)
+            data[200+y,200]=0
+        for y in (6,-7):data[200+y,200]=100
+        g.check(p,(30,0))
 
     def test_blind_zone_profile_is_physical_and_reversible(self):
         self.assertTrue(session.arguments(['--rgbd-only']).blind_zone_free)

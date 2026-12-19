@@ -14,6 +14,7 @@
 #include <plan_env/sdf_map2d.h>
 #include <plan_env/map_ros.h>
 #include <plan_env/object_map2d.h>
+#include <plan_env/tracer_footprint.h>
 #include <plan_env/value_map2d.h>
 #include <unordered_map>
 
@@ -24,6 +25,8 @@ bool SDFMap2D::applyObservation(const plan_env::msg::NavigationObservation& obse
 {
   return map_ros_->applyObservation(observation);
 }
+
+bool SDFMap2D::compactBody() const { return map_ros_->compact_body_; }
 
 bool SDFMap2D::bodyRisk(const Eigen::Vector2i& id)
 {
@@ -310,7 +313,9 @@ void SDFMap2D::markVisited(Eigen::Vector2d& lower, Eigen::Vector2d& upper)
         Eigen::Vector2d point;
         indexToPos(cell,point);
         if (disc && (point-center).squaredNorm()>radius*radius+1e-12) continue;
-        if (!disc && ((point.array()<low.array()).any() || (point.array()>high.array()).any()))
+        // Grid centres reconstructed from the world origin can differ by a
+        // few ULPs at exactly +/-0.575 m. Include both tangent rows equally.
+        if (!disc && ((point.array()<low.array()-1e-12).any() || (point.array()>high.array()+1e-12).any()))
           continue;
         // No votes or new frontier source. The first actual return takes over.
         md_->occupancy_buffer_[adr]=0.;
@@ -326,7 +331,9 @@ void SDFMap2D::markVisited(Eigen::Vector2d& lower, Eigen::Vector2d& upper)
     // The operator checked this rectangle at the RGB-D world origin.
     // Never translate or rotate it with later poses. Only include whole cells.
     const double half=.5*mp_->resolution_;
-    fill({-.21375-.40+half,-.315-.40+half},{.21375+.60-half,.385+.40-half},false);
+    const auto body=tracerFootprint(compactBody());
+    fill({-body.half_length-.40+half,-body.right-.40+half},
+         {body.half_length+.60-half,body.left+.40-half},false);
   }
 }
 

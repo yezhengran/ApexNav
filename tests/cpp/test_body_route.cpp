@@ -10,6 +10,18 @@ int main() {
   Vector2i hit(0,0);
   BodyRoute body{{0,0},.05,[&](const Vector2i& c){return c==hit;}};
   const Vector2d start(0.,0.);
+  BodyRoute compact=body;
+  compact.body=tracerFootprint(true);
+  assert(compact.body.left==.20 && compact.body.right==.20 && compact.body.allowance==.12);
+  for(int y:{6,-7}) {
+    hit={18,y}; // Nearest cell edge 30 cm, inside 20 + 12 cm.
+    assert(!compact.path(start,0,{start,{1,0}}));
+  }
+  for(int y:{7,-8}) {
+    hit={18,y}; // Nearest cell edge 35 cm.
+    assert(compact.path(start,0,{start,{1,0}}));
+    assert(!body.path(start,0,{start,{1,0}}));
+  }
   hit={18,10}; // 50 cm to the left of the center line, inside 38.5 + 15 cm.
   assert(!body.path(start,0,{start,{1,0}}));
   hit={18,11};
@@ -19,14 +31,16 @@ int main() {
   hit={18,-11};
   assert(body.path(start,0,{start,{1,0}}));
   // Both ends fit, but a rear corner sweeps this cell halfway through the turn.
-  bool found=false;
+  bool found=false, compact_found=false;
   for (int x=-14;x<14;++x) for (int y=-14;y<14;++y) {
     hit={x,y};
     Vector2d end(.13,-.13);
     if (body.pivot(start,0,0) && body.pivot(end,M_PI/2,M_PI/2) &&
         !body.pivot(start,0,M_PI/2)) found=true;
+    if (compact.pivot(start,0,0) && compact.pivot(end,M_PI/2,M_PI/2) &&
+        !compact.pivot(start,0,M_PI/2)) compact_found=true;
   }
-  assert(found);
+  assert(found && compact_found);
   hit={10,22}; // Replay round 027 in world coordinates.
   assert(!body.pivot({.156853,.787142},8.80384,9.1));
   hit={-6,15};

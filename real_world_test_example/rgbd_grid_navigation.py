@@ -17,9 +17,11 @@ from .sensor_geometry import CameraMount
 LEFT, RIGHT, MARGIN = .435, .365, .08
 # Only the estimated lateral overhangs changed. Keep the actual chassis length.
 REVISED_LEFT, REVISED_RIGHT = .385, .315
+COMPACT_HALF_WIDTH, STOCK_HALF_WIDTH = .20, .208
+COMPACT_PLAN_MARGIN = .12
 # Preference radius is independent of the swept-body check. Keep the
 # original body-sized exclusion for the explicit hard-inflation profile.
-INFLATION = .30
+INFLATION = .45
 HARD_INFLATION = max(LEFT, RIGHT)+MARGIN
 TOPIC = '/grid_map/occupancy_grid'
 CLEARANCE_TOPIC = '/grid_map/rgbd_clearance'
@@ -29,14 +31,21 @@ class GridSensors(ObservedFloor):
     """Check the full moving footprint on the raw map, without double inflation."""
     self_mask = None
 
-    def __init__(self,directory,*,measured_unknown=False,body_planning=False,blind_zone_free=False):
+    def __init__(self,directory,*,measured_unknown=False,body_planning=False,blind_zone_free=False,
+                 compact_body=False):
+        if compact_body and not (body_planning and measured_unknown):
+            raise ValueError('Compact body requires body planning and independent clearance')
         if blind_zone_free and not (body_planning and measured_unknown):
             raise ValueError('Blind zones require the revised body and independent clearance grid')
         self.blind_zone_free=blind_zone_free
+        self.compact_body=compact_body
         self.last_clearance=None
         self.topic=CLEARANCE_TOPIC if measured_unknown else TOPIC
         left,right=(REVISED_LEFT,REVISED_RIGHT) if body_planning else (LEFT,RIGHT)
-        super().__init__(padding=MARGIN,left_extent=left,right_extent=right)
+        if compact_body:
+            left=right=COMPACT_HALF_WIDTH
+        super().__init__(padding=MARGIN,left_extent=max(left,STOCK_HALF_WIDTH),
+                         right_extent=max(right,STOCK_HALF_WIDTH))
         self.receiver=EnvironmentReceiver(Path(directory)/'environment-pose.json')
         self.current=None
         self.error=None
@@ -44,9 +53,25 @@ class GridSensors(ObservedFloor):
         self.started_ns=time.time_ns()
         # Fixed operator-checked blind area at the initial pose only. Real hits
         # always take precedence. The region never follows the moving robot.
-        self.seed=self.cells(np.stack(np.meshgrid(
-            np.arange(-.21375-.4,.21375+.6,.0125),
-            np.arange(-right-.4,left+.4,.0125)),axis=-1))
+        if compact_body:
+            # Use whole cells as in SDFMap2D. A sample at -.20-.40 can
+            # otherwise round below the lower edge and add a spurious row.
+            def axis(negative,positive):
+                return range(-int(negative/self.resolution+1e-9),int(positive/self.resolution+1e-9))
+            self.seed={(x,y) for x in axis(.21375+.4,.21375+.6) for y in axis(right+.4,left+.4)}
+        else:
+            self.seed=self.cells(np.stack(np.meshgrid(
+                np.arange(-.21375-.4,.21375+.6,.0125),
+                np.arange(-right-.4,left+.4,.0125)),axis=-1))
+
+    def _lateral_extents(self, body_only):
+        # The 8 mm difference between nominal and stock half-width is
+        # included in the nominal 8 cm lateral budget. Never shrink the
+        # physical coverage check, including while turning or retreating.
+        if self.compact_body and not body_only:
+            limit=COMPACT_HALF_WIDTH+self.padding
+            return max(self.left_extent,limit),max(self.right_extent,limit)
+        return super()._lateral_extents(body_only)
 
     def cells(self,points):
         a=np.floor(np.asarray(points).reshape(-1,2)/self.resolution)
