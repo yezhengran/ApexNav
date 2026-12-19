@@ -44,6 +44,7 @@ def generate_launch_description():
     soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     strict_arg = DeclareLaunchArgument('strict_inflation', default_value='false', choices=['true','false'])
     candidate_arg = DeclareLaunchArgument('candidate_frontiers', default_value='false', choices=['true','false'])
+    approach_view_arg = DeclareLaunchArgument('frontier_approach', default_value='false', choices=['true','false'])
     pivot_arg = DeclareLaunchArgument('unknown_pivot', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
     blind_arg = DeclareLaunchArgument('blind_zone_free', default_value='false', choices=['true','false'])
@@ -133,6 +134,7 @@ def generate_launch_description():
                 'navigation.soft_inflation': ParameterValue(LaunchConfiguration('soft_inflation'), value_type=bool),
                 'navigation.strict_inflation': ParameterValue(LaunchConfiguration('strict_inflation'), value_type=bool),
                 'navigation.candidate_frontiers': ParameterValue(LaunchConfiguration('candidate_frontiers'), value_type=bool),
+                'navigation.frontier_approach': ParameterValue(LaunchConfiguration('frontier_approach'), value_type=bool),
                 'navigation.unknown_pivot': ParameterValue(LaunchConfiguration('unknown_pivot'), value_type=bool),
                 'map_ros/blind_zone_free': ParameterValue(LaunchConfiguration('blind_zone_free'), value_type=bool),
                 'navigation.compact_body': ParameterValue(LaunchConfiguration('compact_body'), value_type=bool),
@@ -242,6 +244,7 @@ def generate_launch_description():
         soft_arg,
         strict_arg,
         candidate_arg,
+        approach_view_arg,
         pivot_arg,
         async_arg,
         range_arg,

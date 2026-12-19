@@ -48,6 +48,7 @@ def arguments(argv=None):
     p.add_argument('--require-soft-inflation', action='store_true')
     p.add_argument('--require-strict-inflation', action='store_true')
     p.add_argument('--require-candidate-frontiers', action='store_true')
+    p.add_argument('--require-frontier-approach', action='store_true')
     p.add_argument('--require-unknown-pivot', action='store_true')
     p.add_argument('--require-turn-replan', action='store_true')
     p.add_argument('--require-directional-replan', action='store_true')
@@ -347,6 +348,7 @@ def run(args):
             if args.require_body_planning: names.append('navigation.body_planning')
             if args.require_compact_body: names.append('navigation.compact_body')
             if args.require_candidate_frontiers: names.append('navigation.candidate_frontiers')
+            if args.require_frontier_approach: names.append('navigation.frontier_approach')
             if args.require_unknown_pivot: names.append('navigation.unknown_pivot')
             if args.require_blind_zone_free: names.append('map_ros/blind_zone_free')
             if args.require_supervised_retreat: names.append('navigation.supervised_retreat')
@@ -394,7 +396,7 @@ def run(args):
                          'navigation.turn_replan', 'navigation.directional_replan', 'navigation.soft_inflation',
                          'navigation.body_planning','navigation.supervised_retreat','map_ros/blind_zone_free',
                          'map_ros/independent_target_range','map_ros/flat_room','navigation.compact_body',
-                         'navigation.candidate_frontiers','navigation.unknown_pivot'):
+                         'navigation.candidate_frontiers','navigation.frontier_approach','navigation.unknown_pivot'):
                 if name=='navigation.soft_inflation' and args.require_strict_inflation: continue
                 if name in names and not (visual and args.continuous and values[names.index(name)].bool_value):
                     raise RuntimeError('Missing physical RGB-D planner option '+name)

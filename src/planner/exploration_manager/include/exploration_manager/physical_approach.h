@@ -1,6 +1,7 @@
 #pragma once
 
 #include <exploration_manager/approach_stability.h>
+#include <exploration_manager/frontier_recovery.h>
 #include <queue>
 #include <limits>
 
@@ -24,6 +25,50 @@ struct Range {
   }
   bool arrived() const {
     return gap >= .40 && gap <= .56 && error <= max_heading_error;
+  }
+};
+
+// Use the same strict free cells and bent paths as frontier exploration.
+// Do not route through the plant or a nearer obstacle to reach a far-side view.
+struct ObservationGoal {
+  using Point=Eigen::Vector2d;
+  using Path=std::vector<Point>;
+  Point target;
+  const BodyRoute& body;
+
+  bool usable(const Path& path) const {
+    if (path.size()<2 || !target.allFinite()) return false;
+    const Point end=path.back(), sight=target-end;
+    const double distance=sight.norm();
+    if (!(distance>=radius-.06) || !body.centerAllowed(body.index(end),false)) return false;
+    // The last cells can be occupied by the target itself. Test visibility
+    // against real geometry, not the inflated travel cost of that object.
+    for (double d=0.;d<distance-.25;d+=body.res*.5)
+      if (body.risk(body.index(end+sight*(d/distance)))) return false;
+    for (size_t i=1;i<path.size();++i) {
+      const Point leg=path[i]-path[i-1];
+      if (leg.squaredNorm()<1e-10) continue;
+      const double t=std::clamp((target-path[i-1]).dot(leg)/leg.squaredNorm(),0.,1.);
+      if ((path[i-1]+t*leg-target).norm()<radius-.06) return false;
+    }
+    const Point last=end-path[path.size()-2];
+    const double yaw=SweptSearch::angle(last), bearing=SweptSearch::angle(sight);
+    return last.norm()>1e-5 && body.pivot(end,yaw,bearing);
+  }
+
+  Path plan(FrontierRecovery& recovery, SweptSearch& search, Point base, double yaw,
+            const InflationQuery& band, const std::function<bool(const Eigen::Vector2i&)>& prior) const {
+    const double before=(base-target).norm();
+    if (!target.allFinite() || !body.center_free || !std::isfinite(before)) return {};
+    return recovery.plan(base,yaw,body.origin,body.res,body.center_free,
+        [](const auto&){return false;},band,prior,[&](const Path& p){return usable(p);},
+        &search,nullptr,[&](const Point& p,double travel) {
+          const double d=(p-target).norm();
+          if (d<radius-.06 || d>before-.03) return -std::numeric_limits<double>::infinity();
+          // Allow for a few centimetres of tracking tolerance. Prefer a short
+          // route among equally close views. Never declare arrival here.
+          return -std::abs(d-(radius-.025))-.015*travel;
+        });
   }
 };
 

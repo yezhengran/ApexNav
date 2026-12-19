@@ -115,6 +115,38 @@ class RgbdNavigationTests(unittest.TestCase):
         self.assertAlmostEqual(got['yaw_rad'], .04, places=6)
         np.testing.assert_allclose(got['camera_world'], body@ex, atol=1e-6)
 
+    def test_planar_pose_integrates_local_motion_despite_vertical_and_tilt_drift(self):
+        ex=extrinsic(mount())
+        local=np.eye(4)
+        local[:3,:3]=cv2.Rodrigues(np.array([0.,.01,0.]))[0]
+        local[:3,3]=[.003,0.,.007]
+        step=np.linalg.inv(ex)@local@ex
+        def run(planar):
+            tracker=RgbdOdometry(mount(),planar_odometry=planar)
+            with patch('real_world_test_example.rgbd_odometry.Features'), patch.object(
+                    tracker,'_match',side_effect=lambda *_:(tracker.world_camera@step,step,{},False)):
+                for n in range(15):
+                    t=100.+n*.1
+                    result=tracker.update(frame(n+1,t),t,t)
+            return result
+        with self.assertRaisesRegex(RgbdRejected,'planar-motion'):
+            run(False)
+        pose=run(True)
+        np.testing.assert_allclose(pose['xy_m'],[.042,0.],atol=1e-9)
+        self.assertAlmostEqual(pose['yaw_rad'],0.)
+        self.assertAlmostEqual(pose['camera_world'][2][3],.76)
+
+    def test_planar_mode_still_rejects_instantaneous_jump_and_invalid_transform(self):
+        for value in (.15,float('nan')):
+            tracker=RgbdOdometry(mount(),planar_odometry=True)
+            with patch('real_world_test_example.rgbd_odometry.Features'):
+                tracker.update(frame(),100.,10.)
+                world=tracker.world_camera.copy()
+                world[2,3]+=value
+                with patch.object(tracker,'_match',return_value=(world,np.eye(4),{},False)):
+                    with self.assertRaisesRegex(RgbdRejected,'motion jump'):
+                        tracker.update(frame(2,100.1),100.1,10.1)
+
     def test_gap_repeat_session_and_quality_failure_latch(self):
         for second in (frame(1, 100.2), frame(2, 100.7), frame(2, 100.2, 'b')):
             tracker = RgbdOdometry(mount())

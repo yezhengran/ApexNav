@@ -30,12 +30,12 @@ struct FrontierProgress {
   }
 
   template<class Clear>
-  Result check(const Point& base, double yaw, double now, double window, Clear clear) {
+  Result check(const Point& base, double yaw, double now, double window, Clear clear, double arrival=.08) {
     if (!active || !base.allFinite() || !std::isfinite(yaw) || !std::isfinite(now) ||
         now<since || !(window>0.)) return INVALID;
     if (turning) {
       if (std::abs(std::remainder(heading-yaw,2*M_PI))<=.08) return REACHED;
-    } else if ((path.back()-base).norm() < .08) {
+    } else if ((path.back()-base).norm() < arrival) {
       return REACHED;  // Same endpoint tolerance as the physical follower.
     }
     double left=0.;

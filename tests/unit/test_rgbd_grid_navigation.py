@@ -97,9 +97,17 @@ class GridMode(unittest.TestCase):
         args=session.arguments(profile)
         self.assertEqual((args.visited_radius_m,args.near_free_m),(.30,.30))
         self.assertTrue(args.planar_depth and args.unknown_pivot)
+        self.assertTrue(args.planar_odometry and args.frontier_approach)
+        args.output=Path('/tmp/preview')
+        args.calibration=Path('/tmp/mount.json')
+        self.assertIn('--planar-odometry',session.acquisition_command(args))
+        old=session.arguments(profile+['--no-planar-odometry','--no-frontier-approach'])
+        self.assertFalse(old.planar_odometry or old.frontier_approach)
+        self.assertTrue(old.planar_depth and old.candidate_frontiers)
         prev=session.arguments(profile+['--visited-radius-m','.25','--no-unknown-pivot','--no-planar-depth'])
         self.assertFalse(prev.near_free_m or prev.planar_depth or prev.unknown_pivot)
-        for flags in (['--planar-depth'],['--unknown-pivot'],profile+['--no-blind-zone-free','--unknown-pivot'],
+        for flags in (['--planar-depth'],['--planar-odometry'],['--frontier-approach'],
+                      ['--unknown-pivot'],profile+['--no-blind-zone-free','--unknown-pivot'],
                       profile+['--visited-radius-m','0.301'],profile+['--visited-radius-m','nan']):
             with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
                 session.arguments(flags)

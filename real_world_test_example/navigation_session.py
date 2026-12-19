@@ -42,6 +42,7 @@ def body_config(args):
     left,right=(COMPACT_HALF_WIDTH,COMPACT_HALF_WIDTH) if args.compact_body else (REVISED_LEFT,REVISED_RIGHT)
     margin=COMPACT_PLAN_MARGIN if args.compact_body else .15
     return dict(compact_body=args.compact_body,plan_clearance_m=margin,candidate_frontiers=args.candidate_frontiers,
+                frontier_approach=args.frontier_approach,
                 nominal_sides_m=[left,right],stock_half_width_m=STOCK_HALF_WIDTH,
                 plan_sides_m=[left+margin,right+margin],executor_sides_m=[left+MARGIN,right+MARGIN])
 
@@ -98,6 +99,8 @@ def arguments(argv=None):
                    help='For verified level rooms only: discard below-floor outliers without a drop veto')
     p.add_argument('--planar-depth',action=argparse.BooleanOptionalAction,default=None,
                    help='Project depth from planar RGB-D odometry and the fixed mount in a flat room')
+    p.add_argument('--planar-odometry',action=argparse.BooleanOptionalAction,default=None,
+                   help='Integrate visual base motion in the floor plane with a fixed camera mount')
     p.add_argument('--unknown-pivot',action=argparse.BooleanOptionalAction,default=None,
                    help='Ignore only unknown cells within 1 m for zero-linear-speed turns')
     p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
@@ -106,6 +109,8 @@ def arguments(argv=None):
                    help='Exclude the 45 cm band and search same-frontier detours with body and pivot checks')
     p.add_argument('--candidate-frontiers',action=argparse.BooleanOptionalAction,default=None,
                    help='Prefer reachable frontiers near eligible target candidates in strict RGB-D mode')
+    p.add_argument('--frontier-approach',action=argparse.BooleanOptionalAction,default=None,
+                   help='Use frontier routing to find reachable observation poses near the target')
     p.add_argument('--soft-radius-m', type=float, choices=(.30,.45),
                    help='RGB-D soft planning radius in metres (default 0.45, historical 0.30)')
     p.add_argument('--height-policy', choices=('binary20','observed20','floor20','legacy'),
@@ -214,6 +219,9 @@ def arguments(argv=None):
     if args.planar_depth is None: args.planar_depth=args.flat_room
     if args.planar_depth and not args.flat_room:
         p.error('Fixed-height projection requires a verified flat room')
+    if args.planar_odometry is None: args.planar_odometry=args.planar_depth
+    if args.planar_odometry and not args.planar_depth:
+        p.error('Planar odometry requires fixed-height projection on a level floor')
     # A 25 cm historical prior is planning-only. The extended disc also
     # applies to the live unknown-cell check, around the current pose only.
     args.near_free_m=args.visited_radius_m if args.visited_radius_m>.25 else 0.
@@ -224,6 +232,9 @@ def arguments(argv=None):
     if args.candidate_frontiers is None: args.candidate_frontiers=args.strict_inflation
     if args.candidate_frontiers and not args.strict_inflation:
         p.error('Candidate frontiers require strict physical inflation')
+    if args.frontier_approach is None: args.frontier_approach=args.candidate_frontiers
+    if args.frontier_approach and not args.candidate_frontiers:
+        p.error('Observation-pose search requires strict candidate-guided exploration')
     if args.strict_inflation:
         if args.soft_inflation or not args.compact_body or not args.frontier_progress_s:
             p.error('Strict 45 cm planning requires compact RGB-D body tracking without soft inflation')
@@ -325,7 +336,8 @@ def acquisition_command(args):
             '--rgbd-interval-ms',args.rgbd_interval_ms,
             *(['--robust-visual'] if args.robust_visual else []),'--output',args.output/'sensors']
     if args.rgbd_only:
-        return module('rgbd_grid_navigation','--record','--calibration',args.calibration,*common)
+        return module('rgbd_grid_navigation','--record','--calibration',args.calibration,
+                      *(['--planar-odometry'] if args.planar_odometry else []),*common)
     visual=args.localization_source=='rgbd'
     return module('lidar_navigation','--record','--scans',9000,*common,
         *(['--select-frames'] if args.scene_policy == 'adaptive' else []),
@@ -444,6 +456,7 @@ def ros_run(args):
             *(['soft_inflation:=true'] if args.soft_inflation else []),
             *(['strict_inflation:=true'] if args.strict_inflation else []),
             *(['candidate_frontiers:=true'] if args.candidate_frontiers else []),
+            *(['frontier_approach:=true'] if args.frontier_approach else []),
             *(['unknown_pivot:=true'] if args.unknown_pivot else []),
             *(['turn_replan:=true'] if args.rgbd_only else []),
             *(['directional_replan:=true'] if args.directional_replan else []),
@@ -472,6 +485,7 @@ def ros_run(args):
             *(['--require-soft-inflation'] if args.soft_inflation else []),
             *(['--require-strict-inflation'] if args.strict_inflation else []),
             *(['--require-candidate-frontiers'] if args.candidate_frontiers else []),
+            *(['--require-frontier-approach'] if args.frontier_approach else []),
             *(['--require-unknown-pivot'] if args.unknown_pivot else []),
             *(['--require-turn-replan'] if args.rgbd_only else []),
             *(['--require-directional-replan'] if args.directional_replan else []),
@@ -506,7 +520,7 @@ def ros_run(args):
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
             body_planning=args.body_planning, blind_zone_free=args.blind_zone_free, supervised_retreat=args.supervised_retreat,
             **body_config(args), planar_depth=args.planar_depth, near_free_m=args.near_free_m,
-            unknown_pivot=args.unknown_pivot,
+            unknown_pivot=args.unknown_pivot, planar_odometry=args.planar_odometry,
             directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, independent_target_range=args.independent_target_range,
@@ -603,6 +617,8 @@ def host_run(args):
             raise RuntimeError(f'Use a {args.height_policy} mapping overlay before starting sensors')
         if args.candidate_frontiers and 'navigation.candidate_frontiers' not in launch.read_text():
             raise RuntimeError('Rebuild the candidate-guided frontier planner before starting sensors')
+        if args.frontier_approach and 'navigation.frontier_approach' not in launch.read_text():
+            raise RuntimeError('Rebuild the observation-pose planner before starting sensors')
         if (args.unknown_pivot or args.near_free_m) and 'navigation.unknown_pivot' not in launch.read_text():
             raise RuntimeError('Rebuild the flat-room pivot overlay before starting sensors')
         if args.strict_inflation and 'navigation.strict_inflation' not in launch.read_text():
@@ -630,7 +646,7 @@ def host_run(args):
         map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
         body_planning=args.body_planning, blind_zone_free=args.blind_zone_free, supervised_retreat=args.supervised_retreat,
         **body_config(args), planar_depth=args.planar_depth, near_free_m=args.near_free_m,
-        unknown_pivot=args.unknown_pivot,
+        unknown_pivot=args.unknown_pivot, planar_odometry=args.planar_odometry,
         directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
         async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
         horizontal_range_m=args.horizontal_range_m, independent_target_range=args.independent_target_range,
@@ -666,6 +682,7 @@ def host_run(args):
             '--independent-target-range' if args.independent_target_range else '--no-independent-target-range',
             *(['--flat-room'] if args.flat_room else []),
             '--planar-depth' if args.planar_depth else '--no-planar-depth',
+            '--planar-odometry' if args.planar_odometry else '--no-planar-odometry',
             '--unknown-pivot' if args.unknown_pivot else '--no-unknown-pivot',
             '--visited-radius-m',str(args.visited_radius_m),
             '--isolated-residuals' if args.isolated_residuals else '--no-isolated-residuals',
@@ -677,6 +694,7 @@ def host_run(args):
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--strict-inflation'] if args.strict_inflation else []),
             '--candidate-frontiers' if args.candidate_frontiers else '--no-candidate-frontiers',
+            '--frontier-approach' if args.frontier_approach else '--no-frontier-approach',
             *(['--soft-radius-m',str(args.soft_radius_m)] if args.soft_radius_m is not None else []),
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--directional-replan'] if args.directional_replan else []),
@@ -755,7 +773,7 @@ def main(argv=None):
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
             body_planning=args.body_planning, blind_zone_free=args.blind_zone_free, supervised_retreat=args.supervised_retreat,
             **body_config(args), planar_depth=args.planar_depth, near_free_m=args.near_free_m,
-            unknown_pivot=args.unknown_pivot,
+            unknown_pivot=args.unknown_pivot, planar_odometry=args.planar_odometry,
             directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, independent_target_range=args.independent_target_range,

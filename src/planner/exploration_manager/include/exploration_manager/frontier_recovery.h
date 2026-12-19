@@ -39,6 +39,7 @@ inline bool trimFrontierView(std::vector<Eigen::Vector2d>& path, Eigen::Vector2d
 struct FrontierRecovery {
   using Point = Eigen::Vector2d;
   using Cell = Eigen::Vector2i;
+  using ViewScore = std::function<double(const Point&,double)>;
   std::vector<Point> rejected;
   Point goal=Point::Zero();
   bool active=false, turning=false, needs_turn=false, looked_back=false;
@@ -94,8 +95,10 @@ struct FrontierRecovery {
                           const InflationQuery& inflated={},
                           const std::function<bool(const Cell&)>& visited_only={},
                           const std::function<bool(const std::vector<Point>&)>& feasible={},
-                          SweptSearch* search=nullptr,const Point* focus=nullptr) {
+                          SweptSearch* search=nullptr,const Point* focus=nullptr,
+                          const ViewScore& view_score={}) {
     if (focus && (!focus->allFinite() || !inflated || !search)) return {};
+    if (view_score && (focus || !inflated || !search || !feasible)) return {};
     if (!base.allFinite() || !origin.allFinite() || !std::isfinite(yaw) ||
         !(res>=.02 && res<=.10)) return {};
     const auto index=[&](const Point& p)->Cell{return ((p-origin)/res).array().floor().cast<int>();};
@@ -134,13 +137,23 @@ struct FrontierRecovery {
       }
       const Point p=point(k);
       if (excluded(p)) continue;
-      if (active && (inflated ? index(goal)==c : (goal-p).norm()<.4*res)) {
+      if (!view_score && active && (inflated ? index(goal)==c : (goal-p).norm()<.4*res)) {
         best=k;
         retaining=true;
         break;
       }
       // Pose-only cells connect paths but provide no new view boundary.
       if (visited_only && visited_only(c)) continue;
+      // A known observation pose need not border unknown space. Reuse the
+      // connected component, exclusions, path simplification and swept search.
+      if (view_score) {
+        if (k==root || (p-base).norm()<.08) continue;
+        const double value=view_score(p,res*g);
+        if (!std::isfinite(value)) continue;
+        candidates.emplace_back(value,k);
+        if (value>score) {score=value;best=k;}
+        continue;
+      }
       if ((p-base).norm()<(inflated ? frontier_view_gap+.16 : .32)) continue;
       int gain=0;
       for (int x=-1;x<=1;++x) for (int y=-1;y<=1;++y)
@@ -171,7 +184,7 @@ struct FrontierRecovery {
       for (int k=dest;k!=root;k=parent[k]) backward.push_back(point(k));
       if (inflated && retaining && !backward.empty()) backward.front()=goal;
       auto path=simplifyGridPath(base,backward,res,index,free,inflated);
-      if (inflated && !retaining && !trimFrontierView(path,point(dest))) continue;
+      if (!view_score && inflated && !retaining && !trimFrontierView(path,point(dest))) continue;
       if (path.size()<2) continue;
       if (focus) {
         // Compare the actual trimmed observation pose, not the unknown edge.

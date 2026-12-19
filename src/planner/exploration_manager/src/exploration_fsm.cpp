@@ -54,6 +54,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.turn_replan", false);
     node_->declare_parameter("navigation.body_planning", false);
     node_->declare_parameter("navigation.candidate_frontiers", false);
+    node_->declare_parameter("navigation.frontier_approach", false);
     node_->declare_parameter("navigation.unknown_pivot", false);
     node_->declare_parameter("navigation.supervised_retreat", false);
     node_->declare_parameter("navigation.directional_replan", false);
@@ -100,6 +101,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     throw std::invalid_argument("Body planning and supervised retreat require physical recovery");
   recovery_={};
   candidate_frontiers_=node_->get_parameter("navigation.candidate_frontiers").as_bool();
+  frontier_approach_=node_->get_parameter("navigation.frontier_approach").as_bool();
+  observation_target_=-1;
   unknown_pivot_=node_->get_parameter("navigation.unknown_pivot").as_bool();
   frontier_hint_id_=-1;
   approach_.reset();
@@ -177,6 +180,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (candidate_frontiers_ && (!expl_manager_->sdf_map_->strictInflation() || !body_planning_ ||
                               !continuous_ || !turn_replan_ || frontier_progress_s_<=0.))
     throw std::invalid_argument("Candidate frontiers require strict continuous RGB-D planning");
+  if (frontier_approach_ && (!candidate_frontiers_ || !measured_approach_))
+    throw std::invalid_argument("Observation poses require candidate-guided measured navigation");
   if (unknown_pivot_ && (!continuous_ || !turn_replan_ || !body_planning_ ||
       !expl_manager_->sdf_map_->strictInflation() || !node_->get_parameter("map_ros/flat_room").as_bool() ||
       !node_->get_parameter("map_ros/blind_zone_free").as_bool()))
@@ -602,7 +607,9 @@ void ExplorationFSM::continuousMotion(int mode, const string& reason)
     continuous_route_.points.push_back(point);
   }
   frontier_progress_.reset();
-  const bool explore=mode==1 && (reason=="alternate_frontier" ||
+  const bool observation=frontier_approach_ && mode==1 && reason=="measured_approach";
+  observation_target_=observation ? expl_manager_->ed_->selected_object_id_ : -1;
+  const bool explore=mode==1 && (observation || reason=="alternate_frontier" ||
       (reason=="navigation" && selected_mode_==EXPL_RESULT::EXPLORATION));
   const bool turn=mode==3 && reason=="turn_to_replan";
   if (frontier_progress_s_>0. && (explore || turn)) {
@@ -652,7 +659,7 @@ void ExplorationFSM::checkFrontierRoute()
         return approachClear(base,suffix,map->getResolution(),
             [&](const Vector2d& p) { Eigen::Vector2i c; map->posToIndex(p,c); return c; },
             [&](const Eigen::Vector2i& cell) { return map->planningFree(cell); },0.);
-      });
+      }, observation_target_>=0 ? .03 : .08);
   if (decision==FrontierProgress::KEEP) return;
   RCLCPP_INFO(node_->get_logger(),"Re-evaluate frontier route %lu: %s",
       static_cast<unsigned long>(continuous_route_.route_id),
@@ -978,6 +985,16 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
   const auto footprint=bodyRoute(map,base,unknown_pivot_);
   SweptSearch search{footprint};
   const bool strict=map->strictInflation();
+  if (frontier_approach_ && terminal_route_ && !continuous_face_ && observation_target_>=0 &&
+      observation_target_==ed->selected_object_id_ && frontier_progress_.active &&
+      continuous_route_.reason=="measured_approach" && !r.needs_turn) {
+    // The live guard already checked the untraversed suffix this tick.
+    // Keep the route ID across fresh observations of the same target.
+    ed->next_best_path_=frontier_progress_.path;
+    ed->next_pos_=frontier_progress_.path.back();
+    kept_frontier=true;
+    return result;
+  }
   if (strict && !r.pending.empty()) {
     if (result==FINAL_RESULT::SEARCH_OBJECT || active_view_.id) r.pending.clear();
     else {
@@ -1196,7 +1213,43 @@ int ExplorationFSM::planMeasuredApproach(const Vector2d& base, double yaw)
   } else {
     Vector2d origin,size;
     map->getRegion(origin,size);
-    auto path=physical_approach::route(base,target,origin,map->getResolution(),free,inflationQuery(map));
+    std::vector<Vector2d> path;
+    if (frontier_approach_ && !active_view_.id) {
+      const auto body=bodyRoute(map,base,unknown_pivot_);
+      physical_approach::ObservationGoal view{target,body};
+      SweptSearch search{body};
+      auto& r=recovery_;
+      const bool same=observation_target_==id;
+      if (same && frontier_progress_.active && continuous_route_.reason=="measured_approach") {
+        const auto& held=frontier_progress_.path;
+        if (!r.needs_turn && !r.excluded(held.back()) && view.usable(held))
+          path=held;
+        else frontier_progress_.reset();
+      }
+      if (path.empty() && !r.pending.empty()) {
+        if (same) {
+          path=r.retryPath(search,base,yaw);
+          if (!view.usable(path)) path.clear();
+        } else r.pending.clear();
+      }
+      if (path.empty()) {
+        path=view.plan(r,search,base,yaw,inflationQuery(map),
+            [&](const Eigen::Vector2i& c){return map->visitedOnly(c);});
+        if (path.empty()) {
+          // A blocked viewing site is not an arrival. Try a nearer reachable
+          // frontier to observe again, subject to the ordinary recovery budget.
+          r.active=r.turning=false;
+          frontier_progress_.reset();
+          return FINAL_RESULT::NO_FRONTIER;
+        }
+        RCLCPP_INFO(node_->get_logger(),"Observation route id=%d view=(%.3f,%.3f) target=(%.3f,%.3f) range=%.3f",
+            id+1,path.back().x(),path.back().y(),target.x(),target.y(),(path.back()-target).norm());
+      }
+      r.active=r.turning=r.needs_turn=false;
+      r.preferred_turn=0;
+    } else {
+      path=physical_approach::route(base,target,origin,map->getResolution(),free,inflationQuery(map));
+    }
     if (path.empty()) return wait();
     ed->next_pos_=path.back();
     ed->next_best_path_=std::move(path);

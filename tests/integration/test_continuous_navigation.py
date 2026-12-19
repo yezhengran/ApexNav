@@ -176,6 +176,10 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
                             progress=True,compact=True,strict=True)
 
+    def test_frontier_approach_keeps_a_reachable_view_and_checks_arrival(self):
+        self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
+                            progress=True,compact=True,strict=True,view=True)
+
     def test_strict_grid_retries_frontier_before_switching(self):
         self.shared_planner(stable=True,measured=True,asynchronous=True,
                             progress=True,compact=True,strict=True)
@@ -191,7 +195,7 @@ class ContinuousNavigationROS(unittest.TestCase):
 
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
                        asynchronous=False, directional=False, progress=False, retreat=False, remote=False,
-                       compact=False,strict=False,hint=None,local_pivot=False):
+                       compact=False,strict=False,hint=None,local_pivot=False,view=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
@@ -208,7 +212,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                 *(['independent_target_range:=true','flat_room:=true','body_planning:=true',
                    'blind_zone_free:=true'] if remote else []),
                 *(['compact_body:=true'] if compact else []),
-                *(['candidate_frontiers:=true'] if hint else []),
+                *(['candidate_frontiers:=true'] if hint or view else []),
+                *(['frontier_approach:=true'] if view else []),
                 *(['turn_replan:=true','planning_inflation:=0.45','strict_inflation:=true',
                    'height_policy:=binary20','body_planning:=true'] if strict else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
@@ -372,6 +377,11 @@ class ContinuousNavigationROS(unittest.TestCase):
                     if measured:
                         self.assertEqual(routes[-1].reason,'measured_approach')
                         self.assertAlmostEqual(routes[-1].points[-1].x,.8,delta=.075)
+                        if view:
+                            saved=routes[-1].route_id
+                            spin(.60)
+                            self.assertEqual(routes[-1].route_id,saved)
+                            self.assertNotIn(4,results)
                         if soft:
                             goal=routes[-1].points[-1]
                             for name,value in [('inflated_grid',100),('rgbd_clearance',0)]:

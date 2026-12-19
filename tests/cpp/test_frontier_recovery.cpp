@@ -1,5 +1,6 @@
 #include <cassert>
 #include <exploration_manager/frontier_recovery.h>
+#include <exploration_manager/physical_approach.h>
 
 using namespace apexnav_planner;
 using Eigen::Vector2i;
@@ -71,4 +72,30 @@ int main() {
   assert(f.plan(start,0.,origin,.05,room,south,band).empty());
   f.reject(Vector2d(1.,0.));
   assert(f.preferred_turn==0 && f.plan(start,0.,origin,.05,room,south,band).size()>=2);
+
+  // Interior views need no adjacent unknown. Reserve the stand-off, skip
+  // inferred-only destinations, and recompute alternatives when obstructed.
+  const Vector2d plant(1.825,.025);
+  auto view_free=[](Vector2i c){return c.x()>=195 && c.x()<231 && c.y()>=185 && c.y()<216;};
+  BodyRoute floor{origin,.05,[](Vector2i){return false;},tracerFootprint(true),view_free};
+  physical_approach::ObservationGoal view{plant,floor};
+  SweptSearch check{floor};
+  FrontierRecovery rec;
+  auto chosen=view.plan(rec,check,start,0.,band,{});
+  assert(chosen.size()>=2 && floor.path(start,0.,chosen));
+  assert(std::abs((chosen.back()-plant).norm()-physical_approach::radius)<.05);
+  assert(view.usable(chosen));
+  // Do not choose a pose behind the plant by cutting through it.
+  assert(!view.usable({start,{2.625,.025}}));
+  auto prior=[](Vector2i c){return c.x()>=217;};
+  auto farther=view.plan(rec,check,start,0.,band,prior);
+  assert(farther.size()>=2 && farther.back().x()<.85 && view.usable(farther));
+  assert(!prior(floor.index(farther.back())));
+  rec.reject(chosen.back());
+  auto alternate=view.plan(rec,check,start,0.,band,{});
+  assert(!alternate.empty() && !rec.excluded(alternate.back()));
+  floor.risk=[](Vector2i c){return c.x()==227;};
+  assert(!view.usable(chosen));
+  FrontierRecovery blocked;
+  assert(view.plan(blocked,check,start,0.,band,{}).empty());
 }

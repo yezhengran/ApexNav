@@ -202,6 +202,7 @@ def main(argv=None):
     p.add_argument('--rgbd-interval-ms',type=int,choices=[100,200],default=200)
     p.add_argument('--robust-visual',action='store_true')
     p.add_argument('--visual-recovery',action='store_true')
+    p.add_argument('--planar-odometry',action='store_true')
     args=p.parse_args(argv)
     if not args.record:
         print(json.dumps(dict(starts_camera=False,starts_motion=False,uses_lidar=False)))
@@ -213,7 +214,7 @@ def main(argv=None):
     args.output.mkdir(parents=True,exist_ok=False)
     sensors=ProbeSensors(args.output,navigation=True,visual_mount=mount,select_frames=True,
         scan_profile='rgbd_grid',robust_visual=args.robust_visual,visual_recovery=args.visual_recovery,
-        rgbd_interval_ms=args.rgbd_interval_ms)
+        rgbd_interval_ms=args.rgbd_interval_ms,planar_odometry=args.planar_odometry)
     quit_event=threading.Event()
     for sig in (signal.SIGINT,signal.SIGTERM):
         signal.signal(sig,lambda *_:quit_event.set())

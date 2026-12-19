@@ -198,7 +198,8 @@ def register_features(reference, current, *, filter_repeats=False):
 
 
 class RgbdOdometry:
-    def __init__(self, mount, *, select_frames=False, robust_visual=False, recover_gaps=False):
+    def __init__(self, mount, *, select_frames=False, robust_visual=False, recover_gaps=False,
+                 planar_odometry=False):
         if robust_visual and not select_frames:
             raise ValueError('Robust visual tracking requires adaptive frame selection')
         if recover_gaps and not robust_visual:
@@ -208,6 +209,9 @@ class RgbdOdometry:
         self.robust_visual = robust_visual
         self.previous_features = None
         self.ex = extrinsic(mount)
+        self.inv_ex = np.linalg.inv(self.ex)
+        self.planar_odometry = planar_odometry
+        self.planar_body = np.eye(4)
         self.key = self.last = None
         self.key_world = np.eye(4)
         self.world_camera = self.ex.copy()
@@ -218,6 +222,15 @@ class RgbdOdometry:
         self.skip_reason = None
         self.last_input = None
         self.wait_start = None
+
+    def _integrate_planar(self, step):
+        # Registration and jump rejection stay in optical SE(3). Remove the
+        # camera lever arm before integrating the local base increment in SE(2).
+        delta = self.ex @ step @ self.inv_ex
+        self.planar_body[:2, 3] += self.planar_body[:2, :2] @ delta[:2, 3]
+        heading = self.yaw + math.atan2(delta[1, 0], delta[0, 0])
+        c, s = math.cos(heading), math.sin(heading)
+        self.planar_body[:2, :2] = ((c, -s), (s, c))
 
     def _match(self, features, stamp):
         if self.rematching:
@@ -324,17 +337,25 @@ class RgbdOdometry:
             # The controller has already braked. A longer gap must not
             # enlarge the displacement or rotation accepted by this gate.
             dt = min(.5, stamp-self.last['depth_stamp'])
-            if np.linalg.norm(step[:3, 3]) > .15*dt+.02 or angle(step[:3, :3]) > .4*dt+math.radians(1):
+            if (not np.isfinite(step).all() or np.linalg.norm(step[:3, 3]) > .15*dt+.02 or
+                    angle(step[:3, :3]) > .4*dt+math.radians(1)):
                 raise RgbdRejected('RGB-D motion jump')
+            if self.planar_odometry:
+                self._integrate_planar(step)
             self.world_camera = world
             self.key_age += 1
             if (promote or np.linalg.norm(delta[:3, 3]) > .04
                     or angle(delta[:3, :3]) > math.radians(3) or self.key_age >= 10):
                 self.key, self.key_world, self.key_age = features, world.copy(), 0
-        body = self.world_camera@np.linalg.inv(self.ex)
-        tilt = math.acos(np.clip(body[2, 2], -1., 1.))
-        if abs(body[2, 3]) > .06 or tilt > math.radians(5):
-            raise RgbdRejected('Camera/body mounting or planar-motion consistency failed')
+        if self.planar_odometry:
+            body = self.planar_body
+            camera = body @ self.ex
+        else:
+            camera = self.world_camera
+            body = camera @ self.inv_ex
+            tilt = math.acos(np.clip(body[2, 2], -1., 1.))
+            if abs(body[2, 3]) > .06 or tilt > math.radians(5):
+                raise RgbdRejected('Camera/body mounting or planar-motion consistency failed')
         wrapped = math.atan2(body[1, 0], body[0, 0])
         self.yaw += math.atan2(math.sin(wrapped-self.yaw), math.cos(wrapped-self.yaw))
         self.sequence += 1
@@ -346,6 +367,6 @@ class RgbdOdometry:
             frame_number=frame['frame_number'], xy_m=body[:2, 3].tolist(), yaw_rad=self.yaw,
             receive_monotonic_s=now_mono, receive_wall_s=now_wall,
             exposure_monotonic_s=now_mono-(now_wall-stamp), exposure_wall_s=stamp, stamp_ns=int(stamp*1e9),
-            camera_world=self.world_camera.tolist(), quality=quality,
+            camera_world=camera.tolist(), quality=quality, planar_odometry=self.planar_odometry,
             drive_axle_offset_m=[.13, 0.],  # Manual drawing estimate, not wheel odometry.
             mount_estimated=True, navigation_ready=False, time_uncertainty_s=.04)

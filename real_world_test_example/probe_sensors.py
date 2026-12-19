@@ -34,8 +34,11 @@ class ProbeSensors:
                  close_revolution=None, target='实机传感器检查', allow_resolution_fallback=False,
                  max_keyframe_scans=0, scan_profile='full', navigation=False, registration_profile=None,
                  assist_mount=None, adaptive_keyframes=False, visual_mount=None, select_frames=False,
-                 visual_recovery=False, rgbd_interval_ms=100, robust_visual=False):
+                 visual_recovery=False, rgbd_interval_ms=100, robust_visual=False, planar_odometry=False):
         self.grid_only = scan_profile=='rgbd_grid'
+        if planar_odometry and not self.grid_only:
+            raise ValueError('Planar RGB-D odometry requires camera-only navigation')
+        self.planar_odometry = planar_odometry
         if self.grid_only and (not navigation or visual_mount is None or not select_frames or
                                assist_mount is not None or adaptive_keyframes or registration_profile):
             raise ValueError('Camera-only collection requires adaptive visual navigation')
@@ -83,6 +86,7 @@ class ProbeSensors:
                 raise ValueError('Direct visual odometry needs independent front150 collision scans')
             from .rgbd_odometry import RgbdOdometry
             self.visual = RgbdOdometry(visual_mount, select_frames=select_frames, robust_visual=robust_visual,
+                planar_odometry=planar_odometry,
                 recover_gaps=self.grid_only and visual_recovery and robust_visual)
         if assist_mount is not None:
             if scan_profile != 'front150':
@@ -432,7 +436,7 @@ class ProbeSensors:
                    if self.visual is not None else len(poses)+len(self.laser_skips) == self.scan_count)
         return dict(completed=not errors and len(frames) >= 5 and tracked and (self.grid_only or summary is not None),
                     camera_inputs=self.camera_inputs, rgbd_interval_ms=self.rgbd_interval_ms,
-                    visual_recovery=self.visual_recovery,
+                    visual_recovery=self.visual_recovery, planar_odometry=self.planar_odometry,
                     select_frames=self.select_frames, laser_skipped=len(self.laser_skips),
                     visual_skipped=len(self.visual_skips),
                     localization_source='rgbd' if self.visual is not None else 'lidar',
