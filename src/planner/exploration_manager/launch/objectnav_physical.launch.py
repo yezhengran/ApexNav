@@ -43,6 +43,7 @@ def generate_launch_description():
     visit_args = [DeclareLaunchArgument(key, default_value='0.0') for key in visit_keys]
     soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     strict_arg = DeclareLaunchArgument('strict_inflation', default_value='false', choices=['true','false'])
+    candidate_arg = DeclareLaunchArgument('candidate_frontiers', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
     blind_arg = DeclareLaunchArgument('blind_zone_free', default_value='false', choices=['true','false'])
     compact_arg = DeclareLaunchArgument('compact_body', default_value='false', choices=['true','false'])
@@ -130,6 +131,7 @@ def generate_launch_description():
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
                 'navigation.soft_inflation': ParameterValue(LaunchConfiguration('soft_inflation'), value_type=bool),
                 'navigation.strict_inflation': ParameterValue(LaunchConfiguration('strict_inflation'), value_type=bool),
+                'navigation.candidate_frontiers': ParameterValue(LaunchConfiguration('candidate_frontiers'), value_type=bool),
                 'map_ros/blind_zone_free': ParameterValue(LaunchConfiguration('blind_zone_free'), value_type=bool),
                 'navigation.compact_body': ParameterValue(LaunchConfiguration('compact_body'), value_type=bool),
                 'navigation.body_planning': ParameterValue(LaunchConfiguration('body_planning'), value_type=bool),
@@ -237,6 +239,7 @@ def generate_launch_description():
         progress_arg,
         soft_arg,
         strict_arg,
+        candidate_arg,
         async_arg,
         range_arg,
         target_range_arg,

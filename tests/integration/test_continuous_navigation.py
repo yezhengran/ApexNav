@@ -160,6 +160,14 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
                             progress=True,remote=True,compact=True,strict=True)
 
+    def test_uncertain_remote_candidate_guides_exploration_without_arrival(self):
+        self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
+                            progress=True,remote=True,compact=True,strict=True,hint=2)
+
+    def test_rejected_remote_candidate_never_guides_exploration(self):
+        self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
+                            progress=True,remote=True,compact=True,strict=True,hint=3)
+
     def test_strict_grid_measured_approach(self):
         self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
                             progress=True,compact=True,strict=True)
@@ -179,7 +187,7 @@ class ContinuousNavigationROS(unittest.TestCase):
 
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
                        asynchronous=False, directional=False, progress=False, retreat=False, remote=False,
-                       compact=False,strict=False):
+                       compact=False,strict=False,hint=None):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
@@ -195,6 +203,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                 *(['independent_target_range:=true','flat_room:=true','body_planning:=true',
                    'blind_zone_free:=true'] if remote else []),
                 *(['compact_body:=true'] if compact else []),
+                *(['candidate_frontiers:=true'] if hint else []),
                 *(['turn_replan:=true','planning_inflation:=0.45','strict_inflation:=true',
                    'height_policy:=binary20','body_planning:=true'] if strict else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
@@ -313,9 +322,25 @@ class ContinuousNavigationROS(unittest.TestCase):
                     spin(.1);finished.publish(Int32(data=2));spin(.8)
                     self.assertEqual([a.data for a in actions],[11,8])
                     review.publish(ScoredReviewResult(episode_token=42,observation_id=1,
-                        candidate_id=1,decision=1,target_confidence=.91))
+                        candidate_id=1,decision=hint or 1,target_confidence=.91 if not hint else .3))
                     spin(.2);self.assertEqual([a.data for a in acks],[1])
                     finished.publish(Int32(data=2));spin(1.)
+                    if hint:
+                        self.assertTrue(any(r.mode==2 for r in routes))
+                        for i in range(1,17):
+                            state['yaw']=i*math.pi/8
+                            spin(.08)
+                        spin(1.)
+                        log.flush()
+                        trace=Path(log.name).read_text()
+                        self.assertFalse(any(r.reason=='measured_approach' for r in routes))
+                        if hint==3:
+                            self.assertNotIn('Candidate frontier id=1',trace)
+                        else:
+                            self.assertIn('Candidate frontier id=1',trace)
+                            route=next(r for r in routes if r.reason=='alternate_frontier')
+                            self.assertLess(math.hypot(route.points[-1].x-4.2,route.points[-1].y),4.)
+                        return
                     self.assertFalse(any(r.mode==2 for r in routes))
                     self.assertEqual(routes[-1].mode,1,[(r.mode,r.reason) for r in routes[-5:]])
                     self.assertGreater(len(routes[-1].points),1)
@@ -595,6 +620,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                     if recover:
                         script = GRID_CHILD if camera_only else RECOVERY_CHILD
                     if fault=='retreat':
+                        script=script.replace("'--max-forward-m','1',","'--no-distance-limit',")
                         script=script.replace("node.ActionCanIO=IO;","node.ActionCanIO=node.SupervisedCanIO=IO;").replace(
                             "'--continuous',","'--continuous','--body-planning','--supervised-retreat',"
                             "'--async-can-receive','--measured-unknown',").replace(

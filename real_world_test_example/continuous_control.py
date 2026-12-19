@@ -175,9 +175,9 @@ class Follower:
                 self.distance += delta['drive_axle_displacement_m']
                 self.turn += abs(delta['yaw_rad'])
             self.previous_pose = deepcopy(pose)
-        if max(self.distance, self.command_distance) > self.distance_limit:
+        if self.distance_limit is not None and max(self.distance, self.command_distance) > self.distance_limit:
             raise StopProbe('Continuous task travel budget exceeded (distance)')
-        # Always measure both angles, even when only distance and time bound the session.
+        # Accumulate both measures even for time-bounded sessions.
         if self.turn_limit is not None and max(self.turn, self.command_turn) > self.turn_limit:
             raise StopProbe('Continuous task travel budget exceeded (turn)')
         if route is None:

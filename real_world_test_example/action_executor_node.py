@@ -245,7 +245,10 @@ def arguments(argv=None):
     p.add_argument('--allow-diagnostic-calibration', action='store_true')
     p.add_argument('--padding', type=float, default=.20)
     p.add_argument('--max-actions', type=int, default=1)
-    p.add_argument('--max-forward-m', type=float, default=.25)
+    distance = p.add_mutually_exclusive_group()
+    distance.add_argument('--max-forward-m', type=float, default=.25)
+    distance.add_argument('--no-distance-limit', dest='max_forward_m', action='store_const', const=None,
+                          help='Keep measuring travel without a cumulative distance stop in continuous pure RGB-D')
     turn = p.add_mutually_exclusive_group()
     turn.add_argument('--max-turn-deg', type=float, default=18.)
     turn.add_argument('--no-turn-limit', dest='max_turn_deg', action='store_const', const=None,
@@ -302,7 +305,12 @@ def arguments(argv=None):
             p.error('--no-turn-limit requires a continuous pure RGB-D navigation session')
     elif not 0 <= args.max_turn_deg <= limits[2]:
         p.error('Invalid cumulative turn limit')
-    if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
+    if args.max_forward_m is None:
+        if not (grid and args.continuous and args.navigation_session):
+            p.error('--no-distance-limit requires a continuous pure RGB-D navigation session')
+    elif not 0 <= args.max_forward_m <= limits[1]:
+        p.error('Invalid cumulative distance limit')
+    if not (1 <= args.max_actions <= limits[0]
             and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
             and 0 <= args.initial_clearance_m <= .4):
         p.error('Finite action/session limits exceeded')

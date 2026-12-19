@@ -137,6 +137,7 @@ public:
   void logCandidateScores(uint32_t step) const;
   bool reviewEligible(int object_id, bool require_confidence = true) const;
   int reviewState(int object_id) const;
+  int candidateCount() const { return static_cast<int>(objects_.size()); }
   bool setReviewState(int object_id, int state, bool preserve_stop = false);
   bool reviewInfo(int object_id, vector<double>& data) const;
   bool candidateCloud(int id, pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>& cloud) const;

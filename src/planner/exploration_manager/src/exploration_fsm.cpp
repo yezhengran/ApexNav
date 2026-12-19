@@ -46,6 +46,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.measured_approach", false);
     node_->declare_parameter("navigation.turn_replan", false);
     node_->declare_parameter("navigation.body_planning", false);
+    node_->declare_parameter("navigation.candidate_frontiers", false);
     node_->declare_parameter("navigation.supervised_retreat", false);
     node_->declare_parameter("navigation.directional_replan", false);
     node_->declare_parameter("navigation.frontier_progress_s", 0.);
@@ -90,6 +91,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if ((body_planning_ && !turn_replan_) || (supervised_retreat_ && !body_planning_))
     throw std::invalid_argument("Body planning and supervised retreat require physical recovery");
   recovery_={};
+  candidate_frontiers_=node_->get_parameter("navigation.candidate_frontiers").as_bool();
+  frontier_hint_id_=-1;
   approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
   continuous_scan_started_ = continuous_sample_pending_ = false;
@@ -162,6 +165,9 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     throw std::invalid_argument("Visual recovery requires the 400 ms visual profile");
   if (continuous_ && !expl_manager_->sdf_map_->streamsOccupancy())
     throw std::invalid_argument("Continuous physical mode requires streaming occupancy");
+  if (candidate_frontiers_ && (!expl_manager_->sdf_map_->strictInflation() || !body_planning_ ||
+                              !continuous_ || !turn_replan_ || frontier_progress_s_<=0.))
+    throw std::invalid_argument("Candidate frontiers require strict continuous RGB-D planning");
   expl_manager_->object_map2d_->stop_review_gating_ = review_stop_;
   expl_manager_->object_map2d_->fused_review_gating_ = review_fused_;
   expl_manager_->object_map2d_->confidence_review_ = review_confidence_;
@@ -768,6 +774,7 @@ void ExplorationFSM::continuousTick()
         if (continuous_route_.mode != 2) continuousMotion(2,"initial_panorama");
       } else if (!checkpoint) {
         bool kept_frontier=false;
+        if (candidate_frontiers_) updateFrontierHint();
         fd_->final_result_=callActionPlanner(&kept_frontier);
         if (turn_replan_ && !kept_frontier)
           fd_->final_result_=validatePhysicalRoute(fd_->final_result_,kept_frontier);
@@ -905,6 +912,37 @@ void ExplorationFSM::FSMCallback()
   exec_timer_->reset();
 }
 
+void ExplorationFSM::updateFrontierHint()
+{
+  const auto& objects=expl_manager_->object_map2d_;
+  int best=-1;
+  bool confirmed=false;
+  double score=-1.;
+  for (int id=0;id<objects->candidateCount();++id) {
+    const auto state=objects->reviewState(id);
+    vector<double> data;
+    if (state==ObjectMap2D::REJECTED || !objects->reviewEligible(id,false) ||
+        !objects->reviewInfo(id,data) || data[1]<=0.) continue;
+    const bool positive=state==ObjectMap2D::CONFIRMED;
+    if (best>=0 && (confirmed!=positive ? confirmed : data[1]<=score)) continue;
+    best=id;
+    confirmed=positive;
+    score=data[1];
+    frontier_hint_={data[3],data[4]};
+  }
+  if (best==frontier_hint_id_) return;
+  frontier_hint_id_=best;
+  // Reconsider a held exploration route once on acquisition/rejection. A
+  // new pose or score for the same object must not cause steering chatter.
+  if (frontier_progress_.active || recovery_.active || recovery_.turning) {
+    frontier_progress_.reset();
+    recovery_.active=recovery_.turning=false;
+    recovery_.pending.clear();
+    review_replan_=true;
+  }
+  RCLCPP_INFO(node_->get_logger(),"Frontier hint id=%d fusion=%.3f",best+1,score);
+}
+
 int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
 {
   if (result==FINAL_RESULT::REACH_OBJECT || result==FINAL_RESULT::STUCKING ||
@@ -942,6 +980,37 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
         continuous_face_=terminal_route_=approach_wait_=false;
         return FINAL_RESULT::EXPLORE;
       }
+    }
+  }
+  if (frontier_hint_id_>=0 && !frontier_progress_.active && r.active && (base-r.goal).norm()<.15) {
+    r.reject(r.goal);
+    r.needs_turn=r.looked_back=false;
+    r.attempts=0;
+  }
+  if (frontier_hint_id_>=0 && !active_view_.id && !frontier_progress_.active &&
+      !r.turning && !r.active && !approach_wait_ &&
+      (result==FINAL_RESULT::EXPLORE || result==FINAL_RESULT::NO_FRONTIER)) {
+    Vector2d origin,size;
+    map->getRegion(origin,size);
+    auto guided=r.plan(base,fd_->odom_yaw_,origin,map->getResolution(),free,
+        [&](const Eigen::Vector2i& c){return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN;},
+        inflationQuery(map),[&](const Eigen::Vector2i& c){return map->visitedOnly(c);},
+        {},&search,&frontier_hint_);
+    if (!guided.empty()) {
+      if (r.needs_turn && ++r.attempts>3) return FINAL_RESULT::STUCKING;
+      r.needs_turn=false;
+      r.preferred_turn=0;
+      RCLCPP_INFO(node_->get_logger(),"Candidate frontier id=%d target=(%.3f,%.3f) range=%.3f -> %.3f m",
+          frontier_hint_id_+1,frontier_hint_.x(),frontier_hint_.y(),
+          (base-frontier_hint_).norm(),(r.goal-frontier_hint_).norm());
+      ed->next_best_path_=std::move(guided);
+      ed->next_pos_=r.goal;
+      ed->selected_object_id_=-1;
+      selected_mode_=EXPL_RESULT::EXPLORATION;
+      fd_->newest_action_=ACTION::MOVE_FORWARD;
+      fallback_path_=true;
+      continuous_face_=terminal_route_=false;
+      return FINAL_RESULT::EXPLORE;
     }
   }
   if (strict && !r.needs_turn && !continuous_face_ && !approach_wait_ &&

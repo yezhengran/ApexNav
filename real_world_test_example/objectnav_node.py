@@ -47,6 +47,7 @@ def arguments(argv=None):
     p.add_argument('--require-measured-approach', action='store_true')
     p.add_argument('--require-soft-inflation', action='store_true')
     p.add_argument('--require-strict-inflation', action='store_true')
+    p.add_argument('--require-candidate-frontiers', action='store_true')
     p.add_argument('--require-turn-replan', action='store_true')
     p.add_argument('--require-directional-replan', action='store_true')
     p.add_argument('--visual-recovery', action='store_true')
@@ -344,6 +345,7 @@ def run(args):
             if args.require_visited_radius_m is not None: names.append('map_ros/visited_radius_m')
             if args.require_body_planning: names.append('navigation.body_planning')
             if args.require_compact_body: names.append('navigation.compact_body')
+            if args.require_candidate_frontiers: names.append('navigation.candidate_frontiers')
             if args.require_blind_zone_free: names.append('map_ros/blind_zone_free')
             if args.require_supervised_retreat: names.append('navigation.supervised_retreat')
             if args.require_isolated_residuals: names.append('map_ros/isolated_residuals')
@@ -389,7 +391,8 @@ def run(args):
             for name in ('map_ros/async_mapping','map_ros/ground_free','map_ros/isolated_residuals','navigation.measured_approach',
                          'navigation.turn_replan', 'navigation.directional_replan', 'navigation.soft_inflation',
                          'navigation.body_planning','navigation.supervised_retreat','map_ros/blind_zone_free',
-                         'map_ros/independent_target_range','map_ros/flat_room','navigation.compact_body'):
+                         'map_ros/independent_target_range','map_ros/flat_room','navigation.compact_body',
+                         'navigation.candidate_frontiers'):
                 if name=='navigation.soft_inflation' and args.require_strict_inflation: continue
                 if name in names and not (visual and args.continuous and values[names.index(name)].bool_value):
                     raise RuntimeError('Missing physical RGB-D planner option '+name)

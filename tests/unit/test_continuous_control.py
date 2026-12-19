@@ -361,6 +361,15 @@ class ContinuousControlTests(unittest.TestCase):
                 f.command(r,p,100.02,r['stamp_ns'],r['stamp_ns'])
 
     def test_time_and_distance_budgets_are_measured_independently_of_replans(self):
+        unlimited=Follower(42,pose(),100,distance_limit=None)
+        unlimited.distance=6.01
+        unlimited.command_distance=6.5
+        unlimited.last_command_time=100.
+        r=route();r['stamp_ns']=100_020_000_000
+        unlimited.command(r,pose(x=.01,sequence=2,mono=100.02),100.02,r['stamp_ns'],r['stamp_ns'])
+        self.assertGreater(unlimited.distance,6.01)
+        with self.assertRaises(StopProbe):
+            unlimited.command(r,pose(mono=100.25),100.25,r['stamp_ns'],r['stamp_ns'])
         f=Follower(42,pose(),100,distance_limit=.05)
         f.last_command_time=100.
         r=route();r['stamp_ns']=100_020_000_000

@@ -157,6 +157,10 @@ private:
   uint64_t forward_block_route_=0;
   Vector2d forward_block_position_=Vector2d::Zero();
   FrontierRecovery recovery_;
+  bool candidate_frontiers_=false;
+  int frontier_hint_id_=-1;
+  Vector2d frontier_hint_=Vector2d::Zero();
+  void updateFrontierHint();
   FrontierProgress frontier_progress_;
   double frontier_progress_s_=0.;
   void checkFrontierRoute();

@@ -356,8 +356,9 @@ def run_stream(node, args, io, sensors, cancelled):
                         if not zero_only:
                             if stopped and retreat.started is None:
                                 sensors.check_retreat(pose)
-                            command = retreat.step(current_route,pose,tick,stopped,feedback,
-                                args.max_forward_m-max(follower.distance,follower.command_distance))
+                            remaining = (math.inf if args.max_forward_m is None else
+                                         args.max_forward_m-max(follower.distance,follower.command_distance))
+                            command = retreat.step(current_route,pose,tick,stopped,feedback,remaining)
                     elif retreat.route is not None and not retreat.result:
                         raise StopProbe('Retreat interrupted by planner')
                 control_ready = time.monotonic()

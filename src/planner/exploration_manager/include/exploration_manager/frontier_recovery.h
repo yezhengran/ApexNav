@@ -94,7 +94,8 @@ struct FrontierRecovery {
                           const InflationQuery& inflated={},
                           const std::function<bool(const Cell&)>& visited_only={},
                           const std::function<bool(const std::vector<Point>&)>& feasible={},
-                          SweptSearch* search=nullptr) {
+                          SweptSearch* search=nullptr,const Point* focus=nullptr) {
+    if (focus && (!focus->allFinite() || !inflated || !search)) return {};
     if (!base.allFinite() || !origin.allFinite() || !std::isfinite(yaw) ||
         !(res>=.02 && res<=.10)) return {};
     const auto index=[&](const Point& p)->Cell{return ((p-origin)/res).array().floor().cast<int>();};
@@ -148,7 +149,10 @@ struct FrontierRecovery {
       const Point d=p-base;
       const double diff=std::abs(std::remainder(std::atan2(d.y(),d.x())-yaw,2.*M_PI));
       if (needs_turn && diff<.8) continue;
-      const double value=.12*gain-res*cost[k]+(needs_turn && !side ? .35 : -.12)*diff;
+      // Only the ranking changes. The candidate can be far beyond the
+      // observed map, but the robot must still reach a real, free frontier.
+      const double value=focus ? -(p-*focus).norm()-.08*res*cost[k]+.02*gain-.04*diff :
+          .12*gain-res*cost[k]+(needs_turn && !side ? .35 : -.12)*diff;
       if (side || feasible || search) candidates.emplace_back(value,k);
       if (value>score) {score=value;best=k;}
     }
@@ -169,6 +173,11 @@ struct FrontierRecovery {
       auto path=simplifyGridPath(base,backward,res,index,free,inflated);
       if (inflated && !retaining && !trimFrontierView(path,point(dest))) continue;
       if (path.size()<2) continue;
+      if (focus) {
+        // Compare the actual trimmed observation pose, not the unknown edge.
+        const double after=(path.back()-*focus).norm();
+        if (after<.72 || after>(base-*focus).norm()-.20 || excluded(path.back())) continue;
+      }
       if (search) {
         path=search->connect(base,yaw,path);
         if (path.empty()) continue;

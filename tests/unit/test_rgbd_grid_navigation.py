@@ -411,6 +411,11 @@ class GridMode(unittest.TestCase):
         flags=['--rgbd-only','--compact-body','--strict-inflation']
         a=session.arguments(flags)
         self.assertFalse(a.soft_inflation)
+        self.assertTrue(a.candidate_frontiers)
+        self.assertTrue(session.body_config(a)['candidate_frontiers'])
+        self.assertFalse(session.arguments(flags+['--no-candidate-frontiers']).candidate_frontiers)
+        with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+            session.arguments(['--rgbd-only','--candidate-frontiers'])
         cfg=session.tolerance_config(a.tolerance_profile,True,a.soft_inflation,a.soft_radius_m,a.strict_inflation)
         self.assertTrue(cfg['strict_inflation'])
         self.assertEqual((cfg['grid_inflation_m'],cfg['body_clearance_m']),(.45,.08))

@@ -63,7 +63,7 @@ class NavigationSessionTests(unittest.TestCase):
         report=json.loads(out.getvalue())
         self.assertEqual(report['registration_profile'],'front150_relaxed')
         self.assertEqual(report['motion_profile'],'strict')
-        self.assertEqual(report['limits'],dict(session.LIMITS,max_turn_deg=720.))
+        self.assertEqual(report['limits'],dict(session.LIMITS,max_turn_deg=720.,max_forward_m=6.))
         self.assertEqual(arguments(['--motion-profile','navigation']).motion_profile,'navigation')
         with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
             arguments(['--motion-profile','navigation','--collision-source','rgbd-lidar'])
@@ -86,7 +86,8 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertEqual(arguments([]).max_actions,1)
 
     def test_turn_budget_matches_actual_executor_command_and_ros_record(self):
-        for options,limit in (([],None),(['--legacy-turn-limit'],720.)):
+        for options,limit,distance in (([],None,None),(['--legacy-turn-limit'],720.,None),
+                                       (['--legacy-distance-limit'],None,6.)):
             with self.subTest(options=options),tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp)
                 frames=root/'sensors/frames'
@@ -100,15 +101,20 @@ class NavigationSessionTests(unittest.TestCase):
                 cmd=next(c.args[1] for c in launch.call_args_list if c.args[0]=='executor')
                 executor=arguments(cmd[3:])
                 self.assertEqual(executor.max_turn_deg,limit)
-                self.assertEqual((executor.seconds,executor.max_forward_m),(840.,6.))
+                self.assertEqual((executor.seconds,executor.max_forward_m),(840.,distance))
                 report=json.loads((root/'ros/summary.json').read_text())
+                self.assertEqual(report['limits']['max_forward_m'],distance)
                 self.assertEqual(report['limits']['max_turn_deg'],limit)
         self.assertIsNone(session.arguments(['--rgbd-only']).limits['max_turn_deg'])
         for flags in (['--control-mode','discrete'],['--no-rgbd-only']):
             self.assertEqual(session.arguments(flags).limits['max_turn_deg'],720.)
+            self.assertEqual(session.arguments(flags).limits['max_forward_m'],6.)
         for flags in ([],['--navigation-session'],['--navigation-session','--continuous']):
             with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
                 arguments(flags+['--no-turn-limit'])
+            with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                arguments(flags+['--no-distance-limit'])
+        self.assertEqual(arguments([]).max_forward_m,.25)
         self.assertEqual(arguments([]).max_turn_deg,18.)
 
     def test_no_implicit_capture_or_motion_consent(self):

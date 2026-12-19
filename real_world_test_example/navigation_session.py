@@ -20,7 +20,7 @@ from .environment_pose import odometry_age_ms
 from .laser_registration import POLICIES
 
 ROOT = Path(__file__).resolve().parents[1]
-LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=None,
+LIMITS = dict(max_actions=64, max_forward_m=None, max_turn_deg=None,
               task_seconds=800, executor_seconds=840, sensor_seconds=900,
               max_linear_m_s=.03, max_angular_rad_s=.1)
 
@@ -41,7 +41,7 @@ def body_config(args):
                                        MARGIN, REVISED_LEFT, REVISED_RIGHT)
     left,right=(COMPACT_HALF_WIDTH,COMPACT_HALF_WIDTH) if args.compact_body else (REVISED_LEFT,REVISED_RIGHT)
     margin=COMPACT_PLAN_MARGIN if args.compact_body else .15
-    return dict(compact_body=args.compact_body,plan_clearance_m=margin,
+    return dict(compact_body=args.compact_body,plan_clearance_m=margin,candidate_frontiers=args.candidate_frontiers,
                 nominal_sides_m=[left,right],stock_half_width_m=STOCK_HALF_WIDTH,
                 plan_sides_m=[left+margin,right+margin],executor_sides_m=[left+MARGIN,right+MARGIN])
 
@@ -100,6 +100,8 @@ def arguments(argv=None):
                    help='Prefer routes outside inflation while keeping raw RGB-D footprint checks')
     p.add_argument('--strict-inflation', action='store_true',
                    help='Exclude the 45 cm band and search same-frontier detours with body and pivot checks')
+    p.add_argument('--candidate-frontiers',action=argparse.BooleanOptionalAction,default=None,
+                   help='Prefer reachable frontiers near eligible target candidates in strict RGB-D mode')
     p.add_argument('--soft-radius-m', type=float, choices=(.30,.45),
                    help='RGB-D soft planning radius in metres (default 0.45, historical 0.30)')
     p.add_argument('--height-policy', choices=('binary20','observed20','floor20','legacy'),
@@ -107,6 +109,8 @@ def arguments(argv=None):
     p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
     p.add_argument('--measured-approach', action='store_true', help='Plan and verify a 50 cm front-to-object gap')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
+    p.add_argument('--legacy-distance-limit', action='store_true',
+                   help='Restore the 6 metre cumulative travel stop for replay')
     p.add_argument('--legacy-turn-limit', action='store_true',
                    help='Restore the historical cumulative 720 degree stop in pure RGB-D navigation')
     p.add_argument('--visual-recovery', action=argparse.BooleanOptionalAction, default=None,
@@ -201,6 +205,9 @@ def arguments(argv=None):
         p.error('Independent target range requires a range-limited physical RGB-D grid')
     if args.flat_room and args.height_policy!='binary20':
         p.error('Flat room requires pure RGB-D binary20')
+    if args.candidate_frontiers is None: args.candidate_frontiers=args.strict_inflation
+    if args.candidate_frontiers and not args.strict_inflation:
+        p.error('Candidate frontiers require strict physical inflation')
     if args.strict_inflation:
         if args.soft_inflation or not args.compact_body or not args.frontier_progress_s:
             p.error('Strict 45 cm planning requires compact RGB-D body tracking without soft inflation')
@@ -243,6 +250,8 @@ def arguments(argv=None):
                                          args.visual_recovery and args.async_can_receive):
         p.error('Supervised retreat requires body planning, directional replanning and asynchronous feedback')
     args.limits = LIMITS.copy()
+    if not args.rgbd_only or args.control_mode != 'continuous' or args.legacy_distance_limit:
+        args.limits['max_forward_m'] = 6.
     if not args.rgbd_only or args.control_mode != 'continuous' or args.legacy_turn_limit:
         args.limits['max_turn_deg'] = 720.
     return args
@@ -382,7 +391,9 @@ def ros_run(args):
             *(['--collision-source','rgbd-grid','--scan-profile','rgbd_grid'] if args.rgbd_only else
               ['--collision-source','lidar-plane','--scan-profile','front150','--laser-self-mask',args.laser_self_mask]),
             '--initial-clearance-m',.4,'--padding',.08,
-            '--max-actions',args.limits['max_actions'],'--max-forward-m',args.limits['max_forward_m'],
+            '--max-actions',args.limits['max_actions'],
+            *(['--no-distance-limit'] if args.limits['max_forward_m'] is None else
+              ['--max-forward-m',args.limits['max_forward_m']]),
             *(['--no-turn-limit'] if args.limits['max_turn_deg'] is None else
               ['--max-turn-deg',args.limits['max_turn_deg']]),
             '--seconds',args.limits['executor_seconds']))
@@ -413,6 +424,7 @@ def ros_run(args):
             *(['measured_approach:=true'] if args.measured_approach else []),
             *(['soft_inflation:=true'] if args.soft_inflation else []),
             *(['strict_inflation:=true'] if args.strict_inflation else []),
+            *(['candidate_frontiers:=true'] if args.candidate_frontiers else []),
             *(['turn_replan:=true'] if args.rgbd_only else []),
             *(['directional_replan:=true'] if args.directional_replan else []),
             *([f'odom_max_age_ms:={args.odom_max_age_ms}'] if visual and adaptive else []),
@@ -439,6 +451,7 @@ def ros_run(args):
             *(['--require-measured-approach'] if args.measured_approach else []),
             *(['--require-soft-inflation'] if args.soft_inflation else []),
             *(['--require-strict-inflation'] if args.strict_inflation else []),
+            *(['--require-candidate-frontiers'] if args.candidate_frontiers else []),
             *(['--require-turn-replan'] if args.rgbd_only else []),
             *(['--require-directional-replan'] if args.directional_replan else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
@@ -521,6 +534,7 @@ def host_run(args):
         ROOT/'src/planner/exploration_manager/include/exploration_manager/physical_approach.h',
         ROOT/'src/planner/plan_env/include/plan_env/physical_evidence.h',
         ROOT/'src/planner/plan_env/include/plan_env/tracer_footprint.h',
+        ROOT/'src/planner/plan_env/include/plan_env/object_map2d.h',
         ROOT/'src/planner/plan_env/include/plan_env/isolated_residual.h',
         ROOT/'src/planner/plan_env/include/plan_env/sdf_map2d.h',
         ROOT/'src/planner/plan_env/include/plan_env/frontier_map2d.h',
@@ -565,6 +579,8 @@ def host_run(args):
             raise RuntimeError('Use the visited-radius mapping overlay before starting sensors')
         if args.height_policy in ('binary20','observed20') and args.height_policy not in launch.read_text():
             raise RuntimeError(f'Use a {args.height_policy} mapping overlay before starting sensors')
+        if args.candidate_frontiers and 'navigation.candidate_frontiers' not in launch.read_text():
+            raise RuntimeError('Rebuild the candidate-guided frontier planner before starting sensors')
         if args.strict_inflation and 'navigation.strict_inflation' not in launch.read_text():
             raise RuntimeError('Rebuild the 45 cm strict planner overlay')
         if args.soft_inflation or args.strict_inflation:
@@ -633,10 +649,12 @@ def host_run(args):
             '--frontier-progress-s',str(args.frontier_progress_s),
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--strict-inflation'] if args.strict_inflation else []),
+            '--candidate-frontiers' if args.candidate_frontiers else '--no-candidate-frontiers',
             *(['--soft-radius-m',str(args.soft_radius_m)] if args.soft_radius_m is not None else []),
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--directional-replan'] if args.directional_replan else []),
             *(['--legacy-turn-limit'] if args.legacy_turn_limit else []),
+            *(['--legacy-distance-limit'] if args.legacy_distance_limit else []),
             *(['--ground-free'] if args.ground_free else []),
             *(['--measured-approach'] if args.measured_approach else []),
             '--visual-recovery' if args.visual_recovery else '--no-visual-recovery',

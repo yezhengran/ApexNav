@@ -30,6 +30,27 @@ int main() {
   assert(FrontierRecovery{}.plan(start,0.,origin,.05,[](Vector2i){return false;},unknown).empty());
   assert(FrontierRecovery{}.plan(start,0.,origin,.05,free,[](Vector2i){return false;}).empty());
 
+  // Two openings, with the plant outside the grid on the far side. The
+  // shorter route is on the wrong side. Keep all body and inflation vetoes.
+  const auto hallway=[](Vector2i c) {
+    return c.x()>=178 && c.x()<=250 && c.y()>=187 && c.y()<=213;
+  };
+  const auto exits=[](Vector2i c){return (c.x()==177 || c.x()==251) && c.y()==200;};
+  const auto no_band=[](Vector2i){return false;};
+  BodyRoute body{origin,.05,[](Vector2i){return false;},tracerFootprint(true),hallway};
+  SweptSearch search{body};
+  const Vector2d far(4.6,.025);
+  auto nearest=FrontierRecovery{}.plan(start,0.,origin,.05,hallway,exits,no_band,{}, {},&search);
+  auto guided=FrontierRecovery{}.plan(start,0.,origin,.05,hallway,exits,no_band,{}, {},&search,&far);
+  assert(nearest.size()>1 && nearest.back().x()<0.);
+  assert(guided.size()>1 && guided.back().x()>2. && guided.back().x()<2.2);
+  assert((guided.back()-far).norm()<(start-far).norm()-.2 && body.path(start,0.,guided));
+  auto closed=[](Vector2i c){return c.x()==216;};
+  auto outside=[&](Vector2i c){return hallway(c) && !closed(c);};
+  body.center_free=outside;
+  assert(FrontierRecovery{}.plan(start,0.,origin,.05,outside,exits,closed,{}, {},&search,&far).empty());
+  assert(!FrontierRecovery{}.plan(start,0.,origin,.05,outside,exits,closed,{}, {},&search).empty());
+
   // The nearer opening requires a right pivot. A right obstruction must
   // select the other opening, even if that route scores lower.
   auto room=[](Vector2i c) {
