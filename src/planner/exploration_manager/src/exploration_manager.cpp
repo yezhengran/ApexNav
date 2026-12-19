@@ -96,7 +96,8 @@ int ExplorationManager::reachableConfirmedTarget(const Vector3d& start)
         !object_map2d_->reviewEligible(ids[i], false)) continue;
     Vector2d goal;
     vector<Vector2d> path;
-    if (searchObjectPath(start, clouds[i], goal, path)) return ids[i];
+    if (searchObjectPath(start, clouds[i], goal, path) ||
+        searchRemoteView(start, ids[i], goal, path)) return ids[i];
   }
   return -1;
 }
@@ -104,7 +105,8 @@ int ExplorationManager::reachableConfirmedTarget(const Vector3d& start)
 bool ExplorationManager::candidatePath(const Vector3d& start, int id, Vector2d& goal, vector<Vector2d>& path)
 {
   pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> cloud;
-  return object_map2d_->candidateCloud(id, cloud) && searchObjectPath(start, cloud, goal, path);
+  return object_map2d_->candidateCloud(id, cloud) &&
+      (searchObjectPath(start, cloud, goal, path) || searchRemoteView(start, id, goal, path));
 }
 
 bool ExplorationManager::selectNoFrontierCandidate(const Vector3d& start, bool extreme)
@@ -182,7 +184,8 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
 
     // Try to find path to each detected object in order of confidence
     for (size_t i = 0; i < object_clouds.size(); ++i) {
-      if (searchObjectPath(pos, object_clouds[i], ed_->next_pos_, ed_->next_best_path_)) {
+      if (searchObjectPath(pos, object_clouds[i], ed_->next_pos_, ed_->next_best_path_) ||
+          searchRemoteView(pos, object_ids[i], ed_->next_pos_, ed_->next_best_path_)) {
         ed_->selected_object_id_ = object_ids[i];
         return SEARCH_BEST_OBJECT;
       }
@@ -681,6 +684,33 @@ bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d
     }
   }
   return false;
+}
+
+bool ExplorationManager::searchRemoteView(const Vector3d& start, int id,
+    Vector2d& goal, vector<Vector2d>& path)
+{
+  // A distant confirmation may have no mapped stand-off yet. Seek progress
+  // within the connected, observed grid. Never use this waypoint for STOP.
+  Vector2d target;
+  if (!sdf_map_->softInflation() || object_map2d_->reviewState(id)!=ObjectMap2D::CONFIRMED ||
+      !object_map2d_->reviewEligible(id,false) ||
+      !sdf_map_->measuredTarget(id,node_->get_clock()->now().nanoseconds(),target,false) ||
+      !sdf_map_->remoteTargetPoint(target) ||
+      sdf_map_->getOccupancy(target)!=SDFMap2D::UNKNOWN) return false;
+  const Vector2d base=start.head<2>();
+  const double distance=(target-base).norm();
+  if (distance<=2.6) return false;  // local measured approach handles this band
+  // In soft mode A* stops in known free space and checks the final segment.
+  // Aim for up to one metre of progress before the next observation.
+  const double radius=std::max(2.4,distance-1.);
+  path_finder_->reset();
+  if (path_finder_->astarSearch(base,target,radius,.2)!=Astar2D::REACH_END) return false;
+  auto view=path_finder_->getPath();
+  if (view.size()<2 || !sdf_map_->planningFree(view.back()) ||
+      (view.back()-target).norm()>distance-.2) return false;
+  goal=view.back();
+  path=std::move(view);
+  return true;
 }
 
 bool ExplorationManager::searchObjectPath(const Vector3d& start,

@@ -27,7 +27,7 @@ public:
   template<class Cloud>
   void update(const Cloud& points, const Eigen::Vector2d& origin, double resolution,
               int nx, int ny, double max_height, bool height20=false, bool observed20=false,
-              bool binary20=false, bool track_high=false) {
+              bool binary20=false, bool track_high=false, bool flat_room=false) {
     visible.clear();
     if (track_high) raw_high.assign(nx*ny,false);
     else raw_high.clear();
@@ -46,9 +46,10 @@ public:
       auto& cell = cells[address];
       if (track_high && p.z>.20f) raw_high[address]=true;
       if (height20) {
-        // Keep low returns for the body guard even when the planning map
-        // accepts them. A possible drop cannot serve as floor evidence.
+        // In a verified level room, discard below-floor outliers. They cast
+        // no vote, cannot erase a positive obstacle and never set a veto.
         if (observed20 && p.z < -.04) {
+          if (flat_room) continue;
           cell=BELOW;
         } else if (std::abs(p.z) <= .04) {
           if (!cell) cell=FLOOR;

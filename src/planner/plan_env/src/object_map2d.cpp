@@ -175,7 +175,8 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
     flag_2d[adr] = 1;
 
     // Validate if point satisfies object characteristics
-    if (isSatisfyObject(pt_w)) {
+    if (isSatisfyObject(pt_w) ||
+        (detected_object.label == 0 && sdf_map_->remoteTargetPoint(pt_w))) {
       object_buffer_[adr] = 1;  // Mark cell as containing object
       object_point2Ds.push_back(pt_w);
     }
@@ -197,6 +198,7 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
 
     // Check neighbors for existing object associations
     for (auto nbr : nbrs) {
+      if (!inMap(nbr)) continue;
       int nbr_adr = sdf_map_->toAddress(nbr);
       if (object_indexs_[nbr_adr] != -1) {
         // Found existing object cluster - use first match

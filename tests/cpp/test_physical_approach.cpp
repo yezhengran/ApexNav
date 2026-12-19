@@ -47,6 +47,21 @@ int main() {
     assert(!observed.observedLow(50) && !observed.observedLow(30));
     std::reverse(low.begin(),low.end());
   }
+  // A level-room outlier contributes neither a hazard nor new free space.
+  // It must not hide a positive return or suppress a previous low obstacle.
+  GroundSupport room;
+  std::vector<Sample> mixed{{.011,.01,-.0404},{.012,.01,-.038},
+      {.061,.01,-.10},{.111,.01,-.08},{.112,.01,.12},{.161,.01,.35},{.162,.01,-.12}};
+  for (int order=0;order<2;++order) {
+    room.update(mixed,{0.,0.},.05,10,10,1.1,true,true,true,true,true);
+    assert(room.visible==std::vector<int>({0,20}));
+    assert(!room.uncertain[0] && !room.uncertain[10] && !room.uncertain[30]);
+    assert(room.observedLow(20) && room.raw_high[30]);
+    std::reverse(mixed.begin(),mixed.end());
+  }
+  room.update(std::vector<Sample>{{.111,.01,-.05}},{0.,0.},.05,10,10,1.1,true,true,true,true,true);
+  assert(room.visible.empty() && room.observedLow(20));
+
   // Binary planning evidence survives a shift below the floor estimate.
   // The separate safety layer must still flag that measurement.
   GroundSupport binary;

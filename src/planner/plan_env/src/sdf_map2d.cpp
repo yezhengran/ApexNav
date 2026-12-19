@@ -269,6 +269,13 @@ void SDFMap2D::inputObjectCloud2D(
   }
 }
 
+// Called during association, with the camera pose of the semantic exposure.
+// This exception affects only the object map, never planningFree or bodyRisk.
+bool SDFMap2D::remoteTargetPoint(const Eigen::Vector2d& pos) const
+{
+  return map_ros_->independent_target_range_ && !map_ros_->withinRange(pos.x(),pos.y());
+}
+
 bool SDFMap2D::measuredTarget(int id, int64_t now, Eigen::Vector2d& target, bool for_stop) const
 {
   const auto& tracks = map_ros_->targets_;

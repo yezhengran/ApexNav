@@ -10,12 +10,14 @@ import unittest
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
-from plan_env.msg import ContinuousRoute, ContinuousStatus, NavigationObservation
+from plan_env.msg import ContinuousRoute, ContinuousStatus, DetectionAssociation, NavigationObservation
 from rclpy.duration import Duration
 from plan_env.srv import ApplyObservation
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from sensor_msgs.msg import Image
+from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
 from std_msgs.msg import Header
 
 from real_world_test_example.map_archive import grid_from_message
@@ -58,13 +60,17 @@ class RgbdMappingROS(unittest.TestCase):
     def test_inspected_blind_zone_is_fixed_and_preserves_clearance_evidence(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True,blind=True)
 
+    def test_level_room_and_far_target_keep_geometry_separate(self):
+        self.floor_sequence(True,observed=True,asynchronous=True,binary=True,room=True)
+
     def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False,
-                       residual=False,blind=False):
+                       residual=False,blind=False,room=False):
         policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
-                *(['async_mapping:=true','soft_inflation:=true','horizontal_range_m:=1.5',
+                *(['async_mapping:=true','soft_inflation:=true','horizontal_range_m:='+('3.0' if room else '1.5'),
                    'planning_inflation:=0.30'] if asynchronous else []),
+                *(['flat_room:=true','independent_target_range:=true'] if room else []),
                 *(['height_policy:='+policy] if height20 else []),
                 *(['isolated_residuals:=true'] if residual else []),
                 *(['blind_zone_free:=true','body_planning:=true'] if blind else []),
@@ -82,6 +88,12 @@ class RgbdMappingROS(unittest.TestCase):
                 pose=node.create_publisher(Odometry,'/real_world/sensor_pose',10)
                 grids=[]
                 heartbeats=[]
+                if room:
+                    associations=[]
+                    node.create_subscription(DetectionAssociation,'/detector/associations',associations.append,10)
+                    client=node.create_client(ApplyObservation,'/real_world/objectnav/apply_observation')
+                    base_pub=node.create_publisher(Odometry,'/localization/odom',10)
+                    trigger=node.create_publisher(PoseStamped,'/move_base_simple/goal',10)
                 node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',heartbeats.append,10)
                 from real_world_test_example.rgbd_grid_navigation import GridSensors
                 inflated=[]
@@ -154,6 +166,72 @@ class RgbdMappingROS(unittest.TestCase):
                         after=grids[-1]['grid']
                         self.assertFalse(np.any((before!=-1)&(after==-1)))
                     return grids[-1]
+
+                if room:
+                    # A below-floor outlier cannot veto other floor pixels in the
+                    # same cell, create new free space, or hide a positive object.
+                    mixed=frame.copy()
+                    mixed[45,101]=round(.8004/4.99*65535)
+                    mixed[44,27]=round(.86/4.99*65535)
+                    g=publish(mixed)
+                    self.assertEqual(state(.22),0)
+                    self.assertEqual(guard.grid()['grid'][202,204],0)
+                    self.assertEqual(guard.grid()['grid'][202,195],-1)
+                    # The optical axis points down. Adjust image coordinates
+                    # with depth so all three samples land in cell (204,202).
+                    mixed[41,107]=round(.66/4.99*65535)
+                    g=publish(mixed)
+                    self.assertEqual(guard.grid()['grid'][202,204],50)
+                    self.assertTrue(client.wait_for_service(timeout_sec=3.))
+                    # Use a translated camera to catch accidental world-origin clipping.
+                    od.pose.pose.position.x=1.
+                    q=od.pose.pose.orientation
+                    q.x,q.y,q.z,q.w=-.5,.5,-.5,.5
+                    view=np.full_like(frame,round(4.2/4.99*65535))
+                    view[75:,:]=round(.82/4.99*65535)
+                    xyz=np.array([[x,y,z] for x in np.arange(5.13,5.28,.04)
+                                  for y in np.arange(-.10,.11,.04) for z in np.arange(.45,.73,.06)],np.float32)
+                    for seq in range(2):
+                        g=publish(view)
+                        header=Header(stamp=od.header.stamp,frame_id='world')
+                        obs=NavigationObservation(episode_token=42,observation_id=seq,itm_score=.4,
+                            confidence_threshold=.4,camera_pose=od,robot_pose=Odometry(header=header))
+                        obs.robot_pose.pose.pose.position.x=1.
+                        obs.robot_pose.pose.pose.orientation.w=1.
+                        obs.robot_pose.child_frame_id='base_link'
+                        base_pub.publish(obs.robot_pose)
+                        obs.depth=CvBridge().cv2_to_imgmsg(view,'16UC1')
+                        obs.depth.header=header
+                        det=obs.detections
+                        det.header=header
+                        det.episode_token=42
+                        det.observation_id=seq
+                        det.point_clouds=[create_cloud_xyz32(header,xyz)]
+                        det.confidence_scores=[.76]
+                        det.label_indices=[0]
+                        f=client.call_async(ApplyObservation.Request(observation=obs))
+                        rclpy.spin_until_future_complete(node,f,timeout_sec=3.)
+                        self.assertTrue(f.done())
+                        self.assertTrue(f.result().accepted,f.result().reason)
+                        spin(.12)
+                        self.assertEqual(len(associations),seq+1)
+                        self.assertEqual(list(associations[-1].candidate_ids),[1],associations[-1].reasons)
+                        self.assertEqual(list(associations[-1].reasons),['assigned'])
+                        self.assertTrue(np.all(grids[-1]['grid'][:,300:]==-1))
+                        self.assertTrue(np.all(guard.grid()['grid'][:,300:]==-1))
+                        if seq==0:
+                            # The shared FSM needs a synthetic trigger between
+                            # its initial packet and subsequent observations.
+                            end=time.monotonic()+3.
+                            while heartbeats[-1].reason!='waiting_for_trigger':
+                                self.assertLess(time.monotonic(),end)
+                                publish(view)
+                                obs.robot_pose.header.stamp=od.header.stamp
+                                base_pub.publish(obs.robot_pose)
+                                spin(.04)
+                            trigger.publish(PoseStamped())
+                            spin(.08)
+                    return
 
                 if residual:
                     floor=np.full_like(frame,round(.76/4.99*65535))

@@ -84,6 +84,7 @@ public:
     return getOccupancy(location)==FREE && (softInflation() || getInflateOccupancy(location)==0);
   }
   bool usesLaserOccupancy() const;
+  bool remoteTargetPoint(const Eigen::Vector2d& pos) const;
   bool observationReady();
   bool measuredTarget(int id, int64_t now, Eigen::Vector2d& target, bool for_stop) const;
 

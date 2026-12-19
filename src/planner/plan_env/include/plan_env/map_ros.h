@@ -224,6 +224,8 @@ private:
   bool height20_ = false, observed20_ = false, binary20_ = false;
   bool soft_inflation_ = false;
   double horizontal_range_m_ = 0.;
+  bool independent_target_range_ = false;
+  bool flat_room_ = false;
   double visited_radius_m_ = 0.;
   bool blind_zone_free_ = false;
   Eigen::Vector3d base_in_optical_ = Eigen::Vector3d::Zero();

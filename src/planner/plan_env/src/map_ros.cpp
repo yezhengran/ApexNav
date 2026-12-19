@@ -171,6 +171,16 @@ void MapROS::init()
   if (!std::isfinite(horizontal_range_m_) || (horizontal_range_m_!=0. &&
       (!observed20_ || horizontal_range_m_<1. || horizontal_range_m_>depth_filter_maxdist_)))
     throw std::invalid_argument("Horizontal range requires observed20 or binary20 and a valid metric distance");
+  if (!node_->has_parameter("map_ros/independent_target_range"))
+    node_->declare_parameter("map_ros/independent_target_range", false);
+  independent_target_range_=node_->get_parameter("map_ros/independent_target_range").as_bool();
+  if (independent_target_range_ && (!observed20_ || horizontal_range_m_==0.))
+    throw std::invalid_argument("Independent target range requires a range-limited physical RGB-D grid");
+  if (!node_->has_parameter("map_ros/flat_room"))
+    node_->declare_parameter("map_ros/flat_room", false);
+  flat_room_=node_->get_parameter("map_ros/flat_room").as_bool();
+  if (flat_room_ && !binary20_)
+    throw std::invalid_argument("Flat room requires physical RGB-D binary20");
   if (async_mapping_ && (!observed20_ || !node_->has_parameter("navigation.turn_replan") ||
                          !node_->get_parameter("navigation.turn_replan").as_bool()))
     throw std::invalid_argument("Asynchronous mapping requires a physical observed20 or binary20 grid");
@@ -538,7 +548,9 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
     PointCloud3D::Ptr tmp_object_cloud(new PointCloud3D());
     PointCloud3D::Ptr over_depth_object_cloud(new PointCloud3D());
     for (auto object_pt : single_object_cloud->points) {
-      if (!withinRange(object_pt.x,object_pt.y)) continue;
+      // The requested class can be seen beyond the occupancy boundary.
+      // Keep the reliable sensor range and clustering checks below.
+      if (!(independent_target_range_ && label==0) && !withinRange(object_pt.x,object_pt.y)) continue;
       Eigen::Vector3d object_pt3d = Eigen::Vector3d(object_pt.x, object_pt.y, object_pt.z);
       if ((object_pt3d - camera_pos_).norm() > depth_filter_maxdist_ - 0.10) {
         // Store over-depth points for target objects (label == 0) for tracking consistency
@@ -614,7 +626,7 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
           msg->header.frame_id=="world") {
         PointCloud3D samples;
         pcl::fromROSMsg(msg->point_clouds[i], samples);
-        if (horizontal_range_m_>0.) {
+        if (horizontal_range_m_>0. && !independent_target_range_) {
           auto& pts=samples.points;
           pts.erase(std::remove_if(pts.begin(),pts.end(),
               [this](const Point3D& p){return !withinRange(p.x,p.y);}),pts.end());
@@ -746,7 +758,8 @@ void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img
   if (ground_free_) {
     const auto& mp = *map_->mp_;
     ground_.update(depth_cloud_->points, mp.map_origin_, mp.resolution_,
-                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_, observed20_, binary20_, isolated_residuals_);
+                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_,
+                   observed20_, binary20_, isolated_residuals_, flat_room_);
   }
   filterPointCloudToXY(stamp);
   if (filtered_depth_cloud2d_->empty() && cleared_cells_.empty() && ground_.visible.empty()

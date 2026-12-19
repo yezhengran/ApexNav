@@ -148,6 +148,10 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_async_grid_drives_shared_measured_route(self):
         self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True)
 
+    def test_confirmed_far_object_gets_known_free_view_not_arrival(self):
+        self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True,
+                            progress=True,remote=True)
+
     def test_frontier_heartbeats_keep_route_until_reached_or_blocked(self):
         self.shared_planner(stable=True,measured=True,soft=True,asynchronous=True,progress=True)
 
@@ -158,7 +162,7 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,reroute=True,directional=True,retreat=True)
 
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
-                       asynchronous=False, directional=False, progress=False, retreat=False):
+                       asynchronous=False, directional=False, progress=False, retreat=False, remote=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
@@ -171,6 +175,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                 *(['frontier_progress_s:=5.0','visited_radius_m:=0.25','isolated_residuals:=true',
                    'base_in_optical_y:=0.76','base_in_optical_z:=0.12'] if progress else []),
                 *(['async_mapping:=true','horizontal_range_m:=3.0'] if asynchronous else []),
+                *(['independent_target_range:=true','flat_room:=true','body_planning:=true',
+                   'blind_zone_free:=true'] if remote else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                    'measured_approach:=true'] if measured else []),
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
@@ -258,7 +264,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                 for p in (f.camera_pose,f.robot_pose):p.header=copy.deepcopy(f.depth.header);p.pose.pose.orientation.w=1.
                 f.camera_pose.pose.pose.position.z=.76
                 if visible:
-                    xyz=np.array([[x,y,z] for x in np.arange(1.42,1.61,.04)
+                    xyz=np.array([[x+(2.7 if remote else 0.),y,z] for x in np.arange(1.42,1.61,.04)
                                   for y in np.arange(-.12,.13,.04) for z in np.arange(.4,.7,.05)])
                     f.detections.point_clouds=[create_cloud_xyz32(f.depth.header,xyz.astype(np.float32))]
                     f.detections.confidence_scores=[.65];f.detections.label_indices=[0]
@@ -294,6 +300,17 @@ class ContinuousNavigationROS(unittest.TestCase):
                     self.assertEqual(routes[-1].mode,1,[(r.mode,r.reason) for r in routes[-5:]])
                     self.assertGreater(len(routes[-1].points),1)
                     self.assertGreater(routes[-1].points[-1].x,.4)
+                    if remote:
+                        self.assertEqual(routes[-1].reason,'navigation')
+                        grid=layers['rgbd_clearance']
+                        origin=grid.info.origin.position
+                        def cell(x,y):
+                            ix=math.floor((x-origin.x)/grid.info.resolution)
+                            iy=math.floor((y-origin.y)/grid.info.resolution)
+                            return grid.data[iy*grid.info.width+ix]
+                        self.assertEqual(cell(4.2,0.),-1)
+                        self.assertTrue(all(p.x<1.4 and cell(p.x,p.y)==0 for p in routes[-1].points))
+                        return
                     if measured:
                         self.assertEqual(routes[-1].reason,'measured_approach')
                         self.assertAlmostEqual(routes[-1].points[-1].x,.8,delta=.075)

@@ -166,6 +166,18 @@ class GridMode(unittest.TestCase):
         with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
             session.arguments(['--no-rgbd-only','--directional-replan'])
 
+    def test_flat_room_and_target_range_are_independent(self):
+        args=session.arguments(['--rgbd-only','--flat-room'])
+        self.assertTrue(args.flat_room and args.independent_target_range)
+        self.assertEqual(args.horizontal_range_m,3.)
+        self.assertFalse(session.arguments(['--rgbd-only']).flat_room)
+        self.assertFalse(session.arguments(['--no-independent-target-range']).independent_target_range)
+        self.assertFalse(session.arguments(['--horizontal-range-m','0']).independent_target_range)
+        for flags in (['--no-rgbd-only','--flat-room'],['--height-policy','observed20','--flat-room'],
+                      ['--independent-target-range','--horizontal-range-m','0']):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(flags)
+
     def test_async_camera_defaults_and_legacy_replay(self):
         new=session.arguments(['--rgbd-only'])
         self.assertEqual((new.async_mapping,new.horizontal_range_m,new.recovery_seconds),(True,3.,12))

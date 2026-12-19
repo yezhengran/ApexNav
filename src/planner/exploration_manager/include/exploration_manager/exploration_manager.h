@@ -132,6 +132,7 @@ private:
   void shortenPath(vector<Vector2d>& path);
 
   // Helper functions for object path searching
+  bool searchRemoteView(const Vector3d& start, int id, Vector2d& goal, vector<Vector2d>& path);
   Vector2d findNearestObjectPoint(
       const Vector3d& start, const pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>& object_cloud);
   bool trySearchObjectPathWithDistance(const Vector2d& start2d, const Vector2d& object_pose,

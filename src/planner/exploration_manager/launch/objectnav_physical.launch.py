@@ -36,6 +36,8 @@ def generate_launch_description():
     measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
     async_arg = DeclareLaunchArgument('async_mapping', default_value='false', choices=['true','false'])
     range_arg = DeclareLaunchArgument('horizontal_range_m', default_value='0.0')
+    target_range_arg = DeclareLaunchArgument('independent_target_range', default_value='false', choices=['true','false'])
+    flat_room_arg = DeclareLaunchArgument('flat_room', default_value='false', choices=['true','false'])
     residual_arg = DeclareLaunchArgument('isolated_residuals', default_value='false', choices=['true','false'])
     visit_keys = ['visited_radius_m', *('base_in_optical_'+axis for axis in 'xyz')]
     visit_args = [DeclareLaunchArgument(key, default_value='0.0') for key in visit_keys]
@@ -121,6 +123,8 @@ def generate_launch_description():
                    for key in visit_keys},
                 'map_ros/async_mapping': ParameterValue(LaunchConfiguration('async_mapping'), value_type=bool),
                 'map_ros/horizontal_range_m': ParameterValue(LaunchConfiguration('horizontal_range_m'), value_type=float),
+                'map_ros/independent_target_range': ParameterValue(LaunchConfiguration('independent_target_range'), value_type=bool),
+                'map_ros/flat_room': ParameterValue(LaunchConfiguration('flat_room'), value_type=bool),
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
                 'navigation.soft_inflation': ParameterValue(LaunchConfiguration('soft_inflation'), value_type=bool),
                 'map_ros/blind_zone_free': ParameterValue(LaunchConfiguration('blind_zone_free'), value_type=bool),
@@ -229,6 +233,8 @@ def generate_launch_description():
         soft_arg,
         async_arg,
         range_arg,
+        target_range_arg,
+        flat_room_arg,
         *visit_args,
         residual_arg,
         map_size_x_arg,

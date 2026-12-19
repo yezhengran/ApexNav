@@ -72,7 +72,11 @@ def arguments(argv=None):
     p.add_argument('--visited-radius-m', type=float,
                    help='Fill planning unknowns around the exposure-time base position (binary20 default 0.25 m, 0 disables)')
     p.add_argument('--horizontal-range-m', type=float,
-                   help='Horizontal camera range for new occupancy and object evidence (default 3 m, 0 disables)')
+                   help='Horizontal camera range for new occupancy evidence (default 3 m, 0 disables)')
+    p.add_argument('--independent-target-range', action=argparse.BooleanOptionalAction, default=None,
+                   help='Keep requested-class detections out to the RGB-D sensor limit beyond the grid cutoff')
+    p.add_argument('--flat-room', action='store_true',
+                   help='For verified level rooms only: discard below-floor outliers without a drop veto')
     p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
                    help='Prefer routes outside inflation while keeping raw RGB-D footprint checks')
     p.add_argument('--height-policy', choices=('binary20','observed20','floor20','legacy'),
@@ -166,6 +170,12 @@ def arguments(argv=None):
         p.error('Asynchronous mapping and horizontal range need binary20 or observed20 RGB-D')
     if args.horizontal_range_m!=0. and not 1. <= args.horizontal_range_m <= 4.99:
         p.error('Horizontal range must be zero or 1–4.99 metres')
+    if args.independent_target_range is None:
+        args.independent_target_range=observed and args.horizontal_range_m>0.
+    if args.independent_target_range and not (observed and args.horizontal_range_m>0.):
+        p.error('Independent target range requires a range-limited physical RGB-D grid')
+    if args.flat_room and args.height_policy!='binary20':
+        p.error('Flat room requires pure RGB-D binary20')
     if args.soft_inflation is None:
         args.soft_inflation=args.rgbd_only and args.height_policy!='legacy'
     if args.soft_inflation and (not args.rgbd_only or args.height_policy=='legacy'):
@@ -356,6 +366,8 @@ def ros_run(args):
             *visited_map_args(args.visited_radius_m,args.calibration),
             *(['body_planning:=true'] if args.body_planning else []),
             *(['blind_zone_free:=true'] if args.blind_zone_free else []),
+            *(['independent_target_range:=true'] if args.independent_target_range else []),
+            *(['flat_room:=true'] if args.flat_room else []),
             *(['supervised_retreat:=true'] if args.supervised_retreat else []),
             *(['isolated_residuals:=true'] if args.isolated_residuals else []),
             *([f'frontier_progress_s:={args.frontier_progress_s}'] if args.frontier_progress_s else []),
@@ -381,6 +393,8 @@ def ros_run(args):
             *(['--require-visited-radius-m',args.visited_radius_m] if args.visited_radius_m else []),
             *(['--require-body-planning'] if args.body_planning else []),
             *(['--require-blind-zone-free'] if args.blind_zone_free else []),
+            *(['--require-independent-target-range'] if args.independent_target_range else []),
+            *(['--require-flat-room'] if args.flat_room else []),
             *(['--require-supervised-retreat'] if args.supervised_retreat else []),
             *(['--require-isolated-residuals'] if args.isolated_residuals else []),
             *(['--require-frontier-progress-s',args.frontier_progress_s] if args.frontier_progress_s else []),
@@ -424,7 +438,8 @@ def ros_run(args):
             plan_clearance_m=.15 if args.body_planning else None,
             directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
-            horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
+            horizontal_range_m=args.horizontal_range_m, independent_target_range=args.independent_target_range,
+            flat_room=args.flat_room, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
@@ -495,6 +510,9 @@ def host_run(args):
             raise RuntimeError('Use the asynchronous RGB-D and horizontal range overlay before starting sensors')
         if args.blind_zone_free and 'map_ros/blind_zone_free' not in launch.read_text():
             raise RuntimeError('Rebuild the RGB-D blind-zone overlay before motion')
+        for option in ('independent_target_range','flat_room'):
+            if getattr(args,option) and 'map_ros/'+option not in launch.read_text():
+                raise RuntimeError('Rebuild the RGB-D overlay for '+option+' before motion')
         if args.supervised_retreat and 'navigation.supervised_retreat' not in launch.read_text():
             raise RuntimeError('Rebuild the physical planner with supervised retreat support')
         if args.body_planning and 'navigation.body_planning' not in launch.read_text():
@@ -532,7 +550,8 @@ def host_run(args):
         plan_clearance_m=.15 if args.body_planning else None,
         directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
         async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
-        horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
+        horizontal_range_m=args.horizontal_range_m, independent_target_range=args.independent_target_range,
+        flat_room=args.flat_room, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
@@ -561,6 +580,8 @@ def host_run(args):
             '--async-can-receive' if args.async_can_receive else '--no-async-can-receive',
             *(['--recovery-seconds',str(args.recovery_seconds)] if args.async_mapping and args.visual_recovery else []),
             '--horizontal-range-m',str(args.horizontal_range_m),
+            '--independent-target-range' if args.independent_target_range else '--no-independent-target-range',
+            *(['--flat-room'] if args.flat_room else []),
             '--visited-radius-m',str(args.visited_radius_m),
             '--isolated-residuals' if args.isolated_residuals else '--no-isolated-residuals',
             '--body-planning' if args.body_planning else '--no-body-planning',
@@ -646,7 +667,8 @@ def main(argv=None):
             plan_clearance_m=.15 if args.body_planning else None,
             directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
-            horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
+            horizontal_range_m=args.horizontal_range_m, independent_target_range=args.independent_target_range,
+            flat_room=args.flat_room, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
