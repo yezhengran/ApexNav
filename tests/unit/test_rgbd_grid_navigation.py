@@ -102,6 +102,14 @@ class GridMode(unittest.TestCase):
             with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
                 session.arguments(options)
 
+    def test_isolated_residuals_only_default_in_binary20(self):
+        self.assertTrue(session.arguments(['--rgbd-only']).isolated_residuals)
+        self.assertFalse(session.arguments(['--no-isolated-residuals']).isolated_residuals)
+        for policy in ('legacy','observed20','floor20'):
+            self.assertFalse(session.arguments(['--height-policy',policy]).isolated_residuals)
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(['--height-policy',policy,'--isolated-residuals'])
+
     def test_visited_radius_is_bounded_and_reversible(self):
         self.assertEqual(session.arguments(['--rgbd-only']).visited_radius_m,.25)
         self.assertEqual(session.arguments(['--visited-radius-m','0']).visited_radius_m,0.)

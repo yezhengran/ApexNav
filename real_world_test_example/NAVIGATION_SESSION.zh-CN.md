@@ -12,7 +12,7 @@
 ```
 
 实机运行需显式指定 `--rgbd-only`，不传 `--laser-self-mask` 或 `--rgbd-assist`。
-新版使用 `outputs/build/fav-frontier5-20261219/install/setup.bash`。预览中的
+新版使用 `outputs/build/fav-isolated3-20261219/install/setup.bash`。预览中的
 `collision_source` 为 `rgbd-grid`，`registration_profile` 为空。进程不启动激光、读取雷达回波或等待雷达心跳。
 此模式同时开启单帧地面补图、实测停靠和受阻转向重规划。
 
@@ -62,6 +62,20 @@
 `--height-policy legacy` 复查第 021 轮。仿真、雷达和直接启动的历史 ROS
 映射测试保持原配置。运行前通过 `source.json` 及规划节点参数核对使用的模式。
 
+### 行人经过后的孤立格
+
+纯 RGB-D 的 `binary20` 会话默认启用 `--isolated-residuals`。使用 `--no-isolated-residuals`
+复现第 026 轮行为。仅处理动态深度跟踪范围内、曾经测为空闲且高障碍命中跨度不超过 1 秒的格子。
+
+- 以原始占据图的八邻域划分连通块。只考虑 1–3 格，周围一圈必须为实测空闲。地图边界、
+  未知格、仅由位姿补齐的区域、低矮物、落差和新高回波都会阻止过滤。
+- 连续至少 5 帧且跨度达到 400 ms，规划层才会将残留标为空闲并重新计算局部膨胀。
+  再次看到高障碍或周围条件变化时恢复原始占据。该规则不会穿透旧障碍刻画后方空闲射线。
+- 车身检查使用独立的 `rgbd_clearance`。缺失深度或视野外的旧障碍仍会阻止运动。
+  对于满足上述孤立条件的短时回波，原命中点重投影后的 3 × 3 窗口允许最多 3 个外围像素缺深度，
+  中心必须有效，所有有效像素均需看远至少 12 cm。仍需至少 5 次观察且跨度至少 400 ms。
+  其他障碍仍要求 9 个像素全部有效。详见[第 026 轮离线分析](../docs/experiments/2026-12-19-tracer-isolated3.zh-CN.md)。
+
 ### 前沿路线保持
 
 整轮纯 RGB-D 的 `binary20` 默认使用 `--frontier-progress-s 5`。设为 0 可恢复周期性重选。
@@ -84,7 +98,7 @@
 只接受简化路径的首段转向与受阻方向相反且角度明确的路线。若无合适路径，
 沿用一次转身观察的机会，转向同样避开受阻方向。最多三次恢复，不倒车，不跳过实时避障。
 带线速度的行驶、全景补图和主动观测保留各自原有的受阻处理。未加开关时沿用第 024 轮行为。
-需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-frontier5-20261219/install/setup.bash` 已包含此参数。
+需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-isolated3-20261219/install/setup.bash` 已包含此参数。
 [第 024 轮记录与回放](../docs/experiments/2026-12-19-tracer-plant-024.zh-CN.md)列出了转向角度与车身外廓假设。
 
 ### 异步建图与水平距离

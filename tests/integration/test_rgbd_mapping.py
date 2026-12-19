@@ -49,13 +49,21 @@ class RgbdMappingROS(unittest.TestCase):
     def test_async_visited_disc_tracks_base_and_keeps_clearance(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True)
 
-    def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False):
+    def test_isolated_dynamic_residual_separates_planner_from_clearance(self):
+        self.floor_sequence(True,soft=True,observed=True,binary=True,residual=True)
+
+    def test_async_isolated_residual_restores_live_obstacles(self):
+        self.floor_sequence(True,observed=True,asynchronous=True,binary=True,residual=True)
+
+    def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False,
+                       residual=False):
         policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 *(['async_mapping:=true','soft_inflation:=true','horizontal_range_m:=1.5',
                    'planning_inflation:=0.30'] if asynchronous else []),
                 *(['height_policy:='+policy] if height20 else []),
+                *(['isolated_residuals:=true'] if residual else []),
                 *(['visited_radius_m:=0.25','base_in_optical_x:=0.15',
                    'base_in_optical_z:=0.76'] if visited else []),
                 *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
@@ -142,6 +150,46 @@ class RgbdMappingROS(unittest.TestCase):
                         after=grids[-1]['grid']
                         self.assertFalse(np.any((before!=-1)&(after==-1)))
                     return grids[-1]
+
+                if residual:
+                    floor=np.full_like(frame,round(.76/4.99*65535))
+                    surface=np.full_like(frame,round(.55/4.99*65535))
+                    g=publish(floor)
+                    self.assertEqual(state(.12),0)
+                    g=publish(surface)
+                    self.assertEqual(state(.12),100)
+                    # Background returns everywhere except near one previous
+                    # high hit. No direct evidence that this cell is clear.
+                    hole=floor.copy()
+                    hole[30:40,89:99]=0
+                    for _ in range(6):
+                        spin(.11)
+                        g=publish(hole)
+                    self.assertEqual(state(.12),100)
+                    for _ in range(6):
+                        spin(.11)
+                        g=publish(hole)
+                    self.assertEqual(state(.12),0)
+                    self.assertEqual(guard.grid()['grid'][202,202],100)
+                    if soft:
+                        spin(.12)
+                        self.assertEqual(inflated[-1]['grid'][202,202],0)
+                    # Even one new raw return, below the voxel filter threshold,
+                    # must unsuppress the cell before the next route.
+                    single=floor.copy()
+                    single[35,93]=surface[35,93]
+                    g=publish(single)
+                    self.assertEqual(state(.12),100)
+                    self.assertEqual(guard.grid()['grid'][202,202],100)
+                    if soft:
+                        spin(.12)
+                        self.assertEqual(inflated[-1]['grid'][202,202],100)
+                    for _ in range(5):
+                        spin(.12)
+                        g=publish(floor)
+                    self.assertEqual(state(.12),0)
+                    self.assertEqual(guard.grid()['grid'][202,202],0)
+                    return
 
                 if visited:
                     # One real floor pixel, otherwise a blind area. The disc

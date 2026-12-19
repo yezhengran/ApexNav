@@ -442,7 +442,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
         int adr = toAddress(idx);
         if (flag_occ.count(adr) && flag_occ[adr] == 1)  // Stop if hit occupied grid
           break;
-        if (map_ros_->height20_ && (map_ros_->ground_.uncertain[adr] || getOccupancy(idx)==OCCUPIED))
+        if (map_ros_->height20_ && (map_ros_->ground_.uncertain[adr] ||
+            md_->occupancy_buffer_[adr]>mp_->min_occupancy_log_))
           break;  // Never carve a free corridor behind a nearer return.
         if (md_->virtual_ground_buffer_[adr])  // Stop at virtual ground
           break;
@@ -493,6 +494,17 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     setCacheOccupancy(adr, 0);
   }
 
+  // Both transitions must refresh the planning bounds. Recompute shared
+  // inflation on removal, just as for a depth-confirmed obstacle departure.
+  for (const auto& [adr,hide] : map_ros_->residual_changes_) {
+    md_->suppressed_[adr]=hide;
+    const auto cell=addressToIdx(adr);
+    if (hide) md_->occupancy_need_clear_.push_back(cell);
+    indexToPos(cell,tmp);
+    update_mind=update_mind.cwiseMin(tmp);
+    update_maxd=update_maxd.cwiseMax(tmp);
+  }
+  map_ros_->residual_changes_.clear();
   markVisited(update_mind,update_maxd);
 
   // Update map boundaries based on processed points
@@ -564,6 +576,7 @@ void SDFMap2D::setForceOccGrid(const Eigen::Vector2d& pos)
   posToIndex(pos, idx);
   int adr = toAddress(idx);
   md_->occupancy_buffer_[adr] = mp_->clamp_max_log_;
+  if (!md_->suppressed_.empty()) md_->suppressed_[adr]=false;
   if (!md_->visited_only_.empty()) md_->visited_only_[adr]=false;
 }
 
@@ -737,7 +750,8 @@ void SDFMap2D::clearAndInflateLocalMap()
   for (int x = range_min(0); x <= range_max(0); ++x)
     for (int y = range_min(1); y <= range_max(1); ++y) {
       int id1 = toAddress(x, y);
-      if (md_->occupancy_buffer_[id1] > mp_->min_occupancy_log_) {
+      if (md_->occupancy_buffer_[id1] > mp_->min_occupancy_log_ &&
+          (md_->suppressed_.empty() || !md_->suppressed_[id1])) {
         inflatePoint(Eigen::Vector2i(x, y), inf_step, inf_pts);
 
         for (auto& inf_pt : inf_pts) {

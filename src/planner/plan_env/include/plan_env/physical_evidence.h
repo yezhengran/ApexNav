@@ -18,6 +18,7 @@ public:
   // inside the operator-checked startup footprint used by the executor.
   enum Risk : unsigned char { NONE, UNRESOLVED, LOW_SURFACE };
   std::vector<unsigned char> uncertain;
+  std::vector<bool> raw_high;
   bool observedLow(int adr) const {
     return static_cast<size_t>(adr)<uncertain.size() && uncertain[adr]==LOW_SURFACE;
   }
@@ -26,8 +27,10 @@ public:
   template<class Cloud>
   void update(const Cloud& points, const Eigen::Vector2d& origin, double resolution,
               int nx, int ny, double max_height, bool height20=false, bool observed20=false,
-              bool binary20=false) {
+              bool binary20=false, bool track_high=false) {
     visible.clear();
+    if (track_high) raw_high.assign(nx*ny,false);
+    else raw_high.clear();
     observed_unknown.clear();
     if (height20) uncertain.resize(nx*ny, 0);
     else uncertain.clear();
@@ -39,7 +42,9 @@ public:
         continue;
       const double x=(p.x-origin.x())*inv, y=(p.y-origin.y())*inv;
       if (x<0 || x>=nx || y<0 || y>=ny) continue;
-      auto& cell = cells[static_cast<int>(x)*ny+static_cast<int>(y)];
+      const int address=static_cast<int>(x)*ny+static_cast<int>(y);
+      auto& cell = cells[address];
+      if (track_high && p.z>.20f) raw_high[address]=true;
       if (height20) {
         // Keep low returns for the body guard even when the planning map
         // accepts them. A possible drop cannot serve as floor evidence.

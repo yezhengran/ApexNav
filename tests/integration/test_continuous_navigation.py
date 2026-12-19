@@ -161,7 +161,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                 # Widen the synthetic wall's preference band to cover the 50 cm stop pose.
                 *(['turn_replan:=true','planning_inflation:=0.85','soft_inflation:=true',
                    'height_policy:='+('binary20' if progress else 'observed20' if asynchronous else 'floor20')] if soft else []),
-                *(['frontier_progress_s:=5.0','visited_radius_m:=0.25',
+                *(['frontier_progress_s:=5.0','visited_radius_m:=0.25','isolated_residuals:=true',
                    'base_in_optical_y:=0.76','base_in_optical_z:=0.12'] if progress else []),
                 *(['async_mapping:=true','horizontal_range_m:=3.0'] if asynchronous else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
@@ -228,7 +228,21 @@ class ContinuousNavigationROS(unittest.TestCase):
                 def spin(seconds):
                     until=time.monotonic()+seconds
                     while time.monotonic()<until:rclpy.spin_once(node,timeout_sec=.01)
-                spin(1.)
+                if asynchronous:
+                    # The service can appear before the depth and pose topics
+                    # have matched. Wait for real synthetic exposure stamps.
+                    end=time.monotonic()+6.
+                    while True:
+                        spin(.05)
+                        now_ns=node.get_clock().now().nanoseconds
+                        if len(layers)==2 and all(
+                                0<=now_ns-(m.header.stamp.sec*10**9+m.header.stamp.nanosec)<200_000_000
+                                for m in layers.values()):
+                            break
+                        self.assertIsNone(child.poll())
+                        self.assertLess(time.monotonic(),end,'missing fresh synthetic RGB-D maps')
+                else:
+                    spin(1.)
                 f=NavigationObservation(episode_token=42,itm_score=.4,confidence_threshold=.45)
                 f.detections.episode_token=42
                 f.depth=CvBridge().cv2_to_imgmsg(np.full((128,128),20000,np.uint16),'16UC1')

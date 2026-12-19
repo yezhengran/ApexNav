@@ -6,6 +6,7 @@
 #include <mutex>
 #include <unordered_set>
 #include <plan_env/physical_evidence.h>
+#include <plan_env/isolated_residual.h>
 #include <rclcpp/rclcpp.hpp>
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -146,7 +147,10 @@ private:
   std::shared_ptr<message_filters::Synchronizer<SyncPolicyRgbdPose>> sync_rgbd_pose_;
   bool rgbd_occupancy_ = false;
   bool dynamic_depth_ = false;
+  bool isolated_residuals_=false;
+  std::vector<std::pair<int,bool>> residual_changes_;
   struct DepthEvidence {
+    ResidualHistory history;
     std::vector<Eigen::Vector3d> hits;
     int64_t first_clear = 0, last_clear = 0;
     int clear_count = 0;

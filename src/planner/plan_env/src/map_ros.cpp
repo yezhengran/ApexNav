@@ -131,6 +131,13 @@ void MapROS::init()
   if (height20_ && (!dynamic_depth_ || !ground_free_ || filter_max_height_<=.20))
     throw std::invalid_argument("Height classification requires physical RGB-D ground processing");
   if (height20_) filter_min_height_=.20;
+  if (!node_->has_parameter("map_ros/isolated_residuals"))
+    node_->declare_parameter("map_ros/isolated_residuals",false);
+  isolated_residuals_=node_->get_parameter("map_ros/isolated_residuals").as_bool();
+  if (isolated_residuals_) {
+    if (!binary20_) throw std::invalid_argument("Isolated residuals require physical binary20");
+    map_->md_->suppressed_.resize(map_->mp_->buffer_size_,false);
+  }
   if (!node_->has_parameter("map_ros/visited_radius_m"))
     node_->declare_parameter("map_ros/visited_radius_m", 0.);
   visited_radius_m_=node_->get_parameter("map_ros/visited_radius_m").as_double();
@@ -423,11 +430,13 @@ void MapROS::publishOccupancyGrids()
     // surface, regardless of the public map's free/unknown classification.
     for (size_t i=0;i<ground_.uncertain.size();++i) {
       const bool inferred=visited_radius_m_>0. && map_->md_->visited_only_[i];
-      if (!ground_.uncertain[i] && !inferred) continue;
+      const bool suppressed=isolated_residuals_ && map_->md_->suppressed_[i];
+      if (!ground_.uncertain[i] && !inferred && !suppressed) continue;
       const auto cell=map_->addressToIdx(i);
       auto& value=grid.data[cell.y()*grid.info.width+cell.x()];
       // Pose-derived free space must not authorize motion into unmeasured cells.
-      if (value!=100) value=ground_.uncertain[i] ? 50 : -1;
+      if (suppressed) value=100;
+      else if (value!=100) value=ground_.uncertain[i] ? 50 : -1;
     }
     clearance_pub_->publish(grid);
   }
@@ -729,7 +738,7 @@ void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img
   if (ground_free_) {
     const auto& mp = *map_->mp_;
     ground_.update(depth_cloud_->points, mp.map_origin_, mp.resolution_,
-                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_, observed20_, binary20_);
+                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_, observed20_, binary20_, isolated_residuals_);
   }
   filterPointCloudToXY(stamp);
   if (filtered_depth_cloud2d_->empty() && cleared_cells_.empty() && ground_.visible.empty()
@@ -927,6 +936,7 @@ void MapROS::getObservationObjectsCloud(const std::vector<int>& filter_object_id
 void MapROS::updateDepthEvidence(const PointCloud3D& surfaces, int64_t stamp)
 {
   cleared_cells_.clear();
+  residual_changes_.clear();
   std::map<int, DepthEvidence> current;
   for (const auto& p : surfaces) {
     Eigen::Vector2d xy(p.x, p.y);
@@ -936,9 +946,32 @@ void MapROS::updateDepthEvidence(const PointCloud3D& surfaces, int64_t stamp)
     map_->posToIndex(xy, idx);
     current[map_->toAddress(idx)].hits.emplace_back(p.x, p.y, p.z);
   }
+  const auto& grid=*map_->md_;
+  const auto& mp=*map_->mp_;
+  const auto measuredFree=[&](int a) {
+    return grid.occupancy_buffer_[a]>=mp.clamp_min_log_-1e-3 &&
+        grid.occupancy_buffer_[a]<=mp.min_occupancy_log_ &&
+        (grid.visited_only_.empty() || !grid.visited_only_[a]) &&
+        !grid.virtual_ground_buffer_[a] && !ground_.uncertain[a];
+  };
+  if (isolated_residuals_) for (auto& [adr,hit] : current) {
+    const auto it=depth_evidence_.find(adr);
+    if (it!=depth_evidence_.end()) hit.history=it->second.history;
+    hit.history.hit(stamp,measuredFree(adr));
+    if (grid.suppressed_[adr]) residual_changes_.emplace_back(adr,false);
+  }
+  const auto classify=[&](int a) {
+    if (grid.virtual_ground_buffer_[a] || ground_.uncertain[a] || ground_.raw_high[a])
+      return ResidualCell::Protected;
+    if (measuredFree(a)) return ResidualCell::Free;
+    const auto it=depth_evidence_.find(a);
+    return grid.occupancy_buffer_[a]>mp.min_occupancy_log_ &&
+        it!=depth_evidence_.end() && it->second.history.transient() ?
+        ResidualCell::Candidate : ResidualCell::Protected;
+  };
   const Eigen::Matrix3d inverse = camera_q_.toRotationMatrix().transpose();
   const double scale = (depth_filter_maxdist_-depth_filter_mindist_) / k_depth_scaling_factor_;
-  auto beyond = [&](const Eigen::Vector3d& hit) {
+  auto beyond = [&](const Eigen::Vector3d& hit, bool isolated) {
     if (!withinRange(hit.x(),hit.y())) return false;
     const Eigen::Vector3d q = inverse * (hit - camera_pos_);
     if (q.z() < .15 || q.z() > 2.6) return false;
@@ -947,17 +980,22 @@ void MapROS::updateDepthEvidence(const PointCloud3D& surfaces, int64_t stamp)
     const int edge = 1;
     if (x < edge || x >= depth_image_->cols-edge || y < edge || y >= depth_image_->rows-edge)
       return false;
-    for (int v=y-1; v<=y+1; ++v)
-      for (int u=x-1; u<=x+1; ++u) {
-        const auto d = depth_image_->at<uint16_t>(v,u);
-        if (!d || d*scale+depth_filter_mindist_ < q.z()+.12) return false;
-      }
-    return true;
+    return backgroundPatch([&](int u,int v) {
+      const auto d=depth_image_->at<uint16_t>(y+v,x+u);
+      return d ? d*scale+depth_filter_mindist_ : 0.;
+    },q.z()+.12,isolated);
   };
   for (auto& [adr, old] : depth_evidence_) {
     if (current.count(adr) || map_->md_->virtual_ground_buffer_[adr] ||
         map_->md_->occupancy_buffer_[adr] <= map_->mp_->min_occupancy_log_) continue;
-    if (!std::all_of(old.hits.begin(), old.hits.end(), beyond)) {
+    const bool island=isolated_residuals_ && old.history.transient() &&
+        isolatedResidual(adr,mp.map_voxel_num_.x(),mp.map_voxel_num_.y(),classify);
+    const bool hide=isolated_residuals_ && old.history.observe(island,stamp);
+    // Keep the original hit heights in the guard even when the planning
+    // layer ignores a residue. A missing centre or any nearer ray vetoes.
+    if ((isolated_residuals_ && ground_.raw_high[adr]) ||
+        !std::all_of(old.hits.begin(),old.hits.end(),
+            [&](const auto& p){return beyond(p,island);})) {
       old.clear_count = 0;
     } else {
       if (!old.clear_count || stamp-old.last_clear > 500000000) {
@@ -967,9 +1005,12 @@ void MapROS::updateDepthEvidence(const PointCloud3D& surfaces, int64_t stamp)
       old.last_clear = stamp;
       if (++old.clear_count >= 5 && stamp-old.first_clear >= 400000000) {
         cleared_cells_.insert(adr);
+        if (isolated_residuals_ && grid.suppressed_[adr]) residual_changes_.emplace_back(adr,false);
         continue;
       }
     }
+    if (isolated_residuals_ && hide!=grid.suppressed_[adr])
+      residual_changes_.emplace_back(adr,hide);
     current.emplace(adr,std::move(old));
   }
   depth_evidence_.swap(current);

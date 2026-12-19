@@ -145,6 +145,7 @@ struct MapParam2D {
 
 struct MapData2D {
   // Main map data structures
+  std::vector<bool> suppressed_;  ///< Planning only. Raw hits still gate the swept body.
   std::vector<bool> visited_only_;  ///< Planning prior, never a depth or clearance observation
   std::vector<double> occupancy_buffer_;        ///< Primary occupancy probability map
   std::vector<char> occupancy_buffer_inflate_;  ///< Inflated occupancy map for collision checking
@@ -245,7 +246,7 @@ inline int SDFMap2D::getOccupancy(const Eigen::Vector2i& id)
   if (occ < mp_->clamp_min_log_ - 1e-3)
     return observedLow(adr) ? FREE : UNKNOWN;
   if (occ > mp_->min_occupancy_log_)
-    return OCCUPIED;
+    return !md_->suppressed_.empty() && md_->suppressed_[adr] ? FREE : OCCUPIED;
   return FREE;
 }
 
