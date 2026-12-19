@@ -148,16 +148,21 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_async_grid_drives_shared_measured_route(self):
         self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True)
 
+    def test_frontier_heartbeats_keep_route_until_reached_or_blocked(self):
+        self.shared_planner(stable=True,measured=True,soft=True,asynchronous=True,progress=True)
+
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
-                       asynchronous=False, directional=False):
+                       asynchronous=False, directional=False, progress=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
                 *(['turn_replan:=true','planning_inflation:=0.515'] if reroute else []),
-                *(['directional_replan:=true'] if directional else []),
+                *(['directional_replan:=true','frontier_progress_s:=5.0'] if directional else []),
                 # Widen the synthetic wall's preference band to cover the 50 cm stop pose.
                 *(['turn_replan:=true','planning_inflation:=0.85','soft_inflation:=true',
-                   'height_policy:='+('observed20' if asynchronous else 'floor20')] if soft else []),
+                   'height_policy:='+('binary20' if progress else 'observed20' if asynchronous else 'floor20')] if soft else []),
+                *(['frontier_progress_s:=5.0','visited_radius_m:=0.25',
+                   'base_in_optical_y:=0.76','base_in_optical_z:=0.12'] if progress else []),
                 *(['async_mapping:=true','horizontal_range_m:=3.0'] if asynchronous else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                    'measured_approach:=true'] if measured else []),
@@ -291,7 +296,12 @@ class ContinuousNavigationROS(unittest.TestCase):
                             self.assertEqual(routes[-1].reason,'turn_to_replan')
                             self.assertEqual(routes[-1].mode,3)
                             self.assertGreater(abs(routes[-1].heading),.35)
-                            if directional:self.assertLess(routes[-1].heading,-.35)
+                            if directional:
+                                self.assertLess(routes[-1].heading,-.35)
+                                turn=routes[-1]
+                                spin(1.1)
+                                self.assertEqual(routes[-1].route_id,turn.route_id)
+                                self.assertEqual(routes[-1].heading,turn.heading)
                             self.assertFalse(routes[-1].points)
                             self.assertNotIn(4,results)
                             return
@@ -332,6 +342,40 @@ class ContinuousNavigationROS(unittest.TestCase):
                 self.assertTrue(scan_routes)
                 first=scan_routes[-1]
                 self.assertEqual(first.episode_token,42)
+                if progress:
+                    # Synthetic odometry completes the panorama. A fixed wall
+                    # gives the real planner a repeatable open fan to explore.
+                    for i in range(1,17):
+                        state['yaw']=i*math.pi/8
+                        spin(.08)
+                    spin(.8)
+                    if routes[-1].mode==3:
+                        state['yaw']=routes[-1].heading
+                        spin(.8)
+                    path=routes[-1]
+                    self.assertEqual(path.mode,1,path.reason)
+                    self.assertIn(path.reason,('navigation','alternate_frontier'))
+                    def report(route_id,blocked=False):
+                        status_pub.publish(ContinuousStatus(
+                            header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
+                            episode_token=42,route_id=route_id,reached=not blocked,
+                            blocked=blocked,reason='synthetic'))
+                    start=len(routes)
+                    report(path.route_id-1)
+                    spin(1.6)
+                    self.assertGreater(len(routes)-start,7)
+                    for msg in routes[start:]:
+                        self.assertEqual(msg.route_id,path.route_id)
+                        self.assertEqual(msg.points,path.points)
+                    report(path.route_id)
+                    spin(.4)
+                    self.assertGreater(routes[-1].route_id,path.route_id)
+                    active=routes[-1]
+                    self.assertIn(active.mode,(1,3))
+                    report(active.route_id,blocked=True)
+                    spin(.4)
+                    self.assertGreater(routes[-1].route_id,active.route_id)
+                    return
                 for i in range(1,11):
                     state.update(x=.02*i,yaw=.04*i);spin(.1)
                 # Semantic inference returns its old exposure, while live pose

@@ -79,7 +79,7 @@ public:
 
   void initialize(rclcpp::Node::SharedPtr node);
 
-  int planNextBestPoint(const Vector3d& pos, const double& yaw);
+  int planNextBestPoint(const Vector3d& pos, const double& yaw, bool keep_frontier=false);
   bool planTrajectory(const Eigen::VectorXd& start, const Eigen::VectorXd& end, const Vector3d& ctrl);
   void getSortedSemanticFrontiers(const Vector2d& cur_pos, const vector<Vector2d>& frontiers,
       vector<SemanticFrontier>& sem_frontiers);

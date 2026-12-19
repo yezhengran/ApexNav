@@ -140,7 +140,7 @@ bool ExplorationManager::selectNoFrontierCandidate(const Vector3d& start, bool e
   return true;
 }
 
-int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw)
+int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw, bool keep_frontier)
 {
   Vector2d pos2d = Vector2d(pos(0), pos(1));
   auto t1 = node_->get_clock()->now();
@@ -196,6 +196,10 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
             pos, object_map2d_->over_depth_object_cloud_, ed_->next_pos_, ed_->next_best_path_))
       return SEARCH_OVER_DEPTH_OBJECT;
   }
+
+  // The caller restores its checked path on EXPLORATION. Object selection
+  // above always runs, even when no frontier ranking or new A* is needed.
+  if (keep_frontier) return EXPLORATION;
 
   // ==================== Exploration Mode: Frontier-Based Planning ====================
   sdf_map_->object_map2d_->getTopConfidenceObjectCloud(object_clouds, false, false, &object_ids);

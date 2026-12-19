@@ -40,6 +40,7 @@ def generate_launch_description():
     visit_args = [DeclareLaunchArgument(key, default_value='0.0') for key in visit_keys]
     soft_arg = DeclareLaunchArgument('soft_inflation', default_value='false', choices=['true','false'])
     reroute_arg = DeclareLaunchArgument('turn_replan', default_value='false', choices=['true','false'])
+    progress_arg = DeclareLaunchArgument('frontier_progress_s', default_value='0.0')
     directional_arg = DeclareLaunchArgument('directional_replan', default_value='false', choices=['true','false'])
     continuous_arg = DeclareLaunchArgument('continuous', default_value='false', choices=['true','false'])
     odom_age_arg = DeclareLaunchArgument('odom_max_age_ms', default_value='250', choices=['250','400'])
@@ -117,6 +118,7 @@ def generate_launch_description():
                 'map_ros/horizontal_range_m': ParameterValue(LaunchConfiguration('horizontal_range_m'), value_type=float),
                 'navigation.measured_approach': ParameterValue(LaunchConfiguration('measured_approach'), value_type=bool),
                 'navigation.soft_inflation': ParameterValue(LaunchConfiguration('soft_inflation'), value_type=bool),
+                'navigation.frontier_progress_s': ParameterValue(LaunchConfiguration('frontier_progress_s'), value_type=float),
                 'navigation.turn_replan': ParameterValue(LaunchConfiguration('turn_replan'), value_type=bool),
                 'navigation.directional_replan': ParameterValue(LaunchConfiguration('directional_replan'), value_type=bool),
                 'map_ros/publish_occupancy_grid': True,
@@ -212,6 +214,7 @@ def generate_launch_description():
         measured_arg,
         reroute_arg,
         directional_arg,
+        progress_arg,
         soft_arg,
         async_arg,
         range_arg,

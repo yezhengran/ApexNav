@@ -91,6 +91,17 @@ class FeedbackReaderTests(unittest.TestCase):
 
 
 class GridMode(unittest.TestCase):
+    def test_frontier_progress_preserves_legacy_and_immediate_safety_updates(self):
+        args=session.arguments(['--rgbd-only'])
+        self.assertEqual((args.frontier_progress_s,args.map_interval_ms,args.odom_max_age_ms),(5.,100,400))
+        self.assertEqual(session.arguments(['--frontier-progress-s','0']).frontier_progress_s,0.)
+        self.assertEqual(session.arguments(['--height-policy','observed20']).frontier_progress_s,0.)
+        self.assertEqual(session.arguments(['--no-rgbd-only']).frontier_progress_s,0.)
+        for options in (['--height-policy','legacy','--frontier-progress-s','5'],
+                        *(['--frontier-progress-s',s] for s in ('nan','-2','inf','.1'))):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(options)
+
     def test_visited_radius_is_bounded_and_reversible(self):
         self.assertEqual(session.arguments(['--rgbd-only']).visited_radius_m,.25)
         self.assertEqual(session.arguments(['--visited-radius-m','0']).visited_radius_m,0.)

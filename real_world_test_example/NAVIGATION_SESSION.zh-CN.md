@@ -12,7 +12,7 @@
 ```
 
 实机运行需显式指定 `--rgbd-only`，不传 `--laser-self-mask` 或 `--rgbd-assist`。
-新版使用 `outputs/build/fav-visited25-20261219/install/setup.bash`。预览中的
+新版使用 `outputs/build/fav-frontier5-20261219/install/setup.bash`。预览中的
 `collision_source` 为 `rgbd-grid`，`registration_profile` 为空。进程不启动激光、读取雷达回波或等待雷达心跳。
 此模式同时开启单帧地面补图、实测停靠和受阻转向重规划。
 
@@ -62,6 +62,21 @@
 `--height-policy legacy` 复查第 021 轮。仿真、雷达和直接启动的历史 ROS
 映射测试保持原配置。运行前通过 `source.json` 及规划节点参数核对使用的模式。
 
+### 前沿路线保持
+
+整轮纯 RGB-D 的 `binary20` 默认使用 `--frontier-progress-s 5`。设为 0 可恢复周期性重选。
+在路线仍通畅时，沿用当前前沿、完整路径和路线编号。普通前沿、备用前沿和受阻后的朝向调整
+都使用此机制。每 5 秒检查沿路径的剩余长度是否减少至少 2.5 cm，或朝向变化是否达到
+0.08 rad（约 4.6°）。有进展就继续沿用，没有进展则重新规划。这个间隔不会延迟停车。
+
+- 约每 0.1 秒继续发布路线心跳，视觉建图与车身检查频率不变。用最新地图检查机器人至
+  路线投影点及后续路段，走过的路段不再参与检查。偏离路径超过 15 cm 或后续格子不可通行
+  时重新规划。底盘反馈、定位、地图过期和执行器无进展保护仍独立生效。
+- 普通前沿距终点小于 8 cm、收到匹配的到达回执或转向达到容差时，提前结束保持。
+  近障受阻、暂停和视觉恢复会清除当前保持状态。恢复后需重新规划。
+- 仍每约 0.5 秒检查物体优先级和核验条件。目标、主动观测和最终靠近使用原有逻辑。
+  参见[第 025 轮路线复查](../docs/experiments/2026-12-19-tracer-frontier-progress.zh-CN.md)。
+
 ### 受阻后按转向方向重规划
 
 纯 RGB-D 的 `binary20` 和 `observed20` 可显式加 `--directional-replan`。执行器先停车，把受阻的原地转向
@@ -69,7 +84,7 @@
 只接受简化路径的首段转向与受阻方向相反且角度明确的路线。若无合适路径，
 沿用一次转身观察的机会，转向同样避开受阻方向。最多三次恢复，不倒车，不跳过实时避障。
 带线速度的行驶、全景补图和主动观测保留各自原有的受阻处理。未加开关时沿用第 024 轮行为。
-需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-visited25-20261219/install/setup.bash` 已包含此参数。
+需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-frontier5-20261219/install/setup.bash` 已包含此参数。
 [第 024 轮记录与回放](../docs/experiments/2026-12-19-tracer-plant-024.zh-CN.md)列出了转向角度与车身外廓假设。
 
 ### 异步建图与水平距离

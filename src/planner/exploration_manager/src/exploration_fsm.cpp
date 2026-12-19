@@ -34,6 +34,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.measured_approach", false);
     node_->declare_parameter("navigation.turn_replan", false);
     node_->declare_parameter("navigation.directional_replan", false);
+    node_->declare_parameter("navigation.frontier_progress_s", 0.);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
     node_->declare_parameter("review.enabled", false);
     node_->declare_parameter("review.late_step", 350);
@@ -63,6 +64,11 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   directional_replan_=node_->get_parameter("navigation.directional_replan").as_bool();
   if (directional_replan_ && !turn_replan_)
     throw std::invalid_argument("Directional replanning requires physical turn recovery");
+  frontier_progress_.reset();
+  frontier_progress_s_=node_->get_parameter("navigation.frontier_progress_s").as_double();
+  if (!std::isfinite(frontier_progress_s_) || frontier_progress_s_<0. ||
+      (frontier_progress_s_>0. && (!turn_replan_ || frontier_progress_s_<.5)))
+    throw std::invalid_argument("Frontier progress checks require turn replanning and an interval of at least 0.5 s");
   recovery_={};
   approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
@@ -352,6 +358,12 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
             return;
           }
         }
+        if (frontier_progress_.active && msg->reached && !msg->blocked &&
+            msg->episode_token && msg->episode_token == continuous_route_.episode_token &&
+            msg->route_id == continuous_route_.route_id && age>=0 && age<=300000000) {
+          frontier_progress_.reset();
+          continuous_plan_time_={};
+        }
         if (!msg->blocked || msg->episode_token != continuous_route_.episode_token ||
             msg->route_id != continuous_route_.route_id || msg->route_id == continuous_blocked_route_ ||
             age < 0 || age > 300000000) return;
@@ -451,9 +463,10 @@ void ExplorationFSM::acceptReviewResult(int candidate, int decision) {
 }
 
 // Continuous mode shares the final semantic planner; only its transport and
-// execution cadence change. All live odometry comes from the laser bridge.
+// execution cadence change. The sensor bridge supplies live environmental poses.
 void ExplorationFSM::continuousHold(const string& reason)
 {
+  frontier_progress_.reset();
   if (reason != "target_path_recheck") approach_.reset();
   if (continuous_route_.mode != 0 || continuous_route_.reason != reason) {
     ++continuous_route_.route_id;
@@ -509,6 +522,36 @@ void ExplorationFSM::continuousMotion(int mode, const string& reason)
     geometry_msgs::msg::Point point; point.x=p.x(); point.y=p.y();
     continuous_route_.points.push_back(point);
   }
+  frontier_progress_.reset();
+  const bool explore=mode==1 && (reason=="alternate_frontier" ||
+      (reason=="navigation" && selected_mode_==EXPL_RESULT::EXPLORATION));
+  const bool turn=mode==3 && reason=="turn_to_replan";
+  if (frontier_progress_s_>0. && (explore || turn)) {
+    frontier_progress_.start(expl_manager_->ed_->next_best_path_,turn,continuous_heading_,
+        fd_->odom_yaw_,std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+  }
+}
+
+void ExplorationFSM::checkFrontierRoute()
+{
+  const auto& map=expl_manager_->sdf_map_;
+  const Vector2d base=fd_->odom_pos_.head<2>();
+  const double now=std::chrono::duration<double>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  const auto decision=frontier_progress_.check(base,fd_->odom_yaw_,now,frontier_progress_s_,
+      [&](const auto& suffix) {
+        return approachClear(base,suffix,map->getResolution(),
+            [&](const Vector2d& p) { Eigen::Vector2i c; map->posToIndex(p,c); return c; },
+            [&](const Eigen::Vector2i& cell) { return map->planningFree(cell); },0.);
+      });
+  if (decision==FrontierProgress::KEEP) return;
+  RCLCPP_INFO(node_->get_logger(),"Re-evaluate frontier route %lu: %s",
+      static_cast<unsigned long>(continuous_route_.route_id),
+      decision==FrontierProgress::REACHED ? "reached" :
+      decision==FrontierProgress::INVALID ? "path invalid" : "progress timeout");
+  frontier_progress_.reset();
+  continuous_plan_time_={};
 }
 
 void ExplorationFSM::continuousPublish()
@@ -566,6 +609,9 @@ void ExplorationFSM::continuousTick()
     continuousHold("semantic_checkpoint");
   } else if (state_ == ROS_STATE::PLAN_ACTION) {
     const auto now = std::chrono::steady_clock::now();
+    // Validate against each current snapshot before a route heartbeat.
+    // Invalid paths and arrivals bypass the ordinary semantic tick.
+    if (frontier_progress_.active) checkFrontierRoute();
     if (std::chrono::duration<double>(now-continuous_plan_time_).count() >= .5) {
       continuous_plan_time_=now;
       fd_->start_pt_=fd_->odom_pos_; fd_->start_yaw_(0)=fd_->odom_yaw_;
@@ -597,9 +643,16 @@ void ExplorationFSM::continuousTick()
         updateFrontierAndObject();
         if (continuous_route_.mode != 2) continuousMotion(2,"initial_panorama");
       } else if (!checkpoint) {
-        fd_->final_result_=callActionPlanner();
-        if (turn_replan_) fd_->final_result_=validatePhysicalRoute(fd_->final_result_);
+        bool kept_frontier=false;
+        fd_->final_result_=callActionPlanner(&kept_frontier);
+        if (turn_replan_ && !kept_frontier)
+          fd_->final_result_=validatePhysicalRoute(fd_->final_result_,kept_frontier);
         if (!approach_wait_) wait_since_={};
+        if (kept_frontier) {
+          visualize();
+          continuousPublish();
+          return;
+        }
         std_msgs::msg::Int32 result; result.data=fd_->final_result_; expl_state_pub_->publish(result);
         if (fd_->final_result_ != FINAL_RESULT::EXPLORE && fd_->final_result_ != FINAL_RESULT::SEARCH_OBJECT) {
           continuousHold("planner_finished"); transitState(FINISH,"continuous_result");
@@ -728,7 +781,7 @@ void ExplorationFSM::FSMCallback()
   exec_timer_->reset();
 }
 
-int ExplorationFSM::validatePhysicalRoute(int result)
+int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
 {
   if (result==FINAL_RESULT::REACH_OBJECT || result==FINAL_RESULT::STUCKING ||
       active_view_.id || (result!=FINAL_RESULT::NO_FRONTIER && fd_->newest_action_>=ACTION::INSPECT))
@@ -742,16 +795,33 @@ int ExplorationFSM::validatePhysicalRoute(int result)
   };
   auto& r=recovery_;
   if (!r.needs_turn && !r.turning && approach_wait_) return result;
+  // Don't immediately send another frontier path already inside the
+  // follower's arrival tolerance. Keep the separate final approach tolerance.
+  const double min_leg=frontier_progress_s_>0. && result==FINAL_RESULT::EXPLORE ? .08 : .03;
   const bool ordinary=result!=FINAL_RESULT::NO_FRONTIER && !approach_wait_ &&
       (selected_mode_!=EXPL_RESULT::SEARCH_EXTREME || terminal_route_) &&
       !r.excluded(ed->next_pos_) && (continuous_face_ ||
-        approachClear(base,ed->next_best_path_,map->getResolution(),index,free,.03));
+        approachClear(base,ed->next_best_path_,map->getResolution(),index,free,min_leg));
   if (ordinary && !r.needs_turn && !r.turning && (!r.active || terminal_route_)) {
     r.active=false;
     return result;
   }
   terminal_route_=approach_wait_=continuous_face_=false;
   approach_.reset();
+  // A still-visible target can outrank exploration but fail the physical
+  // route check again. Keep the already validated recovery instead of
+  // reissuing the same turn or searching for its approach every 0.5 s.
+  if (frontier_progress_.active && !r.needs_turn &&
+      ((r.turning && continuous_route_.reason=="turn_to_replan") ||
+       (r.active && continuous_route_.reason=="alternate_frontier"))) {
+    ed->next_best_path_=frontier_progress_.path;
+    ed->next_pos_=r.goal;
+    ed->selected_object_id_=-1;
+    selected_mode_=EXPL_RESULT::EXPLORATION;
+    fd_->newest_action_=ACTION::MOVE_FORWARD;
+    kept_frontier=true;
+    return FINAL_RESULT::EXPLORE;
+  }
   if (r.active && (base-r.goal).norm()<.15) {
     r.reject(r.goal);
     r.needs_turn=false;
@@ -863,7 +933,7 @@ int ExplorationFSM::planMeasuredApproach(const Vector2d& base, double yaw)
  * This is the core planning function that decides what action the robot should take next.
  * It handles obstacle avoidance, frontier exploration, object search, and stuck recovery.
  */
-int ExplorationFSM::callActionPlanner()
+int ExplorationFSM::callActionPlanner(bool* kept_frontier)
 {
   const double stucking_distance = FSMConstants::STUCKING_DISTANCE;
   const double reach_distance = FSMConstants::REACH_DISTANCE;
@@ -999,11 +1069,19 @@ int ExplorationFSM::callActionPlanner()
     fd_->replan_flag_ = true;
     fd_->dormant_frontier_flag_ = false;
   }
-  else if (approach_.target < 0 && fd_->final_result_ == FINAL_RESULT::EXPLORE &&
+  else if (frontier_progress_s_==0. && approach_.target < 0 && fd_->final_result_ == FINAL_RESULT::EXPLORE &&
            !frontier_change_flag && !review_replan_)
     fd_->replan_flag_ = false;
 
-  expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, fd_->start_yaw_(0));
+  const bool retain=kept_frontier && frontier_progress_.active && !review_replan_ &&
+      !active_view_.id && !expl_manager_->no_frontier_choice_active_;
+  expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, fd_->start_yaw_(0),retain);
+  if (retain && expl_res==EXPL_RESULT::EXPLORATION) {
+    expl_manager_->ed_->next_best_path_=std::move(last_next_best_path);
+    expl_manager_->ed_->next_pos_=last_next_pos;
+    *kept_frontier=true;
+    return FINAL_RESULT::EXPLORE;
+  }
 
   if (review_choice_no_frontier_ && expl_manager_->no_frontier_choice_active_) {
     if (maybeCompareCandidates(true)) return FINAL_RESULT::EXPLORE;

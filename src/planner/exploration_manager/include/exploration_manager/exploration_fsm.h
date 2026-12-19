@@ -27,6 +27,7 @@
 #include <exploration_manager/active_view.h>
 #include <exploration_manager/approach_stability.h>
 #include <exploration_manager/frontier_recovery.h>
+#include <exploration_manager/frontier_progress.h>
 #include <plan_env/msg/review_evidence.hpp>
 #include <plan_env/msg/continuous_route.hpp>
 #include <plan_env/msg/continuous_status.hpp>
@@ -152,7 +153,10 @@ private:
   int planMeasuredApproach(const Vector2d& base, double yaw);
   bool turn_replan_=false, directional_replan_=false, fallback_path_=false;
   FrontierRecovery recovery_;
-  int validatePhysicalRoute(int result);
+  FrontierProgress frontier_progress_;
+  double frontier_progress_s_=0.;
+  void checkFrontierRoute();
+  int validatePhysicalRoute(int result, bool& kept_frontier);
   ApproachStability approach_;
   bool approachStillClear(const vector<Vector2d>& path) const;
   bool confirmedTarget(int id) const;
@@ -190,7 +194,7 @@ private:
   void acceptReviewResult(int candidate, int decision);
 
   /* Action Planner */
-  int callActionPlanner();
+  int callActionPlanner(bool* kept_frontier=nullptr);
   int planInspection();
   bool maybeReviewSelected(int exploration_result);
   bool maybeReviewAutomatic();

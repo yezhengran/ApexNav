@@ -34,6 +34,7 @@ def arguments(argv=None):
     p.add_argument('--require-async-mapping', action='store_true')
     p.add_argument('--require-horizontal-range-m', type=float)
     p.add_argument('--require-visited-radius-m', type=float)
+    p.add_argument('--require-frontier-progress-s', type=float)
     p.add_argument('--require-height-policy', choices=('binary20','observed20','floor20'))
     p.add_argument('--require-ground-free', action='store_true')
     p.add_argument('--require-measured-approach', action='store_true')
@@ -331,6 +332,7 @@ def run(args):
             if args.require_async_mapping: names.append('map_ros/async_mapping')
             if args.require_horizontal_range_m is not None: names.append('map_ros/horizontal_range_m')
             if args.require_visited_radius_m is not None: names.append('map_ros/visited_radius_m')
+            if args.require_frontier_progress_s is not None: names.append('navigation.frontier_progress_s')
             if args.require_height_policy: names.append('map_ros/height_policy')
             if args.require_ground_free: names.append('map_ros/ground_free')
             if args.require_measured_approach: names.append('navigation.measured_approach')
@@ -347,6 +349,9 @@ def run(args):
             if args.continuous and not values[10].bool_value: raise RuntimeError('Continuous planner required')
             if args.require_stable_approach and not values[names.index('navigation.stabilize_approach')].bool_value:
                 raise RuntimeError('Stable approach unavailable: check the physical planner overlay and launch settings')
+            if (args.require_frontier_progress_s is not None and
+                    values[names.index('navigation.frontier_progress_s')].double_value!=args.require_frontier_progress_s):
+                raise RuntimeError('Planner frontier progress interval does not match the session')
             if (args.require_visited_radius_m is not None and
                     values[names.index('map_ros/visited_radius_m')].double_value!=args.require_visited_radius_m):
                 raise RuntimeError('Planner visited radius does not match the session')

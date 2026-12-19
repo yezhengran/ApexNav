@@ -59,6 +59,8 @@ def arguments(argv=None):
     p.add_argument('--recovery-seconds', type=int, choices=(3,6,12))
     p.add_argument('--async-mapping', action=argparse.BooleanOptionalAction, default=None,
                    help='Integrate RGB-D independently and plan on complete snapshots')
+    p.add_argument('--frontier-progress-s', type=float,
+                   help='Progress window for keeping a frontier route (binary20 default 5 s, 0 restores periodic ranking)')
     p.add_argument('--visited-radius-m', type=float,
                    help='Fill planning unknowns around the exposure-time base position (binary20 default 0.25 m, 0 disables)')
     p.add_argument('--horizontal-range-m', type=float,
@@ -128,6 +130,11 @@ def arguments(argv=None):
         args.height_policy='binary20' if args.rgbd_only else 'legacy'
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
+    if args.frontier_progress_s is None:
+        args.frontier_progress_s=5. if args.height_policy=='binary20' else 0.
+    if args.frontier_progress_s and (args.height_policy!='binary20' or
+                                     not .5 <= args.frontier_progress_s < float('inf')):
+        p.error('Frontier progress checks need binary20 and a finite interval of at least 0.5 s')
     if args.visited_radius_m is None:
         args.visited_radius_m=.25 if args.height_policy=='binary20' else 0.
     if not 0. <= args.visited_radius_m <= .25 or (args.visited_radius_m and args.height_policy!='binary20'):
@@ -323,6 +330,7 @@ def ros_run(args):
             inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
             *visited_map_args(args.visited_radius_m,args.calibration),
+            *([f'frontier_progress_s:={args.frontier_progress_s}'] if args.frontier_progress_s else []),
             *(['async_mapping:=true'] if args.async_mapping else []),
             *([f'horizontal_range_m:={args.horizontal_range_m}'] if args.horizontal_range_m else []),
             *(['height_policy:='+args.height_policy] if args.height_policy!='legacy' else []),
@@ -343,6 +351,7 @@ def ros_run(args):
             *(['--require-async-mapping'] if args.async_mapping else []),
             *(['--recovery-seconds',args.recovery_seconds] if args.visual_recovery else []),
             *(['--require-visited-radius-m',args.visited_radius_m] if args.visited_radius_m else []),
+            *(['--require-frontier-progress-s',args.frontier_progress_s] if args.frontier_progress_s else []),
             *(['--require-horizontal-range-m',args.horizontal_range_m] if args.horizontal_range_m else []),
             *(['--require-height-policy',args.height_policy] if args.height_policy!='legacy' else []),
             *(['--require-ground-free'] if args.ground_free else []),
@@ -379,7 +388,7 @@ def ros_run(args):
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=args.limits, control_mode=args.control_mode,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
-            directional_replan=args.directional_replan,
+            directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
@@ -415,6 +424,9 @@ def host_run(args):
     token = args.task_token or time.time_ns()
     files = [*list((ROOT/'real_world_test_example').glob('*.py')),
         ROOT/'src/planner/exploration_manager/include/exploration_manager/frontier_recovery.h',
+        ROOT/'src/planner/exploration_manager/include/exploration_manager/frontier_progress.h',
+        ROOT/'src/planner/exploration_manager/include/exploration_manager/exploration_manager.h',
+        ROOT/'src/planner/exploration_manager/src/exploration_manager.cpp',
         ROOT/'src/planner/exploration_manager/config/tracer_mini.yaml',
         ROOT/'src/planner/exploration_manager/src/exploration_fsm.cpp',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/exploration_fsm.h',
@@ -445,6 +457,8 @@ def host_run(args):
         if ((args.async_mapping and 'map_ros/async_mapping' not in launch.read_text()) or
                 (args.horizontal_range_m and 'map_ros/horizontal_range_m' not in launch.read_text())):
             raise RuntimeError('Use the asynchronous RGB-D and horizontal range overlay before starting sensors')
+        if args.frontier_progress_s and 'navigation.frontier_progress_s' not in launch.read_text():
+            raise RuntimeError('Use the frontier progress overlay before starting sensors')
         if args.visited_radius_m and 'visited_radius_m' not in launch.read_text():
             raise RuntimeError('Use the visited-radius mapping overlay before starting sensors')
         if args.height_policy in ('binary20','observed20') and args.height_policy not in launch.read_text():
@@ -470,7 +484,7 @@ def host_run(args):
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
         map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
-        directional_replan=args.directional_replan,
+        directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s,
         async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
         horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
@@ -502,6 +516,7 @@ def host_run(args):
             *(['--recovery-seconds',str(args.recovery_seconds)] if args.async_mapping and args.visual_recovery else []),
             '--horizontal-range-m',str(args.horizontal_range_m),
             '--visited-radius-m',str(args.visited_radius_m),
+            '--frontier-progress-s',str(args.frontier_progress_s),
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--directional-replan'] if args.directional_replan else []),
@@ -577,7 +592,7 @@ def main(argv=None):
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
-            directional_replan=args.directional_replan,
+            directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
