@@ -206,7 +206,7 @@ def arguments(argv=None):
     p.add_argument('--defer-can-until-hold', action='store_true',
                    help='Wait for the task planner to accept observation zero before opening CAN')
     p.add_argument('--navigation-session', action='store_true',
-                   help='Explicit bounded whole-task profile: at most 64 actions, 6 m, 720 degrees, 840 s')
+                   help='Whole-task profile: at most 64 actions, 6 m and 840 s')
     p.add_argument('--motion-profile', choices=tuple(MOTION_TOLERANCES), default='strict')
     p.add_argument('--localization-source', choices=('lidar','rgbd'), default='lidar')
     p.add_argument('--task-token', type=int)
@@ -223,7 +223,10 @@ def arguments(argv=None):
     p.add_argument('--padding', type=float, default=.20)
     p.add_argument('--max-actions', type=int, default=1)
     p.add_argument('--max-forward-m', type=float, default=.25)
-    p.add_argument('--max-turn-deg', type=float, default=18.)
+    turn = p.add_mutually_exclusive_group()
+    turn.add_argument('--max-turn-deg', type=float, default=18.)
+    turn.add_argument('--no-turn-limit', dest='max_turn_deg', action='store_const', const=None,
+                      help='Record cumulative turns without a turn budget in pure RGB-D navigation')
     p.add_argument('--seconds', type=float, default=45.)
     args = p.parse_args(argv)
     args.continuous_padding = .02 if args.continuous and args.motion_profile == 'navigation' else .04
@@ -263,8 +266,13 @@ def arguments(argv=None):
     if args.visual_recovery and not (args.smooth_tracking and args.dynamic_obstacles and args.localization_source == 'rgbd'):
         p.error('Timed recovery requires smooth adaptive direct RGB-D')
     limits = (64, 6., 720., 840.) if args.navigation_session else (8, 1., 90., 50.)
+    if args.max_turn_deg is None:
+        if not (grid and args.continuous and args.navigation_session):
+            p.error('--no-turn-limit requires a continuous pure RGB-D navigation session')
+    elif not 0 <= args.max_turn_deg <= limits[2]:
+        p.error('Invalid cumulative turn limit')
     if not (1 <= args.max_actions <= limits[0] and 0 <= args.max_forward_m <= limits[1]
-            and 0 <= args.max_turn_deg <= limits[2] and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
+            and 1 <= args.seconds <= limits[3] and .08 <= args.padding <= .30
             and 0 <= args.initial_clearance_m <= .4):
         p.error('Finite action/session limits exceeded')
     return args
@@ -336,7 +344,8 @@ def main(argv=None):
             smooth_tracking=args.smooth_tracking, pose_source=args.localization_source,
             dynamic_obstacles=args.dynamic_obstacles,
             action_geometry='forward 0.25 m / left or right 18 deg', max_linear_m_s=.03,
-            max_angular_rad_s=.1, max_actions=args.max_actions, deadline_s=args.seconds,
+            max_angular_rad_s=.1, max_actions=args.max_actions, max_turn_deg=args.max_turn_deg,
+            deadline_s=args.seconds,
             requires_observed_floor=args.collision_source!='lidar-plane',
             collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m,
             scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,

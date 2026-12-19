@@ -20,7 +20,7 @@ from .environment_pose import odometry_age_ms
 from .laser_registration import POLICIES
 
 ROOT = Path(__file__).resolve().parents[1]
-LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=720.,
+LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=None,
               task_seconds=800, executor_seconds=840, sensor_seconds=900,
               max_linear_m_s=.03, max_angular_rad_s=.1)
 
@@ -68,6 +68,8 @@ def arguments(argv=None):
     p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
     p.add_argument('--measured-approach', action='store_true', help='Plan and verify a 50 cm front-to-object gap')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
+    p.add_argument('--legacy-turn-limit', action='store_true',
+                   help='Restore the historical cumulative 720 degree stop in pure RGB-D navigation')
     p.add_argument('--visual-recovery', action=argparse.BooleanOptionalAction, default=None,
                    help='Bounded zero-speed recovery for adaptive direct RGB-D navigation')
     p.add_argument('--robust-visual', action='store_true',
@@ -165,6 +167,9 @@ def arguments(argv=None):
     args.map_interval_ms = 100 if args.rgbd_only and args.visual_recovery else args.rgbd_interval_ms
     if (args.visual_recovery or args.robust_visual or args.rgbd_interval_ms != 100) and not direct:
         p.error('Timed visual recovery and RGB-D sampling require smooth adaptive direct RGB-D')
+    args.limits = LIMITS.copy()
+    if not args.rgbd_only or args.control_mode != 'continuous' or args.legacy_turn_limit:
+        args.limits['max_turn_deg'] = 720.
     return args
 
 
@@ -286,8 +291,10 @@ def ros_run(args):
             *(['--collision-source','rgbd-grid','--scan-profile','rgbd_grid'] if args.rgbd_only else
               ['--collision-source','lidar-plane','--scan-profile','front150','--laser-self-mask',args.laser_self_mask]),
             '--initial-clearance-m',.4,'--padding',.08,
-            '--max-actions',LIMITS['max_actions'],'--max-forward-m',LIMITS['max_forward_m'],
-            '--max-turn-deg',LIMITS['max_turn_deg'],'--seconds',LIMITS['executor_seconds']))
+            '--max-actions',args.limits['max_actions'],'--max-forward-m',args.limits['max_forward_m'],
+            *(['--no-turn-limit'] if args.limits['max_turn_deg'] is None else
+              ['--max-turn-deg',args.limits['max_turn_deg']]),
+            '--seconds',args.limits['executor_seconds']))
         marker = 'standby.json' if args.control_mode == 'continuous' else 'ready.json'
         wait_file(root/'executor'/marker, children, ['executor',*bridges], 10)
         if args.rgbd_only:
@@ -327,7 +334,7 @@ def ros_run(args):
             *(['--require-stable-approach'] if args.navigation_style == 'smooth' else []),
             '--target',args.target,'--detector-text',args.detector_text,'--category','potted plant',
             '--task-token',args.task_token,'--budget-ledger',args.budget_ledger,'--budget-cny',1,
-            '--task-timeout',LIMITS['task_seconds'],'--output',root/'objectnav'))
+            '--task-timeout',args.limits['task_seconds'],'--output',root/'objectnav'))
         while task.poll() is None:
             # The semantic node writes its result before broadcasting STOP;
             # executor shutdown may finish before that node exits DDS.
@@ -350,7 +357,7 @@ def ros_run(args):
         report = dict(error=error, seconds=time.monotonic()-started, children=children.exits,
             planner_reported_arrival=planner.get('planner_result')==4,
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
-            physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
+            physical_arrival_requires_observation=True, limits=args.limits, control_mode=args.control_mode,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
             directional_replan=args.directional_replan,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
@@ -447,7 +454,7 @@ def host_run(args):
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
         sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
-        limits=LIMITS, control_mode=args.control_mode, task_token=token, target=args.target,
+        limits=args.limits, control_mode=args.control_mode, task_token=token, target=args.target,
         rgbd_only=args.rgbd_only, scan_profile='rgbd_grid' if args.rgbd_only else 'front150',
         occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
         **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation),
@@ -474,6 +481,7 @@ def host_run(args):
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--directional-replan'] if args.directional_replan else []),
+            *(['--legacy-turn-limit'] if args.legacy_turn_limit else []),
             *(['--ground-free'] if args.ground_free else []),
             *(['--measured-approach'] if args.measured_approach else []),
             '--visual-recovery' if args.visual_recovery else '--no-visual-recovery',
@@ -538,7 +546,7 @@ def host_run(args):
 def main(argv=None):
     args = arguments(argv)
     if not args.execute:
-        print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=LIMITS,control_mode=args.control_mode,
+        print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=args.limits,control_mode=args.control_mode,
             navigation_style=args.navigation_style,
             **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation),
             workflow=('RGB-D occupancy, turn and replan, camera-only perception' if args.rgbd_only else

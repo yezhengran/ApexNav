@@ -60,7 +60,7 @@ def lookahead(points, xy, distance=.30, *, extend=False):
 
 class Follower:
     """50 Hz streaming controller, independent of semantic observation cadence."""
-    def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=4*math.pi,
+    def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=None,
                  alternative_turns=False, smooth_tracking=False, grid_only=False):
         self.grid_only=grid_only
         self.token, self.origin, self.previous_pose = token, deepcopy(pose), deepcopy(pose)
@@ -174,9 +174,11 @@ class Follower:
                 self.distance += delta['drive_axle_displacement_m']
                 self.turn += abs(delta['yaw_rad'])
             self.previous_pose = deepcopy(pose)
-        if (max(self.distance, self.command_distance) > self.distance_limit
-                or max(self.turn, self.command_turn) > self.turn_limit):
-            raise StopProbe('Continuous task travel budget exceeded')
+        if max(self.distance, self.command_distance) > self.distance_limit:
+            raise StopProbe('Continuous task travel budget exceeded (distance)')
+        # Always measure both angles, even when only distance and time bound the session.
+        if self.turn_limit is not None and max(self.turn, self.command_turn) > self.turn_limit:
+            raise StopProbe('Continuous task travel budget exceeded (turn)')
         if route is None:
             self.reset_turn()
             self.previous_command = (0., 0.)

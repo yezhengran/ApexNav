@@ -1,6 +1,7 @@
 """No devices. Verify the camera-only path separately from laser profiles."""
 import contextlib
 import io
+import math
 from pathlib import Path
 import tempfile
 import threading
@@ -194,6 +195,11 @@ class GridMode(unittest.TestCase):
                '--localization-source','rgbd','--initial-clearance-m','.4','--padding','.08',
                '--defer-can-until-hold','--dynamic-obstacles']
         self.assertEqual(arguments(flags).continuous_padding,.08)
+        self.assertIsNone(arguments(flags+['--no-turn-limit']).max_turn_deg)
+        for extra in (['--max-turn-deg','nan'],['--max-turn-deg','inf'],
+                      ['--max-turn-deg','0','--no-turn-limit']):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                arguments(flags+extra)
         for extra in (['--laser-self-mask','old'],['--padding','.02'],['--scan-profile','front150']):
             with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
                 arguments(flags+extra)
@@ -211,6 +217,54 @@ class GridMode(unittest.TestCase):
             self.assertEqual(probe.base_poses[0]['scan_profile'],'rgbd_grid')
             self.assertFalse((Path(tmp)/'laser-mount.json').exists())
             launch.assert_not_called()
+
+    def test_turn_totals_keep_accumulating_across_three_scans(self):
+        p=visual(100.,200.)
+        f=Follower(42,p,100.,grid_only=True,turn_limit=None)
+        yaw=0.
+        tick=0
+        for revision in range(3):
+            route=dict(token=42,id=revision+1,frame='world',mode=2,points=[],
+                       heading=0.,rotation=2*math.pi)
+            for _ in range(1400):
+                tick+=1
+                now=100.+tick*.05
+                stamp=200_000_000_000+tick*50_000_000
+                # Pivot about the drive axle, with the same 13 cm offset as the real mount.
+                p.update(sequence=tick+2,exposure_monotonic_s=now,collision_stamp_s=stamp/1e9,
+                         yaw_rad=yaw,xy_m=[.13*(1-math.cos(yaw)),-.13*math.sin(yaw)])
+                route['stamp_ns']=stamp
+                v,w=f.command(route,p,now,stamp,stamp)
+                self.assertEqual(v,0)
+                self.assertLessEqual(abs(w),100)
+                f.accept_command((v,w),now)
+                yaw+=w*.05/1000
+                if f.reached:break
+            self.assertTrue(f.reached)
+        self.assertGreater(math.degrees(min(f.turn,f.command_turn)),1070.)
+        self.assertLess(f.distance,.001)
+        route.update(mode=1,id=4,points=[p['xy_m'],[1.,0.]],rotation=0.)
+        self.assertGreater(f.command(route,p,now+.02,stamp,stamp)[0],0)
+
+    def test_run025_crossing_only_stops_in_legacy_mode_and_distance_still_stops(self):
+        p=visual(100.,200.)
+        route=dict(token=42,id=1,frame='world',mode=3,points=[],
+                   heading=1.,rotation=0.,stamp_ns=200020000000)
+        for measured,integrated in ((689.022,720.016),(721.,700.)):
+            for limit in (None,4*math.pi):
+                f=Follower(42,p,100.,grid_only=True,turn_limit=limit)
+                f.turn=math.radians(measured)
+                f.command_turn=math.radians(integrated)
+                if limit is not None:
+                    with self.assertRaisesRegex(StopProbe,'turn'):
+                        f.command(route,p,100.02,200020000000,200020000000)
+                    continue
+                self.assertGreater(f.command(route,p,100.02,200020000000,200020000000)[1],0)
+                for key in ('distance','command_distance'):
+                    setattr(f,key,6.001)
+                    with self.assertRaisesRegex(StopProbe,'distance'):
+                        f.command(route,p,100.04,200040000000,200040000000)
+                    setattr(f,key,0.)
 
     def test_fresh_grid_gates_commands_even_when_pose_is_fresh(self):
         p=visual(100.,200.)

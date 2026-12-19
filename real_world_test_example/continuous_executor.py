@@ -272,7 +272,8 @@ def run_stream(node, args, io, sensors, cancelled):
     heartbeat_sub = node.create_subscription(String, '/real_world/objectnav/heartbeat', heartbeat, 1)
     pub = node.create_publisher(ContinuousStatus, '/real_world/objectnav/continuous_status', 1)
     follower = Follower(args.task_token, sensors.pose(), time.monotonic(),
-        distance_limit=args.max_forward_m, turn_limit=math.radians(args.max_turn_deg),
+        distance_limit=args.max_forward_m,
+        turn_limit=None if args.max_turn_deg is None else math.radians(args.max_turn_deg),
         alternative_turns=args.motion_profile == 'navigation' and getattr(args,'collision_source',None)!='rgbd-grid',
         smooth_tracking=args.smooth_tracking, grid_only=getattr(args,'collision_source',None)=='rgbd-grid')
     watchdog = CommandWatchdog(io, early_brake=args.visual_recovery)
@@ -462,6 +463,7 @@ def run_stream(node, args, io, sensors, cancelled):
             distance_m=follower.distance, turn_deg=math.degrees(follower.turn), smooth_tracking=args.smooth_tracking,
             raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
             command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
+            max_turn_deg=args.max_turn_deg,
             settling_holds=settling.count if settling else 0,
             async_can_receive=reader is not None,
             can_polls=reader.polls if reader else 0,

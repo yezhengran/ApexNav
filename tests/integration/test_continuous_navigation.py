@@ -450,8 +450,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                     if recover:
                         script = GRID_CHILD if camera_only else RECOVERY_CHILD
                     if fault == 'async-can-delay':
-                        script = script.replace("'--continuous',",
-                            "'--continuous','--async-can-receive','--measured-unknown','--recovery-seconds','12',")
+                        script = script.replace("'--max-turn-deg','360',","'--no-turn-limit',").replace(
+                            "'--continuous',","'--continuous','--async-can-receive','--measured-unknown','--recovery-seconds','12',")
                     if fault in ('control-delay','async-can-delay'):
                         script = script.replace("'visual-delay','no-replan'", "'visual-delay','no-replan','control-delay','async-can-delay'").replace(
                             "if io.x>.006 and not hasattr(self,'freeze'):", "if False:").replace(
@@ -540,6 +540,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 self.assertEqual(m['early_brakes'], 1, m['slow_ticks'])
                                 if fault=='async-can-delay':
                                     self.assertTrue(m['async_can_receive'])
+                                    self.assertIsNone(m['max_turn_deg'])
+                                    self.assertIsNone(report['limits']['max_turn_deg'])
                                     self.assertIsNone(m['can_reader_error'])
                                     self.assertGreater(held[-1]['stamp_ns']-held[0]['stamp_ns'],6_000_000_000)
                                     self.assertTrue(all(t['controller_cpu_s']>=0 for t in m['slow_ticks']))

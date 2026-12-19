@@ -21,6 +21,7 @@ class NavigationSessionTests(unittest.TestCase):
         launch.assert_not_called()
         preview=json.loads(out.getvalue())
         self.assertEqual(preview['limits'],session.LIMITS)
+        self.assertIsNone(preview['limits']['max_turn_deg'])
         for flag in flags:
             key=flag[2:].replace('-','_')
             self.assertFalse(getattr(session.arguments(['--no-rgbd-only']),key))
@@ -62,7 +63,7 @@ class NavigationSessionTests(unittest.TestCase):
         report=json.loads(out.getvalue())
         self.assertEqual(report['registration_profile'],'front150_relaxed')
         self.assertEqual(report['motion_profile'],'strict')
-        self.assertEqual(report['limits'],session.LIMITS)
+        self.assertEqual(report['limits'],dict(session.LIMITS,max_turn_deg=720.))
         self.assertEqual(arguments(['--motion-profile','navigation']).motion_profile,'navigation')
         with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
             arguments(['--motion-profile','navigation','--collision-source','rgbd-lidar'])
@@ -83,6 +84,32 @@ class NavigationSessionTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 arguments(['--navigation-session',key,value])
         self.assertEqual(arguments([]).max_actions,1)
+
+    def test_turn_budget_matches_actual_executor_command_and_ros_record(self):
+        for options,limit in (([],None),(['--legacy-turn-limit'],720.)):
+            with self.subTest(options=options),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                frames=root/'sensors/frames'
+                frames.mkdir(parents=True)
+                np.savez(frames/'0000.npz',intrinsic=np.eye(3))
+                profile=session.arguments(['--output',tmp,'--rgbd-only','--task-token','42',*options])
+                with (patch.object(session.Children,'launch') as launch,
+                      patch.object(session,'wait_file',side_effect=RuntimeError('offline stop')),
+                      redirect_stdout(io.StringIO())):
+                    self.assertEqual(session.ros_run(profile),1)
+                cmd=next(c.args[1] for c in launch.call_args_list if c.args[0]=='executor')
+                executor=arguments(cmd[3:])
+                self.assertEqual(executor.max_turn_deg,limit)
+                self.assertEqual((executor.seconds,executor.max_forward_m),(840.,6.))
+                report=json.loads((root/'ros/summary.json').read_text())
+                self.assertEqual(report['limits']['max_turn_deg'],limit)
+        self.assertIsNone(session.arguments(['--rgbd-only']).limits['max_turn_deg'])
+        for flags in (['--control-mode','discrete'],['--no-rgbd-only']):
+            self.assertEqual(session.arguments(flags).limits['max_turn_deg'],720.)
+        for flags in ([],['--navigation-session'],['--navigation-session','--continuous']):
+            with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                arguments(flags+['--no-turn-limit'])
+        self.assertEqual(arguments([]).max_turn_deg,18.)
 
     def test_no_implicit_capture_or_motion_consent(self):
         for args in [['--execute'],['--ros-child']]:
