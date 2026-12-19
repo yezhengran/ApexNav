@@ -34,7 +34,12 @@ bool SDFMap2D::observedLow(int adr) const
 bool SDFMap2D::softInflation() const { return map_ros_->soft_inflation_; }
 bool SDFMap2D::streamsOccupancy() const { return map_ros_->streamsOccupancy(); }
 bool SDFMap2D::usesLaserOccupancy() const { return map_ros_->usesLaserOccupancy(); }
-bool SDFMap2D::observationReady() const { return map_ros_->observationReady(); }
+bool SDFMap2D::observationReady()
+{
+  // Entry barrier on the planner's mutually exclusive callback group.
+  map_ros_->consumeSnapshot();
+  return map_ros_->observationReady();
+}
 
 void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
 {
@@ -169,6 +174,7 @@ void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
   md_->virtual_ground_buffer_ = vector<char>(mp_->buffer_size_, 0);
 
   // Initialize tracking variables for map updates
+  md_->local_bound_min_ = md_->local_bound_max_ = Eigen::Vector2i::Zero();
   md_->raycast_num_ = 0;
   md_->local_update_min_ = md_->local_update_max_ = Eigen::Vector2i(0, 0);
   md_->local_update_mind_ = md_->local_update_maxd_ = Eigen::Vector2d(0, 0);
@@ -184,6 +190,22 @@ void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
 
   caster_.reset(new RayCaster2D);
   caster_->setParams(mp_->resolution_, mp_->map_origin_);
+
+  if (map_ros_->async_mapping_) {
+    // Initialise the isolated map before the ROS executor starts spinning.
+    // No second semantic map or duplicate occupancy publishers are created.
+    map_ros_->mapping_worker_ = std::make_unique<SDFMap2D>();
+    auto& live = *map_ros_->mapping_worker_;
+    live.mp_ = std::make_unique<MapParam2D>(*mp_);
+    live.md_ = std::make_unique<MapData2D>(*md_);
+    live.caster_ = std::make_unique<RayCaster2D>();
+    live.caster_->setParams(mp_->resolution_, mp_->map_origin_);
+    live.map_ros_ = std::make_unique<MapROS>();
+    live.map_ros_->snapshot_target_ = map_ros_.get();
+    live.map_ros_->setMap(&live);
+    live.map_ros_->setNode(node);
+    live.map_ros_->init();
+  }
 }
 
 void SDFMap2D::setCacheOccupancy(const int& adr, const int& occ)

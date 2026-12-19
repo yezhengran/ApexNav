@@ -42,8 +42,9 @@ void MapROS::setNode(rclcpp::Node::SharedPtr node)
 
 void MapROS::init()
 {
-  association_pub_ = node_->create_publisher<plan_env::msg::DetectionAssociation>(
-      "/detector/associations", 10);
+  if (!snapshot_target_)
+    association_pub_ = node_->create_publisher<plan_env::msg::DetectionAssociation>(
+        "/detector/associations", 10);
   // Load camera intrinsic parameters from ROS2 parameter server
   if (!node_->has_parameter("map_ros/fx")) {
     node_->declare_parameter("map_ros/fx", -1.0);
@@ -129,6 +130,18 @@ void MapROS::init()
   if (height20_ && (!dynamic_depth_ || !ground_free_ || filter_max_height_<=.20))
     throw std::invalid_argument("Height classification requires physical RGB-D ground processing");
   if (height20_) filter_min_height_=.20;
+  if (!node_->has_parameter("map_ros/async_mapping"))
+    node_->declare_parameter("map_ros/async_mapping", false);
+  if (!node_->has_parameter("map_ros/horizontal_range_m"))
+    node_->declare_parameter("map_ros/horizontal_range_m", 0.);
+  async_mapping_=node_->get_parameter("map_ros/async_mapping").as_bool();
+  horizontal_range_m_=node_->get_parameter("map_ros/horizontal_range_m").as_double();
+  if (!std::isfinite(horizontal_range_m_) || (horizontal_range_m_!=0. &&
+      (!observed20_ || horizontal_range_m_<1. || horizontal_range_m_>depth_filter_maxdist_)))
+    throw std::invalid_argument("Horizontal range requires observed20 and a valid metric distance");
+  if (async_mapping_ && (!observed20_ || !node_->has_parameter("navigation.turn_replan") ||
+                         !node_->get_parameter("navigation.turn_replan").as_bool()))
+    throw std::invalid_argument("Asynchronous mapping requires the physical observed20 grid profile");
   if (!node_->has_parameter("navigation.soft_inflation"))
     node_->declare_parameter("navigation.soft_inflation", false);
   soft_inflation_=node_->get_parameter("navigation.soft_inflation").as_bool();
@@ -147,7 +160,9 @@ void MapROS::init()
     throw std::invalid_argument("Invalid RGB-D projection parameters");
   if (!node_->has_parameter("map_ros/publish_occupancy_grid"))
     node_->declare_parameter("map_ros/publish_occupancy_grid", false);
-  if (streamsOccupancy() && node_->get_parameter("map_ros/publish_occupancy_grid").as_bool()) {
+  if (async_mapping_ && !node_->get_parameter("map_ros/publish_occupancy_grid").as_bool())
+    throw std::invalid_argument("Asynchronous mapping requires occupancy and clearance publishers");
+  if (!snapshot_target_ && streamsOccupancy() && node_->get_parameter("map_ros/publish_occupancy_grid").as_bool()) {
     // Optional, read-only export. Baseline simulation and mapping updates are unchanged.
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     grid_pub_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>(
@@ -159,8 +174,9 @@ void MapROS::init()
           "/grid_map/rgbd_clearance",qos);
     const bool live_grid = rgbd_occupancy_ && node_->has_parameter("navigation.turn_replan") &&
         node_->get_parameter("navigation.turn_replan").as_bool();
-    grid_timer_ = node_->create_wall_timer(live_grid ? 50ms : 1000ms,
-        std::bind(&MapROS::publishOccupancyGrids, this));
+    if (!async_mapping_)
+      grid_timer_ = node_->create_wall_timer(live_grid ? 50ms : 1000ms,
+          std::bind(&MapROS::publishOccupancyGrids, this));
   }
   if (laser_occupancy_) {
     laser_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::LaserScan>>(
@@ -206,6 +222,17 @@ void MapROS::init()
   local_updated_ = false;
   esdf_need_update_ = false;
 
+  if (snapshot_target_) {
+    grid_pub_ = snapshot_target_->grid_pub_;
+    inflated_grid_pub_ = snapshot_target_->inflated_grid_pub_;
+    clearance_pub_ = snapshot_target_->clearance_pub_;
+    depth_cloud_pub_ = snapshot_target_->depth_cloud_pub_;
+    filtered_depth_cloud_pub_ = snapshot_target_->filtered_depth_cloud_pub_;
+    mapping_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    subscribeRgbd();
+    return;
+  }
+
   // Setup periodic timers for map updates and visualization
   esdf_timer_ = node_->create_wall_timer(100ms, std::bind(&MapROS::updateESDFCallback, this));
   vis_timer_ = node_->create_wall_timer(250ms, std::bind(&MapROS::visCallback, this));
@@ -244,14 +271,7 @@ void MapROS::init()
   if (rgbd_occupancy_) {
     if (!step_sync)
       throw std::invalid_argument("RGB-D streaming needs the physical observation service");
-    depth_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>(
-        node_, "/map_ros/depth", rmw_qos_profile_default);
-    pose_sub_ = std::make_shared<message_filters::Subscriber<nav_msgs::msg::Odometry>>(
-        node_, "/map_ros/pose", rmw_qos_profile_default);
-    sync_rgbd_pose_ = std::make_shared<message_filters::Synchronizer<SyncPolicyRgbdPose>>(
-        SyncPolicyRgbdPose(5), *depth_sub_, *pose_sub_);
-    sync_rgbd_pose_->registerCallback(std::bind(&MapROS::rgbdPoseCallback, this,
-        std::placeholders::_1, std::placeholders::_2));
+    if (!async_mapping_) subscribeRgbd();
   }
   if (!step_sync) {
     detected_object_cloud_sub_ = node_->create_subscription<plan_env::msg::MultipleMasksWithConfidence>(
@@ -278,6 +298,63 @@ void MapROS::init()
   continue_over_depth_count_ = -1;
   itm_score_ = -1.0;
   map_start_time_ = node_->get_clock()->now();
+}
+
+void MapROS::subscribeRgbd()
+{
+  rclcpp::SubscriptionOptions options;
+  options.callback_group = mapping_group_;
+  auto qos = rmw_qos_profile_default;
+  if (async_mapping_) qos.depth = 3;
+  depth_sub_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>(
+      node_, "/map_ros/depth", qos, options);
+  pose_sub_ = std::make_shared<message_filters::Subscriber<nav_msgs::msg::Odometry>>(
+      node_, "/map_ros/pose", qos, options);
+  sync_rgbd_pose_ = std::make_shared<message_filters::Synchronizer<SyncPolicyRgbdPose>>(
+      SyncPolicyRgbdPose(5), *depth_sub_, *pose_sub_);
+  sync_rgbd_pose_->registerCallback(std::bind(&MapROS::rgbdPoseCallback, this,
+      std::placeholders::_1, std::placeholders::_2));
+}
+
+void MapROS::queueSnapshot(int64_t stamp)
+{
+  // Never hold the inbox lock while copying, planning or publishing. Depth
+  // frames can replace the pending map, but not the map used by a running plan.
+  Snapshot snapshot{std::make_unique<MapData2D>(*map_->md_), ground_.uncertain, stamp};
+  auto& target = *snapshot_target_;
+  std::lock_guard<std::mutex> lock(target.inbox_mutex_);
+  if (target.pending_.grid) {
+    auto& prev=*target.pending_.grid;
+    auto& next=*snapshot.grid;
+    next.local_update_mind_=prev.local_update_mind_.cwiseMin(next.local_update_mind_);
+    next.local_update_maxd_=prev.local_update_maxd_.cwiseMax(next.local_update_maxd_);
+  }
+  std::swap(target.pending_,snapshot);
+  target.pending_free_.merge(rgbd_free_grids_);
+  while (target.pending_free_.size()>320) target.pending_free_.erase(target.pending_free_.begin());
+}
+
+void MapROS::consumeSnapshot()
+{
+  if (!mapping_worker_) return;
+  Snapshot next;
+  {
+    std::lock_guard<std::mutex> lock(inbox_mutex_);
+    if (!pending_.grid) return;
+    std::swap(next,pending_);
+    rgbd_free_grids_.merge(pending_free_);
+  }
+  while (rgbd_free_grids_.size()>320) rgbd_free_grids_.erase(rgbd_free_grids_.begin());
+  map_->md_.swap(next.grid);
+  ground_.uncertain.swap(next.uncertainty);
+  last_map_stamp_ns_=next.stamp;
+}
+
+bool MapROS::withinRange(double x, double y) const
+{
+  if (horizontal_range_m_==0.) return true;
+  const double dx=x-camera_pos_.x(), dy=y-camera_pos_.y();
+  return dx*dx+dy*dy<=horizontal_range_m_*horizontal_range_m_+1e-12;
 }
 
 void MapROS::visCallback()
@@ -424,6 +501,7 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
     PointCloud3D::Ptr tmp_object_cloud(new PointCloud3D());
     PointCloud3D::Ptr over_depth_object_cloud(new PointCloud3D());
     for (auto object_pt : single_object_cloud->points) {
+      if (!withinRange(object_pt.x,object_pt.y)) continue;
       Eigen::Vector3d object_pt3d = Eigen::Vector3d(object_pt.x, object_pt.y, object_pt.z);
       if ((object_pt3d - camera_pos_).norm() > depth_filter_maxdist_ - 0.10) {
         // Store over-depth points for target objects (label == 0) for tracking consistency
@@ -499,6 +577,11 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
           msg->header.frame_id=="world") {
         PointCloud3D samples;
         pcl::fromROSMsg(msg->point_clouds[i], samples);
+        if (horizontal_range_m_>0.) {
+          auto& pts=samples.points;
+          pts.erase(std::remove_if(pts.begin(),pts.end(),
+              [this](const Point3D& p){return !withinRange(p.x,p.y);}),pts.end());
+        }
         targets_[source_cluster_ids[i]].observe(samples.points,
             rclcpp::Time(msg->header.stamp).nanoseconds());
       }
@@ -641,6 +724,11 @@ void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img
   }
   updateESDFCallback();
   last_map_stamp_ns_ = stamp;
+  if (snapshot_target_) {
+    // The live collision map must not wait for the next planning tick.
+    publishOccupancyGrids();
+    queueSnapshot(stamp);
+  }
 }
 
 bool MapROS::projectDepth(
@@ -760,6 +848,8 @@ void MapROS::processDepthImage()
 
       // Transform to world coordinates
       pt_world = camera_r * pt_cur + camera_pos_;
+      // Do not clamp far pixels to the cutoff: that would create a fake wall.
+      if (!withinRange(pt_world.x(),pt_world.y())) continue;
       auto& pt = depth_cloud_->points[proj_points_cnt_++];
       pt.x = pt_world[0];
       pt.y = pt_world[1];
@@ -829,6 +919,7 @@ void MapROS::updateDepthEvidence(const PointCloud3D& surfaces, int64_t stamp)
   const Eigen::Matrix3d inverse = camera_q_.toRotationMatrix().transpose();
   const double scale = (depth_filter_maxdist_-depth_filter_mindist_) / k_depth_scaling_factor_;
   auto beyond = [&](const Eigen::Vector3d& hit) {
+    if (!withinRange(hit.x(),hit.y())) return false;
     const Eigen::Vector3d q = inverse * (hit - camera_pos_);
     if (q.z() < .15 || q.z() > 2.6) return false;
     const int x = std::lround(fx_*q.x()/q.z()+cx_);

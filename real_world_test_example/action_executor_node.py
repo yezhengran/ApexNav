@@ -201,6 +201,7 @@ def arguments(argv=None):
     p.add_argument('--smooth-tracking', action='store_true')
     p.add_argument('--dynamic-obstacles', action='store_true')
     p.add_argument('--visual-recovery', action='store_true')
+    p.add_argument('--recovery-seconds', type=int, choices=(3,6), default=3)
     p.add_argument('--defer-can-until-hold', action='store_true',
                    help='Wait for the task planner to accept observation zero before opening CAN')
     p.add_argument('--navigation-session', action='store_true',
@@ -234,6 +235,8 @@ def arguments(argv=None):
                         or (args.collision_source == 'rgbd-lidar' and args.calibration is None)):
         p.error('--execute needs token, sensor directory, new output and camera calibration for RGB-D collision')
     grid=args.collision_source=='rgbd-grid'
+    if args.recovery_seconds==6 and not (grid and args.visual_recovery and args.measured_unknown):
+        p.error('Extended recovery requires camera-only clearance and visual recovery')
     if args.measured_unknown and not grid:
         p.error('Measured unknown cells require the camera-only collision grid')
     if grid or args.scan_profile=='rgbd_grid':

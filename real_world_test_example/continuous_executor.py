@@ -11,7 +11,9 @@ from .environment_pose import ADAPTIVE_VISUAL_AGE_MS, relative_motion
 
 class VisualRecovery:
     """Stop on stale visual odometry. Resume only after a planner hold and a new revision."""
-    def __init__(self):
+    def __init__(self, seconds=3):
+        if seconds not in (3,6): raise ValueError('Invalid visual recovery budget')
+        self.seconds = seconds
         self.started = self.ready_route = None
         self.poses = 0
         self.sequence = -1
@@ -65,7 +67,7 @@ class VisualRecovery:
             if not expired and not stale_route:
                 return False
             self.interrupt(now, pose)
-        if now-self.started >= 3.:
+        if now-self.started >= self.seconds:
             raise StopProbe('Visual recovery timed out waiting for a fresh route')
         if self.grid_after is not None and pose.get('collision_stamp_s',0.)<=self.grid_after:
             waiting = True
@@ -126,7 +128,8 @@ def quiet_interval(feedback, anchor, pose, since):
 
 class SettlingHold:
     """Latch zero after a failed pause check, even if a new path arrives."""
-    def __init__(self):
+    def __init__(self, seconds=2):
+        self.seconds = seconds
         self.started = None
         self.anchor = None
         self.count = 0
@@ -139,7 +142,7 @@ class SettlingHold:
                 return False
             self.started = now
             self.count += 1
-        if now-self.started >= 2.:
+        if now-self.started >= self.seconds:
             raise StopProbe('Chassis did not settle within the zero-only hold')
         # Latch immediately, even on sensor backlog. Do not restart the
         # deadline when the first usable camera/laser pair eventually arrives.
@@ -202,8 +205,8 @@ def run_stream(node, args, io, sensors, cancelled):
     last_block_reason = None
     pose_wait = PoseBacklogWait()
     receiver_wait_ticks = 0
-    recovery = VisualRecovery() if args.visual_recovery else None
-    settling = (SettlingHold() if args.localization_source == 'rgbd' and args.smooth_tracking
+    recovery = VisualRecovery(args.recovery_seconds) if args.visual_recovery else None
+    settling = (SettlingHold(3 if args.recovery_seconds==6 else 2) if args.localization_source == 'rgbd' and args.smooth_tracking
                 and args.dynamic_obstacles else None)
     slow_ticks = []
     try:
@@ -362,6 +365,8 @@ def run_stream(node, args, io, sensors, cancelled):
             raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
             command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
             settling_holds=settling.count if settling else 0,
+            recovery_seconds=recovery.seconds if recovery else 0,
+            settle_seconds=settling.seconds if settling else 0,
             visual_holds=recovery.count if recovery else 0,
             visual_resumes=recovery.completed if recovery else 0,
             grid_holds=recovery.grid_count if recovery else 0,

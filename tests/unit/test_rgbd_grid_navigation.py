@@ -39,6 +39,19 @@ class GridMode(unittest.TestCase):
         with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
             session.arguments(['--no-rgbd-only','--height-policy','floor20'])
 
+    def test_async_camera_defaults_and_legacy_replay(self):
+        new=session.arguments(['--rgbd-only'])
+        self.assertEqual((new.async_mapping,new.horizontal_range_m,new.recovery_seconds),(True,3.,6))
+        for flags in (['--rgbd-only','--height-policy','floor20'],
+                      ['--rgbd-only','--no-async-mapping','--horizontal-range-m','0'],
+                      ['--no-rgbd-only']):
+            prev=session.arguments(flags)
+            self.assertEqual((prev.async_mapping,prev.horizontal_range_m,prev.recovery_seconds),(False,0.,3))
+        for flags in (['--no-rgbd-only','--async-mapping'],['--height-policy','legacy','--horizontal-range-m','2'],
+                      ['--horizontal-range-m','nan'],['--horizontal-range-m','-1'],['--horizontal-range-m','5']):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(flags)
+
     def test_inflation_preference_only_for_height_filtered_camera_sessions(self):
         self.assertTrue(session.arguments(['--rgbd-only']).soft_inflation)
         for flags in (['--rgbd-only','--no-soft-inflation'],['--rgbd-only','--height-policy','legacy'],
@@ -228,6 +241,25 @@ class GridMode(unittest.TestCase):
         for bad in (-1.,0.,100.5,float('inf'),float('nan')):
             with self.assertRaises(StopProbe) as fault:validate_grid_time(p,bad,100.4)
             self.assertNotIsInstance(fault.exception,PoseTimingError)
+
+    def test_extended_recovery_waits_for_new_plan_and_bounds_repeated_delay(self):
+        r=VisualRecovery(6)
+        p=dict(visual(10.,100.),visual_recovery=True)
+        r.grid_timeout(10.,p,GridTimingError(p,99.,100.),'follower')
+        hold=dict(mode=0,reason='visual_recovery',id=12)
+        feedback=Mock(last_motion_stamp=None,latest={0x221:(None,14.)})
+        for i in range(3):
+            t=14.+i*.1
+            p.update(sequence=5+i,exposure_monotonic_s=t,collision_stamp_s=t+90.)
+            self.assertTrue(r.hold(t,p,hold,False))
+        self.assertEqual(r.status(hold,True,feedback,p),'visual_ready')
+        path=dict(mode=1,reason='navigation',id=13)
+        self.assertTrue(r.hold(14.22,p,path,False))
+        self.assertFalse(r.hold(14.24,p,path,False))
+        self.assertEqual(r.grid_completed,1)
+        r.grid_timeout(15.,p,GridTimingError(p,104.,105.),'follower')
+        r.grid_timeout(20.,p,GridTimingError(p,109.,110.),'follower')
+        with self.assertRaisesRegex(StopProbe,'timed out'):r.hold(21.,p,hold,True)
 
     def test_recovery_deadline_not_extended_by_repeated_expiry(self):
         r=VisualRecovery()

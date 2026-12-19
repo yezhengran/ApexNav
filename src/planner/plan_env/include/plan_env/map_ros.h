@@ -3,6 +3,7 @@
 
 // ROS2 core and message handling
 #include <map>
+#include <mutex>
 #include <unordered_set>
 #include <plan_env/physical_evidence.h>
 #include <rclcpp/rclcpp.hpp>
@@ -74,6 +75,10 @@ public:
   bool observationReady() const;
 
 private:
+  void subscribeRgbd();
+  void queueSnapshot(int64_t stamp);
+  void consumeSnapshot();
+  bool withinRange(double x, double y) const;
   void rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img,
       const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
   bool projectDepth(const sensor_msgs::msg::Image::ConstSharedPtr& img,
@@ -214,6 +219,22 @@ private:
   bool ground_free_ = false, measured_approach_ = false;
   bool height20_ = false, observed20_ = false;
   bool soft_inflation_ = false;
+  double horizontal_range_m_ = 0.;
+  bool async_mapping_ = false;
+
+  // The worker is the only writer of the live grid. The planner owns a
+  // separate SDF, camera state, object map and semantic evidence.
+  MapROS* snapshot_target_ = nullptr;
+  rclcpp::CallbackGroup::SharedPtr mapping_group_;
+  struct Snapshot {
+    std::unique_ptr<MapData2D> grid;
+    std::vector<unsigned char> uncertainty;
+    int64_t stamp = 0;
+  };
+  std::mutex inbox_mutex_;
+  Snapshot pending_;
+  std::map<int64_t, std::vector<Eigen::Vector2i>> pending_free_;
+  std::unique_ptr<SDFMap2D> mapping_worker_;
   GroundSupport ground_;
   std::map<int, MeasuredTarget> targets_;
   friend SDFMap2D;

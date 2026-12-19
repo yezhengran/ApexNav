@@ -31,6 +31,8 @@ def arguments(argv=None):
     p.add_argument('--require-stable-approach', action='store_true',
                    help='Verify the requested physical planner profile before the initial observation')
     p.add_argument('--require-dynamic-depth', action='store_true')
+    p.add_argument('--require-async-mapping', action='store_true')
+    p.add_argument('--require-horizontal-range-m', type=float)
     p.add_argument('--require-height-policy', choices=('observed20','floor20'))
     p.add_argument('--require-ground-free', action='store_true')
     p.add_argument('--require-measured-approach', action='store_true')
@@ -321,6 +323,8 @@ def run(args):
             if args.require_stable_approach: names.append('navigation.stabilize_approach')
             if args.require_dynamic_depth: names.append('map_ros/dynamic_depth')
             visual = args.require_dynamic_depth and self.localization.get('source') == 'rgbd'
+            if args.require_async_mapping: names.append('map_ros/async_mapping')
+            if args.require_horizontal_range_m is not None: names.append('map_ros/horizontal_range_m')
             if args.require_height_policy: names.append('map_ros/height_policy')
             if args.require_ground_free: names.append('map_ros/ground_free')
             if args.require_measured_approach: names.append('navigation.measured_approach')
@@ -336,12 +340,15 @@ def run(args):
             if args.continuous and not values[10].bool_value: raise RuntimeError('Continuous planner required')
             if args.require_stable_approach and not values[names.index('navigation.stabilize_approach')].bool_value:
                 raise RuntimeError('Stable approach unavailable: check the physical planner overlay and launch settings')
+            if (args.require_horizontal_range_m is not None and
+                    values[names.index('map_ros/horizontal_range_m')].double_value != args.require_horizontal_range_m):
+                raise RuntimeError('Planner horizontal range does not match the session')
             if (args.require_height_policy and
                     values[names.index('map_ros/height_policy')].string_value!=args.require_height_policy):
                 raise RuntimeError('Physical RGB-D height policy does not match the session')
             if args.require_dynamic_depth and not values[names.index('map_ros/dynamic_depth')].bool_value:
                 raise RuntimeError('Dynamic depth clearing unavailable: check the physical planner overlay')
-            for name in ('map_ros/ground_free', 'navigation.measured_approach',
+            for name in ('map_ros/async_mapping','map_ros/ground_free', 'navigation.measured_approach',
                          'navigation.turn_replan', 'navigation.soft_inflation'):
                 if name in names and not (visual and args.continuous and values[names.index(name)].bool_value):
                     raise RuntimeError('Missing physical RGB-D planner option '+name)
@@ -406,7 +413,7 @@ def run(args):
 
             retries = apply_observation(ApplyObservation.Request(observation=packet), send,
                 wait_for_map if args.continuous and args.require_dynamic_depth else None,
-                recovery_seconds=4. if args.visual_recovery else 1.)
+                recovery_seconds=(7. if args.require_async_mapping else 4.) if args.visual_recovery else 1.)
             self.wait(lambda: view.last_association == step)
             (args.output/f'observation-{step:06d}.json').write_text(json.dumps(dict(
                 task_token=token, observation_id=step, capture_stamp=frame.stamp,

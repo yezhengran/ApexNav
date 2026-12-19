@@ -53,6 +53,10 @@ def arguments(argv=None):
     p.add_argument('--execute', action='store_true')
     p.add_argument('--rgbd-only', action=argparse.BooleanOptionalAction, default=None,
                    help='Use live RGB-D occupancy for planning and clearance, without opening the laser')
+    p.add_argument('--async-mapping', action=argparse.BooleanOptionalAction, default=None,
+                   help='Integrate RGB-D independently and plan on complete snapshots')
+    p.add_argument('--horizontal-range-m', type=float,
+                   help='Horizontal camera range for new occupancy and object evidence (default 3 m, 0 disables)')
     p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
                    help='Prefer routes outside inflation while keeping raw RGB-D footprint checks')
     p.add_argument('--height-policy', choices=('observed20','floor20','legacy'),
@@ -116,6 +120,13 @@ def arguments(argv=None):
         args.height_policy='observed20' if args.rgbd_only else 'legacy'
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
+    observed = args.rgbd_only and args.height_policy=='observed20'
+    if args.async_mapping is None: args.async_mapping=observed
+    if args.horizontal_range_m is None: args.horizontal_range_m=3. if observed else 0.
+    if (args.async_mapping or args.horizontal_range_m!=0.) and not observed:
+        p.error('Asynchronous mapping and horizontal range need the pure observed20 RGB-D profile')
+    if args.horizontal_range_m!=0. and not 1. <= args.horizontal_range_m <= 4.99:
+        p.error('Horizontal range must be zero or 1–4.99 metres')
     if args.soft_inflation is None:
         args.soft_inflation=args.rgbd_only and args.height_policy!='legacy'
     if args.soft_inflation and (not args.rgbd_only or args.height_policy=='legacy'):
@@ -135,6 +146,7 @@ def arguments(argv=None):
         p.error('Floor mapping and measured approach require smooth adaptive direct RGB-D')
     if args.visual_recovery is None:
         args.visual_recovery = direct
+    args.recovery_seconds = (6 if args.async_mapping else 3) if args.visual_recovery else 0
     if args.rgbd_interval_ms is None:
         args.rgbd_interval_ms = 200 if direct else 100
     # Leave time for pose pairing, grid publication and transport inside the
@@ -256,6 +268,7 @@ def ros_run(args):
             *(['--continuous','--defer-can-until-hold'] if args.control_mode == 'continuous' else []),
             *(['--smooth-tracking'] if args.navigation_style == 'smooth' else []),
             '--motion-profile',args.tolerance_profile,
+            *(['--recovery-seconds',args.recovery_seconds] if args.visual_recovery else []),
             *(['--measured-unknown'] if args.height_policy!='legacy' else []),
             '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
             *(['--collision-source','rgbd-grid','--scan-profile','rgbd_grid'] if args.rgbd_only else
@@ -272,6 +285,8 @@ def ros_run(args):
             mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
             inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+            *(['async_mapping:=true'] if args.async_mapping else []),
+            *([f'horizontal_range_m:={args.horizontal_range_m}'] if args.horizontal_range_m else []),
             *(['height_policy:='+args.height_policy] if args.height_policy!='legacy' else []),
             *(['visual_recovery:=true'] if args.visual_recovery else []),
             *(['dynamic_depth:=true'] if depth_clearing else []),
@@ -286,6 +301,8 @@ def ros_run(args):
         task = children.launch('objectnav', module('objectnav_node','--run','--navigate',
             *recovery,
             *(['--require-dynamic-depth'] if depth_clearing else []),
+            *(['--require-async-mapping'] if args.async_mapping else []),
+            *(['--require-horizontal-range-m',args.horizontal_range_m] if args.horizontal_range_m else []),
             *(['--require-height-policy',args.height_policy] if args.height_policy!='legacy' else []),
             *(['--require-ground-free'] if args.ground_free else []),
             *(['--require-measured-approach'] if args.measured_approach else []),
@@ -320,6 +337,7 @@ def ros_run(args):
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=LIMITS, control_mode=args.control_mode,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+            async_mapping=args.async_mapping, horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
             rgbd_only=args.rgbd_only, collision_source='rgbd-grid' if args.rgbd_only else 'lidar-plane',
             navigation_style=args.navigation_style, localization_source=args.localization_source,
             scene_policy=args.scene_policy, planning_inflation_m=inflation, odom_max_age_ms=args.odom_max_age_ms,
@@ -379,6 +397,9 @@ def host_run(args):
             raise RuntimeError('Use the visual odometry 400 ms overlay before starting sensors')
         if args.visual_recovery and 'navigation.visual_recovery' not in launch.read_text():
             raise RuntimeError('Use the visual recovery overlay before starting sensors')
+        if ((args.async_mapping and 'map_ros/async_mapping' not in launch.read_text()) or
+                (args.horizontal_range_m and 'map_ros/horizontal_range_m' not in launch.read_text())):
+            raise RuntimeError('Use the asynchronous RGB-D and horizontal range overlay before starting sensors')
         if args.height_policy=='observed20' and 'observed20' not in launch.read_text():
             raise RuntimeError('Use the observed20 mapping overlay before starting sensors')
         if args.soft_inflation:
@@ -401,6 +422,7 @@ def host_run(args):
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
         map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+        async_mapping=args.async_mapping, horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
         ground_free=args.ground_free, measured_approach=args.measured_approach,
         visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
         navigation_style=args.navigation_style, localization_source=args.localization_source,
@@ -425,6 +447,8 @@ def host_run(args):
                 raise RuntimeError('Visual odometry or collision scan not ready')
         child_args = ['--execute','--ros-child','--cloud-review','--task-token',str(token),
             '--height-policy',args.height_policy,
+            '--async-mapping' if args.async_mapping else '--no-async-mapping',
+            '--horizontal-range-m',str(args.horizontal_range_m),
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--ground-free'] if args.ground_free else []),
@@ -498,6 +522,7 @@ def main(argv=None):
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+            async_mapping=args.async_mapping, horizontal_range_m=args.horizontal_range_m, recovery_seconds=args.recovery_seconds,
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             odom_max_age_ms=args.odom_max_age_ms,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,

@@ -34,9 +34,14 @@ class RgbdMappingROS(unittest.TestCase):
     def test_observed20_planning_and_physical_layers(self):
         self.floor_sequence(True,observed=True)
 
-    def floor_sequence(self,height20,soft=False,observed=False):
+    def test_async_horizontal_range_preserves_unknown_until_near(self):
+        self.floor_sequence(True,observed=True,asynchronous=True)
+
+    def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False):
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
+                *(['async_mapping:=true','soft_inflation:=true','horizontal_range_m:=1.5',
+                   'planning_inflation:=0.30'] if asynchronous else []),
                 *(['height_policy:='+('observed20' if observed else 'floor20')] if height20 else []),
                 *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
@@ -176,7 +181,26 @@ class RgbdMappingROS(unittest.TestCase):
                 line=g['grid'][201]
                 self.assertEqual(line[276],100)
                 self.assertEqual(line[290],-1)
-                self.assertEqual(line[304],100)
+                if not asynchronous:
+                    self.assertEqual(line[304],100)
+                    return
+                # Camera at x=3m. A distant wall must not draw a ray or
+                # artificial occupied ring, even in a translated world frame.
+                self.assertEqual(line[304],-1)
+                self.assertTrue(np.all(g['grid'][:,291:]==-1))
+                od.pose.pose.position.x=4.4
+                near=np.full_like(frame,round(.825/4.99*65535))
+                g=publish(near)
+                self.assertEqual(g['grid'][201,304],100)
+                # Range is horizontal XY, not optical z. The middle of the
+                # next wall lies within 1.5m but its sides are beyond range.
+                od.pose.pose.position.x=6.
+                wall=np.full_like(frame,round(1.425/4.99*65535))
+                g=publish(wall)
+                self.assertEqual(g['grid'][201,348],100)
+                self.assertEqual(g['grid'][212,348],-1)
+                self.assertEqual(g['grid'][201,276],100)
+                self.assertEqual(guard.grid()['stamp_ns'],g['stamp_ns'])
             finally:
                 node.destroy_node()
                 rclpy.shutdown()

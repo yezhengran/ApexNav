@@ -142,14 +142,19 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_soft_inflation_accepts_known_free_approach_inside_band(self):
         self.shared_planner(visible=True,stable=True,measured=True,soft=True)
 
-    def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False):
+    def test_async_grid_drives_shared_measured_route(self):
+        self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True)
+
+    def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
+                       asynchronous=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
                 *(['turn_replan:=true','planning_inflation:=0.515'] if reroute else []),
                 # Widen the synthetic wall's preference band to cover the 50 cm stop pose.
                 *(['turn_replan:=true','planning_inflation:=0.85','soft_inflation:=true',
-                   'height_policy:=floor20'] if soft else []),
+                   'height_policy:='+('observed20' if asynchronous else 'floor20')] if soft else []),
+                *(['async_mapping:=true','horizontal_range_m:=3.0'] if asynchronous else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                    'measured_approach:=true'] if measured else []),
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
