@@ -1,0 +1,43 @@
+#include <exploration_manager/body_route.h>
+#include <exploration_manager/frontier_recovery.h>
+#include <cassert>
+#include <iostream>
+
+using namespace apexnav_planner;
+using Eigen::Vector2i;
+using Eigen::Vector2d;
+int main() {
+  Vector2i hit(0,0);
+  BodyRoute body{{0,0},.05,[&](const Vector2i& c){return c==hit;}};
+  const Vector2d start(0.,0.);
+  hit={18,10}; // 50 cm to the left of the center line, inside 38.5 + 15 cm.
+  assert(!body.path(start,0,{start,{1,0}}));
+  hit={18,11};
+  assert(body.path(start,0,{start,{1,0}}));
+  hit={18,-10};
+  assert(!body.path(start,0,{start,{1,0}}));
+  hit={18,-11};
+  assert(body.path(start,0,{start,{1,0}}));
+  // Both ends fit, but a rear corner sweeps this cell halfway through the turn.
+  bool found=false;
+  for (int x=-14;x<14;++x) for (int y=-14;y<14;++y) {
+    hit={x,y};
+    Vector2d end(.13,-.13);
+    if (body.pivot(start,0,0) && body.pivot(end,M_PI/2,M_PI/2) &&
+        !body.pivot(start,0,M_PI/2)) found=true;
+  }
+  assert(found);
+  hit={10,22}; // Replay round 027 in world coordinates.
+  assert(!body.pivot({.156853,.787142},8.80384,9.1));
+  hit={-6,15};
+  assert(!body.path({.157416,.787582},8.73834,{{.157416,.787582},{-1.417,2.019}}));
+  hit={10,22};
+  const auto free=[](Vector2i c){return c.cwiseAbs().maxCoeff()<40;};
+  auto unknown=[](Vector2i c){return c==Vector2i(40,0) || c==Vector2i(-40,0);};
+  auto allow=[](const std::vector<Vector2d>& p){return p.back().x()<0.;};
+  auto p=FrontierRecovery{}.plan({.025,.025},0.,start,.05,free,unknown,{}, {},allow);
+  assert(!p.empty() && p.back().x()<0.);
+  assert(FrontierRecovery{}.plan({.025,.025},0.,start,.05,free,unknown,{}, {},
+      [](const auto&){return false;}).empty());
+  std::cout<<"Body route clearance checks passed\n";
+}

@@ -25,6 +25,15 @@ bool SDFMap2D::applyObservation(const plan_env::msg::NavigationObservation& obse
   return map_ros_->applyObservation(observation);
 }
 
+bool SDFMap2D::bodyRisk(const Eigen::Vector2i& id)
+{
+  if (!isInMap(id) || getOccupancy(id)==OCCUPIED) return true;
+  const int adr=toAddress(id);
+  const auto& uncertain=map_ros_->ground_.uncertain;
+  return (!md_->suppressed_.empty() && md_->suppressed_[adr]) ||
+      (!uncertain.empty() && uncertain[adr]);
+}
+
 bool SDFMap2D::observedLow(int adr) const
 {
   return !map_ros_->binary20_ && map_ros_->observed20_ && map_ros_->ground_.observedLow(adr) &&

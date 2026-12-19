@@ -4,6 +4,7 @@ uint8 HOLD=0
 uint8 PATH=1
 uint8 SCAN=2
 uint8 FACE=3
+uint8 SUPERVISED_RETREAT=4
 std_msgs/Header header
 uint64 episode_token
 uint64 route_id

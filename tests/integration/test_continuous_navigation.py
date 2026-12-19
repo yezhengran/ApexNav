@@ -151,12 +151,16 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_frontier_heartbeats_keep_route_until_reached_or_blocked(self):
         self.shared_planner(stable=True,measured=True,soft=True,asynchronous=True,progress=True)
 
+    def test_supervised_pivot_pause_replans_only_on_stopped_ack(self):
+        self.shared_planner(visible=True,stable=True,measured=True,reroute=True,directional=True,retreat=True)
+
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
-                       asynchronous=False, directional=False, progress=False):
+                       asynchronous=False, directional=False, progress=False, retreat=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
                 *(['turn_replan:=true','planning_inflation:=0.515'] if reroute else []),
+                *(['body_planning:=true','supervised_retreat:=true'] if retreat else []),
                 *(['directional_replan:=true','frontier_progress_s:=5.0'] if directional else []),
                 # Widen the synthetic wall's preference band to cover the 50 cm stop pose.
                 *(['turn_replan:=true','planning_inflation:=0.85','soft_inflation:=true',
@@ -304,9 +308,23 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 status_pub.publish(ContinuousStatus(
                                     header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
                                     episode_token=42,route_id=routes[-1].route_id,blocked=True,stopped=True,
-                                    reason='pivot_left_blocked synthetic' if directional else ''))
+                                    reason=('pivot_left_blocked synthetic retreat_available' if retreat else
+                                            'pivot_left_blocked synthetic' if directional else '')))
                                 spin(.05)
                             spin(.8)
+                            if retreat:
+                                self.assertEqual((routes[-1].mode,routes[-1].reason),(4,'supervised_retreat'))
+                                rid=routes[-1].route_id
+                                for stopped in (False,True):
+                                    status_pub.publish(ContinuousStatus(
+                                        header=Header(stamp=node.get_clock().now().to_msg(),frame_id='world'),
+                                        episode_token=42,route_id=rid,reached=True,stopped=stopped,
+                                        reason='retreat_complete'))
+                                    spin(.65)
+                                    if not stopped: self.assertEqual(routes[-1].route_id,rid)
+                                self.assertGreater(routes[-1].route_id,rid)
+                                self.assertIn(routes[-1].mode,(1,3))
+                                return
                             self.assertEqual(routes[-1].reason,'turn_to_replan')
                             self.assertEqual(routes[-1].mode,3)
                             self.assertGreater(abs(routes[-1].heading),.35)
@@ -488,6 +506,9 @@ class ContinuousNavigationROS(unittest.TestCase):
         for fault in ('stop','early-motion','foreign'):
             with self.subTest(fault=fault):self.deferred(fault)
 
+    def test_supervised_retreat_stream_uses_a_fresh_clearance_and_replans(self):
+        self.stream('retreat')
+
     def stream(self, fault):
         rclpy.init();node=rclpy.create_node('continuous_executor_test')
         pub=node.create_publisher(ContinuousRoute,PREFIX+'route',1)
@@ -503,10 +524,23 @@ class ContinuousNavigationROS(unittest.TestCase):
                     if fault == 'settling':
                         script = SETTLING_CHILD
                     grid_fault=fault in ('grid-delay','grid-edge','grid-and-pose')
-                    camera_only=grid_fault or fault in ('frame-gap','async-can-delay')
+                    camera_only=grid_fault or fault in ('frame-gap','async-can-delay','retreat')
                     recover = camera_only or fault in ('visual-delay','no-replan','control-delay')
                     if recover:
                         script = GRID_CHILD if camera_only else RECOVERY_CHILD
+                    if fault=='retreat':
+                        script=script.replace("node.ActionCanIO=IO;","node.ActionCanIO=node.SupervisedCanIO=IO;").replace(
+                            "'--continuous',","'--continuous','--body-planning','--supervised-retreat',"
+                            "'--async-can-receive','--measured-unknown',").replace(
+                            "'visual-delay','no-replan'", "'visual-delay','no-replan','retreat'").replace(
+                            "        if self.v>0:self.last_move=now", """        self.feedback.latest[0x311]=((round(1000*self.x),)*2,now)
+        if self.v!=0:self.last_move=now""").replace(
+                            "    def checked_continuous_command(self,pose,cmd):", """    def check_retreat(self,p):pass
+    def checked_continuous_command(self,pose,cmd):
+        if cmd[1] and not cmd[0]:
+            from real_world_test_example.action_execution import CollisionBlocked
+            raise CollisionBlocked('synthetic pivot conflict')""")
+                        self.assertIn('node.SupervisedCanIO=IO;',script)
                     if fault == 'async-can-delay':
                         script = script.replace("'--max-turn-deg','360',","'--no-turn-limit',").replace(
                             "'--continuous',","'--continuous','--async-can-receive','--measured-unknown','--recovery-seconds','12',")
@@ -530,7 +564,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                     start=time.monotonic();last=0.
                     # Keep the synthetic planner on HOLD beyond the old 6 s budget.
                     delayed_plan=fault=='async-can-delay'
-                    timeout=13 if delayed_plan or fault in ('persistent','turn-blocked') else 6
+                    timeout=16 if fault=='retreat' else 13 if delayed_plan or fault in ('persistent','turn-blocked') else 6
                     while child.poll() is None and time.monotonic()-start<timeout:
                         elapsed=time.monotonic()-start
                         if elapsed-last>.08:
@@ -547,13 +581,24 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     if (fault!='no-replan' and (not delayed_plan or elapsed>=8.)
                                             and any(s.reason=='visual_ready' for s in statuses)):
                                         revision,mode,reason=3,1,'navigation'
+                                if fault=='retreat':
+                                    if elapsed>5.: revision,mode,reason=2,3,'turn_to_replan'
+                                    if any(s.reason.endswith(' retreat_available') for s in statuses):
+                                        revision,mode,reason=3,4,'supervised_retreat'
+                                    if (root/'retreat-request.json').exists() and not (root/'retreat-clear.json').exists():
+                                        from real_world_test_example.supervised_retreat import confirm
+                                        if statuses and statuses[-1].stopped and statuses[-1].route_id==3:
+                                            confirm(root)
+                                    if any(s.reason=='retreat_complete' and s.stopped for s in statuses):
+                                        revision,mode,reason=4,1,'navigation'
                                 pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
                                     episode_token=42,route_id=revision,reason=reason,
                                     mode=mode,heading=-1.,
-                                    points=[Point(x=0.,y=0.),Point(x=1.,y=.12 if fault=='smooth' else 0.)]))
+                                    points=[] if mode==4 else [Point(x=0.,y=0.),Point(x=1.,y=.12 if fault=='smooth' else 0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
                         if fault in ('ok','recover','pose-gap','turn-recover','smooth','settling') and elapsed>3.:stop.publish(Empty())
-                        if recover and fault!='no-replan' and elapsed>(10. if delayed_plan else 4.):stop.publish(Empty())
+                        if recover and fault!='no-replan' and elapsed>(14.5 if fault=='retreat' else 10. if delayed_plan else 4.):
+                            stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -561,6 +606,15 @@ class ContinuousNavigationROS(unittest.TestCase):
                     events=json.loads((run/'can-events.json').read_text())
                     self.assertEqual(events[-1]['v'],0.)
                     self.assertTrue(report['final_stop']['stationary_feedback_verified'])
+                    if fault=='retreat':
+                        self.assertTrue(report['completed'],detail)
+                        rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
+                        rev=[r for r in rows if r['command_mm_mrad_s'][0]<0]
+                        self.assertTrue(rev,detail)
+                        self.assertTrue(all(r['route_id']==3 and r['command_mm_mrad_s']==[-10,0] for r in rev))
+                        self.assertTrue(any(r['reason']=='retreat_complete' and r['stopped'] for r in rows))
+                        self.assertTrue(any(r['route_id']==4 and r['command_mm_mrad_s'][0]>0 for r in rows))
+                        return
                     if recover:
                         rows=[json.loads(s) for s in (run/'continuous.jsonl').read_text().splitlines()]
                         held=[r for r in rows if r['visual_recovery']]

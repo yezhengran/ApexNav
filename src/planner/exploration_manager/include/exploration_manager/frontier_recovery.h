@@ -63,7 +63,8 @@ struct FrontierRecovery {
   std::vector<Point> plan(const Point& base, double yaw, const Point& origin,
                           double res, Free free, Unknown unknown,
                           const InflationQuery& inflated={},
-                          const std::function<bool(const Cell&)>& visited_only={}) {
+                          const std::function<bool(const Cell&)>& visited_only={},
+                          const std::function<bool(const std::vector<Point>&)>& feasible={}) {
     if (!base.allFinite() || !origin.allFinite() || !std::isfinite(yaw) ||
         !(res>=.02 && res<=.10)) return {};
     const auto index=[&](const Point& p)->Cell{return ((p-origin)/res).array().floor().cast<int>();};
@@ -118,11 +119,12 @@ struct FrontierRecovery {
       const double diff=std::abs(std::remainder(std::atan2(d.y(),d.x())-yaw,2.*M_PI));
       if (needs_turn && diff<.8) continue;
       const double value=.12*gain-res*cost[k]+(needs_turn && !side ? .35 : -.12)*diff;
-      if (side) candidates.emplace_back(value,k);
+      if (side || feasible) candidates.emplace_back(value,k);
       if (value>score) {score=value;best=k;}
     }
     if (best<0) return {};
-    if (!side) candidates.emplace_back(score,best);
+    if (retaining) candidates={{score,best}};
+    else if (!side && !feasible) candidates.emplace_back(score,best);
     else std::stable_sort(candidates.begin(),candidates.end(),
         [](const auto& a,const auto& b){return a.first>b.first;});
     // The frontier bearing can disagree with the first leg around a corner.
@@ -142,6 +144,7 @@ struct FrontierRecovery {
         const double turn=side*std::remainder(std::atan2(first.y(),first.x())-yaw,2.*M_PI);
         if (!(turn>.35 && turn<M_PI-.12)) continue;
       }
+      if (feasible && !feasible(path)) continue;
       active=true;
       goal=path.back();
       return path;

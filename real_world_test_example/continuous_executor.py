@@ -271,8 +271,11 @@ def run_stream(node, args, io, sensors, cancelled):
     route_sub = node.create_subscription(ContinuousRoute, '/real_world/objectnav/route', route, 1)
     heartbeat_sub = node.create_subscription(String, '/real_world/objectnav/heartbeat', heartbeat, 1)
     pub = node.create_publisher(ContinuousStatus, '/real_world/objectnav/continuous_status', 1)
+    from .supervised_retreat import Retreat
+    retreat = Retreat(args.output.parent,args.task_token) if getattr(args,'supervised_retreat',False) else None
+    stopped = False
     follower = Follower(args.task_token, sensors.pose(), time.monotonic(),
-        distance_limit=args.max_forward_m,
+        distance_limit=args.max_forward_m, supervised_retreat=retreat is not None,
         turn_limit=None if args.max_turn_deg is None else math.radians(args.max_turn_deg),
         alternative_turns=args.motion_profile == 'navigation' and getattr(args,'collision_source',None)!='rgbd-grid',
         smooth_tracking=args.smooth_tracking, grid_only=getattr(args,'collision_source',None)=='rgbd-grid')
@@ -342,6 +345,19 @@ def run_stream(node, args, io, sensors, cancelled):
                     command = (0, 0)
                 if current_route is not None and current_route['mode'] == 0:
                     blocked_since = clear_since = last_block = None
+                backing = current_route is not None and current_route['mode']==4
+                if retreat:
+                    if backing:
+                        if recovering or waiting_for_pose or watchdog.inhibited:
+                            raise StopProbe('Retreat needs uninterrupted localization and map')
+                        last_block = blocked_since = None
+                        if not zero_only:
+                            if stopped and retreat.started is None:
+                                sensors.check_retreat(pose)
+                            command = retreat.step(current_route,pose,tick,stopped,feedback,
+                                args.max_forward_m-max(follower.distance,follower.command_distance))
+                    elif retreat.route is not None and not retreat.result:
+                        raise StopProbe('Retreat interrupted by planner')
                 control_ready = time.monotonic()
                 geometry_start = geometry_end = None
                 if command != (0, 0):
@@ -351,6 +367,8 @@ def run_stream(node, args, io, sensors, cancelled):
                         raise StopProbe('Expected exactly one semantic transport')
                     try:
                         geometry_start = time.monotonic()
+                        if backing:
+                            sensors.check_retreat(pose)
                         command = sensors.checked_continuous_command(pose, command)
                         clear_since = tick if clear_since is None else clear_since
                         if tick-clear_since > .5: blocked_since = None
@@ -367,8 +385,10 @@ def run_stream(node, args, io, sensors, cancelled):
                         waiting_for_pose = recovering = True
                         command = (0, 0)
                     except CollisionBlocked as exc:
+                        if backing: raise StopProbe('Retreat obstructed') from exc
                         follower.try_alternative_turn(pose, command, sensors.checked_continuous_command)
                         last_block = blocked_reason(exc, command, follower.grid_only)
+                        if retreat: last_block = retreat.offer_for_pivot(last_block,current_route,pose,tick)
                         command = (0, 0)
                         blocked_since = tick if blocked_since is None else blocked_since
                         clear_since = None
@@ -380,7 +400,14 @@ def run_stream(node, args, io, sensors, cancelled):
                 resume = recovery is not None and recovery.completed > resumes
                 try:
                     if reader: feedback = reader.sample()
-                    sent = watchdog.send(*command, resume=resume)
+                    if backing and state['route'] is not None and state['route']['id']!=current_route['id']:
+                        raise StopProbe('Retreat route changed during clearance check')
+                    if command[0]<0:
+                        if not (backing and retreat and retreat.started is not None and not retreat.result):
+                            raise StopProbe('No active supervised retreat')
+                        sent = watchdog.send(*command, resume=resume, retreat=True)
+                    else:
+                        sent = watchdog.send(*command, resume=resume)
                 finally:
                     end = time.monotonic()
                     cpu = time.thread_time()
@@ -402,6 +429,10 @@ def run_stream(node, args, io, sensors, cancelled):
                         recovery.interrupt(watchdog.tick, pose)
                     waiting_for_pose = recovering = True
                     command = (0, 0)
+                if retreat:
+                    if backing and (not sent or recovering or waiting_for_pose):
+                        raise StopProbe('Retreat stopped on stale inputs or early brake')
+                    if not waiting_for_pose: retreat.record(pose,command,tick)
                 follower.accept_command(command, tick)
                 turning = command[0] == 0 and command[1] != 0
                 if reader: reader.turning = turning
@@ -434,6 +465,13 @@ def run_stream(node, args, io, sensors, cancelled):
                     recovery_reason = recovery.status(current_route,stopped,feedback,pose) if recovery else ''
                     if recovery_reason:
                         stopped = recovery_reason == 'visual_ready'
+                    if (retreat and not recovering and not waiting_for_pose and not last_block and
+                            not recovery_reason and retreat.recent_straight(current_route,pose,tick)):
+                        recovery_reason='recent_straight'
+                    if retreat and backing and retreat.result and stopped:
+                        io.feedback.reversing=False
+                        follower.reached=True
+                        recovery_reason=retreat.result
                     status = ContinuousStatus(episode_token=args.task_token,
                         route_id=max(0, follower.route_id), stopped=stopped, reached=follower.reached,
                         distance_m=follower.distance, turn_rad=follower.turn,
@@ -480,6 +518,7 @@ def run_stream(node, args, io, sensors, cancelled):
             rematch_events=recovery.rematch_events if recovery else [],
             early_brakes=watchdog.brake_count, slow_ticks=slow_ticks,
             blocked_reason=last_block, last_collision_reason=last_block_reason,
+            retreat_result=retreat.result if retreat else None,
             alternative_turn_count=follower.alternative_turn_count), indent=2)+'\n')
         node.destroy_subscription(route_sub); node.destroy_subscription(heartbeat_sub)
     return dict(distance_m=follower.distance, turn_deg=math.degrees(follower.turn),

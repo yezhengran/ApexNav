@@ -59,6 +59,10 @@ def arguments(argv=None):
     p.add_argument('--recovery-seconds', type=int, choices=(3,6,12))
     p.add_argument('--async-mapping', action=argparse.BooleanOptionalAction, default=None,
                    help='Integrate RGB-D independently and plan on complete snapshots')
+    p.add_argument('--body-planning',action=argparse.BooleanOptionalAction,default=None,
+                   help='Reserve 15 cm beyond the revised installed body before selecting physical routes')
+    p.add_argument('--supervised-retreat',action='store_true',
+                   help='Allow one short straight retreat only after separate onsite clearance at the stop')
     p.add_argument('--frontier-progress-s', type=float,
                    help='Progress window for keeping a frontier route (binary20 default 5 s, 0 restores periodic ranking)')
     p.add_argument('--isolated-residuals',action=argparse.BooleanOptionalAction,default=None,
@@ -132,6 +136,9 @@ def arguments(argv=None):
         args.height_policy='binary20' if args.rgbd_only else 'legacy'
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
+    if args.body_planning is None: args.body_planning=args.height_policy=='binary20'
+    if args.body_planning and args.height_policy!='binary20':
+        p.error('Full body planning requires pure RGB-D binary20')
     if args.frontier_progress_s is None:
         args.frontier_progress_s=5. if args.height_policy=='binary20' else 0.
     if args.frontier_progress_s and (args.height_policy!='binary20' or
@@ -185,6 +192,9 @@ def arguments(argv=None):
     args.map_interval_ms = 100 if args.rgbd_only and args.visual_recovery else args.rgbd_interval_ms
     if (args.visual_recovery or args.robust_visual or args.rgbd_interval_ms != 100) and not direct:
         p.error('Timed visual recovery and RGB-D sampling require smooth adaptive direct RGB-D')
+    if args.supervised_retreat and not (args.body_planning and args.directional_replan and
+                                         args.visual_recovery and args.async_can_receive):
+        p.error('Supervised retreat requires body planning, directional replanning and asynchronous feedback')
     args.limits = LIMITS.copy()
     if not args.rgbd_only or args.control_mode != 'continuous' or args.legacy_turn_limit:
         args.limits['max_turn_deg'] = 720.
@@ -316,6 +326,8 @@ def ros_run(args):
             '--motion-profile',args.tolerance_profile,
             *(['--async-can-receive'] if args.async_can_receive else []),
             *(['--recovery-seconds',args.recovery_seconds] if args.visual_recovery else []),
+            *(['--body-planning'] if args.body_planning else []),
+            *(['--supervised-retreat'] if args.supervised_retreat else []),
             *(['--measured-unknown'] if args.height_policy!='legacy' else []),
             '--task-token',args.task_token,'--sensor-directory',sensors,'--output',root/'executor',
             *(['--collision-source','rgbd-grid','--scan-profile','rgbd_grid'] if args.rgbd_only else
@@ -335,6 +347,8 @@ def ros_run(args):
             inflation=planning_radius(mask, args)
         children.launch('planner', ['ros2','launch','exploration_manager','objectnav_physical.launch.py',
             *visited_map_args(args.visited_radius_m,args.calibration),
+            *(['body_planning:=true'] if args.body_planning else []),
+            *(['supervised_retreat:=true'] if args.supervised_retreat else []),
             *(['isolated_residuals:=true'] if args.isolated_residuals else []),
             *([f'frontier_progress_s:={args.frontier_progress_s}'] if args.frontier_progress_s else []),
             *(['async_mapping:=true'] if args.async_mapping else []),
@@ -357,6 +371,8 @@ def ros_run(args):
             *(['--require-async-mapping'] if args.async_mapping else []),
             *(['--recovery-seconds',args.recovery_seconds] if args.visual_recovery else []),
             *(['--require-visited-radius-m',args.visited_radius_m] if args.visited_radius_m else []),
+            *(['--require-body-planning'] if args.body_planning else []),
+            *(['--require-supervised-retreat'] if args.supervised_retreat else []),
             *(['--require-isolated-residuals'] if args.isolated_residuals else []),
             *(['--require-frontier-progress-s',args.frontier_progress_s] if args.frontier_progress_s else []),
             *(['--require-horizontal-range-m',args.horizontal_range_m] if args.horizontal_range_m else []),
@@ -395,6 +411,8 @@ def ros_run(args):
             stationary_feedback_verified=executor.get('final_stop',{}).get('stationary_feedback_verified',False),
             physical_arrival_requires_observation=True, limits=args.limits, control_mode=args.control_mode,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+            body_planning=args.body_planning, supervised_retreat=args.supervised_retreat,
+            plan_clearance_m=.15 if args.body_planning else None,
             directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
@@ -430,6 +448,7 @@ def host_run(args):
     children = Children(args.output); started = time.monotonic(); error = None
     token = args.task_token or time.time_ns()
     files = [*list((ROOT/'real_world_test_example').glob('*.py')),
+        ROOT/'src/planner/exploration_manager/include/exploration_manager/body_route.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/frontier_recovery.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/frontier_progress.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/exploration_manager.h',
@@ -465,6 +484,10 @@ def host_run(args):
         if ((args.async_mapping and 'map_ros/async_mapping' not in launch.read_text()) or
                 (args.horizontal_range_m and 'map_ros/horizontal_range_m' not in launch.read_text())):
             raise RuntimeError('Use the asynchronous RGB-D and horizontal range overlay before starting sensors')
+        if args.supervised_retreat and 'navigation.supervised_retreat' not in launch.read_text():
+            raise RuntimeError('Rebuild the physical planner with supervised retreat support')
+        if args.body_planning and 'navigation.body_planning' not in launch.read_text():
+            raise RuntimeError('Rebuild the physical planner with body planning support')
         if args.frontier_progress_s and 'navigation.frontier_progress_s' not in launch.read_text():
             raise RuntimeError('Use the frontier progress overlay before starting sensors')
         if args.isolated_residuals and 'map_ros/isolated_residuals' not in launch.read_text():
@@ -494,6 +517,8 @@ def host_run(args):
     source = dict(git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         scene_policy=args.scene_policy, odom_max_age_ms=args.odom_max_age_ms,
         map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+        body_planning=args.body_planning, supervised_retreat=args.supervised_retreat,
+        plan_clearance_m=.15 if args.body_planning else None,
         directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
         async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
         horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,
@@ -527,6 +552,8 @@ def host_run(args):
             '--horizontal-range-m',str(args.horizontal_range_m),
             '--visited-radius-m',str(args.visited_radius_m),
             '--isolated-residuals' if args.isolated_residuals else '--no-isolated-residuals',
+            '--body-planning' if args.body_planning else '--no-body-planning',
+            *(['--supervised-retreat'] if args.supervised_retreat else []),
             '--frontier-progress-s',str(args.frontier_progress_s),
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
             *(['--rgbd-only'] if args.rgbd_only else []),
@@ -603,6 +630,8 @@ def main(argv=None):
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,
             map_interval_ms=args.map_interval_ms, height_policy=args.height_policy, soft_inflation=args.soft_inflation,
+            body_planning=args.body_planning, supervised_retreat=args.supervised_retreat,
+            plan_clearance_m=.15 if args.body_planning else None,
             directional_replan=args.directional_replan, frontier_progress_s=args.frontier_progress_s, isolated_residuals=args.isolated_residuals,
             async_mapping=args.async_mapping, async_can_receive=args.async_can_receive,
             horizontal_range_m=args.horizontal_range_m, visited_radius_m=args.visited_radius_m, recovery_seconds=args.recovery_seconds,

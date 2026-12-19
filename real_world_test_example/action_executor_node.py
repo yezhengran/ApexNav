@@ -25,7 +25,7 @@ from .environment_pose import relative_motion
 class Feedback(can.Feedback):
     def __init__(self):
         super().__init__()
-        self.turning = False
+        self.turning = self.reversing = False
         self.motion_profile = 'strict'
 
     def validate_value(self, can_id, value):
@@ -38,6 +38,9 @@ class Feedback(can.Feedback):
             tol = MOTION_TOLERANCES[self.motion_profile]
             low, high = ((-tol.can_turn_linear_mm_s, tol.can_turn_linear_mm_s) if self.turning
                          else (-tol.can_reverse_mm_s, tol.can_forward_mm_s))
+            if self.reversing:
+                low, high = -22, 5
+                if abs(w)>55: raise StopProbe('Unexpected angular feedback during supervised retreat')
             if not low <= v <= high or abs(w) > tol.can_angular_mrad_s or lateral or steering:
                 raise StopProbe(f'Unhealthy execution speed feedback: v={v} mm/s, '
                     f'w={w} mrad/s, lateral={lateral}, steering={steering}, '
@@ -58,6 +61,16 @@ class ActionCanIO(can.CanIO):
         elif can_id == 0x421 and payload == bytes([1])+bytes(7):
             return
         raise StopProbe('Disallowed execution CAN frame')
+
+
+RETREAT_PAYLOAD = struct.pack('>hhhh', -10, 0, 0, 0)
+
+
+class SupervisedCanIO(ActionCanIO):
+    def validate_outgoing(self, can_id, payload):
+        if can_id == 0x111 and self.feedback.reversing and payload == RETREAT_PAYLOAD:
+            return
+        super().validate_outgoing(can_id, payload)
 
 
 class CommandWatchdog:
@@ -97,7 +110,7 @@ class CommandWatchdog:
             self.braked = self.inhibited = True
             self.brake_count += 1
 
-    def send(self, v, w, *, resume=False):
+    def send(self, v, w, *, resume=False, retreat=False):
         """Return False when a late tick was replaced by a zero command."""
         with self.lock:
             if self.reason: raise StopProbe(self.reason)
@@ -110,7 +123,13 @@ class CommandWatchdog:
             replaced = self.braked
             if replaced:
                 v = w = 0
-            self.io.send(0x111, motion_payload(v, w))
+            if retreat and not replaced:
+                if (v,w)!=(-10,0) or not isinstance(self.io,SupervisedCanIO):
+                    raise StopProbe('Unapproved reverse command')
+                self.io.feedback.reversing = True
+                self.io.send(0x111, RETREAT_PAYLOAD)
+            else:
+                self.io.send(0x111, motion_payload(v, w))
             self.tick = time.monotonic()
             self.braked = False
             if resume and not replaced and not (v or w):
@@ -202,6 +221,8 @@ def arguments(argv=None):
     p.add_argument('--dynamic-obstacles', action='store_true')
     p.add_argument('--visual-recovery', action='store_true')
     p.add_argument('--async-can-receive', action='store_true')
+    p.add_argument('--body-planning', action='store_true')
+    p.add_argument('--supervised-retreat', action='store_true')
     p.add_argument('--recovery-seconds', type=int, choices=(3,6,12), default=3)
     p.add_argument('--defer-can-until-hold', action='store_true',
                    help='Wait for the task planner to accept observation zero before opening CAN')
@@ -242,6 +263,10 @@ def arguments(argv=None):
     if (args.async_can_receive or args.recovery_seconds>3) and not (
             grid and args.visual_recovery and args.measured_unknown):
         p.error('Extended recovery requires camera-only clearance and visual recovery')
+    if args.body_planning and not (grid and args.measured_unknown):
+        p.error('Revised body profile needs the measured RGB-D grid')
+    if args.supervised_retreat and not (args.body_planning and args.visual_recovery and args.async_can_receive):
+        p.error('Supervised retreat requires the revised RGB-D profile and async CAN')
     if args.measured_unknown and not grid:
         p.error('Measured unknown cells require the camera-only collision grid')
     if grid or args.scan_profile=='rgbd_grid':
@@ -396,7 +421,8 @@ def main(argv=None):
         node = rclpy.create_node('environment_action_executor')
         if args.collision_source=='rgbd-grid':
             from .rgbd_grid_navigation import GridSensors
-            sensors=GridSensors(args.sensor_directory,measured_unknown=args.measured_unknown)
+            sensors=GridSensors(args.sensor_directory,measured_unknown=args.measured_unknown,
+                                body_planning=args.body_planning)
             sensors.start(node)
             report['initial_front_clearance_m']=.6
         pub = node.create_publisher(String, '/real_world/objectnav/action_receipt', 10)
@@ -425,7 +451,7 @@ def main(argv=None):
             report['initial_hold_wait_s'] = time.monotonic()-started
             can.validate_interface(interface_info())
         if cancelled(): raise StopProbe('Cancelled before opening CAN')
-        io = ActionCanIO()
+        io = SupervisedCanIO() if args.supervised_retreat else ActionCanIO()
         io.feedback.motion_profile = args.motion_profile
         passive_start = time.monotonic()
         while time.monotonic()-passive_start < 2.:

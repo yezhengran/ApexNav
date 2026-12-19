@@ -61,7 +61,8 @@ def lookahead(points, xy, distance=.30, *, extend=False):
 class Follower:
     """50 Hz streaming controller, independent of semantic observation cadence."""
     def __init__(self, token, pose, now, *, distance_limit=6., turn_limit=None,
-                 alternative_turns=False, smooth_tracking=False, grid_only=False):
+                 alternative_turns=False, smooth_tracking=False, grid_only=False, supervised_retreat=False):
+        self.supervised_retreat = supervised_retreat and grid_only and smooth_tracking
         self.grid_only=grid_only
         self.token, self.origin, self.previous_pose = token, deepcopy(pose), deepcopy(pose)
         self.previous_tick = self.progress_time = now
@@ -185,7 +186,8 @@ class Follower:
             return (0, 0)
         if (route['token'] != self.token or route['frame'] != 'world'
                 or not 0 <= wall_ns-route['stamp_ns'] <= 750_000_000
-                or route['id'] < self.route_id or route['mode'] not in (0, 1, 2, 3)):
+                or route['id'] < self.route_id or (route['mode'] not in (0, 1, 2, 3) and
+                    not (self.supervised_retreat and route['mode']==4))):
             raise StopProbe('Stale, regressed or wrong-task route')
         terminal = route.get('reason') == 'measured_approach'
         signature = (route['mode'], tuple(map(tuple, route['points'])), route['heading'], route['rotation'], terminal)
@@ -207,6 +209,10 @@ class Follower:
             return (0, 0)
         if not 0 <= wall_ns-heartbeat_ns <= 750_000_000:
             raise StopProbe('Semantic transport heartbeat expired')
+        if mode == 4:
+            # The independent, single-use retreat gate owns this mode.
+            self.reset_turn()
+            return (0,0)
         v = 0.
         if mode == 1:
             target = lookahead(route['points'], pose['xy_m'], distance=.40 if terminal else .30,

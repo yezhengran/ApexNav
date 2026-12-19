@@ -67,6 +67,7 @@ public:
   bool isInMap(const Eigen::Vector2i& idx);
   int getOccupancy(const Eigen::Vector2d& pos);
   int getOccupancy(const Eigen::Vector2i& id);
+  bool bodyRisk(const Eigen::Vector2i& id);
   bool visitedOnly(const Eigen::Vector2i& id);
   double getDistance(const Eigen::Vector2d& pos);
   double getDistance(const Eigen::Vector2i& id);

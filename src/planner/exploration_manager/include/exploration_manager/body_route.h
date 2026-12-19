@@ -1,0 +1,78 @@
+#pragma once
+#include <Eigen/Core>
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <vector>
+
+namespace apexnav_planner {
+
+// Physical plan prefilter only. Unknown cells remain subject to the existing
+// centerline checks and the live executor's independent full-footprint guard.
+struct BodyRoute {
+  using Point = Eigen::Vector2d;
+  using Cell = Eigen::Vector2i;
+  Point origin;
+  double res;
+  std::function<bool(const Cell&)> risk;
+  static constexpr double half_length=.21375, left=.385, right=.315;
+  static constexpr double allowance=.15, axle=.13;
+
+  // Separating axes for an oriented rectangle and an axis-aligned map cell.
+  bool clearBox(Point p, double yaw, double front, double rear, double side) const {
+    if (!p.allFinite() || !std::isfinite(yaw) || !(res>=.02 && res<=.1)) return false;
+    const Point u(std::cos(yaw),std::sin(yaw)), v(-u.y(),u.x());
+    const double hx=(front+rear)/2., hy=(left+right)/2.+side;
+    const Point center=p+u*((front-rear)/2.)+v*((left-right)/2.);
+    const Point extent=hx*u.cwiseAbs()+hy*v.cwiseAbs();
+    const Cell lo=((center-extent-origin)/res).array().floor().cast<int>();
+    const Cell hi=((center+extent-origin)/res).array().floor().cast<int>();
+    const double pad=.5*res*(std::abs(u.x())+std::abs(u.y()));
+    for (int x=lo.x();x<=hi.x();++x) for (int y=lo.y();y<=hi.y();++y) {
+      Point d=origin+res*Point(x+.5,y+.5)-center;
+      if (std::abs(u.dot(d))<=hx+pad && std::abs(v.dot(d))<=hy+pad && risk({x,y}))
+        return false;
+    }
+    return true;
+  }
+
+  static Point dir(double a) { return {std::cos(a),std::sin(a)}; }
+
+  bool pivot(const Point& at, double yaw, double heading) const {
+    if (!std::isfinite(yaw) || !std::isfinite(heading)) return false;
+    const double delta=std::remainder(heading-yaw,2*M_PI);
+    const int steps=std::max(1,int(std::ceil(std::abs(delta)/.06)));
+    // Farthest padded corner is < 0.8 m from the drive axle. Enclose
+    // intermediate poses between the yaw samples, including the rear swing.
+    const double pad=allowance+.8*std::abs(delta)/steps/2.;
+    const Point center=at+axle*dir(yaw);
+    for (int i=0;i<=steps;++i) {
+      const double a=yaw+delta*i/steps;
+      if (!clearBox(center-axle*dir(a),a,half_length+pad,half_length+pad,pad)) return false;
+    }
+    return true;
+  }
+
+  bool path(Point at, double yaw, const std::vector<Point>& points, size_t first=1) const {
+    if (points.size()<=first || !at.allFinite() || !std::isfinite(yaw)) return false;
+    bool advanced=false;
+    for (size_t i=first;i<points.size();++i) {
+      const Point d=points[i]-at;
+      const double length=d.norm();
+      if (!d.allFinite() || length>20.) return false;
+      if (length<1e-5) continue;
+      const double a=std::atan2(d.y(),d.x());
+      if (!pivot(at,yaw,a)) return false;
+      // Include both the nominal polyline and the offset after rotating.
+      const Point shifted=axle*(dir(yaw)-dir(a));
+      const double extra=std::abs(shifted.dot(Point(-std::sin(a),std::cos(a))));
+      if (!clearBox(at,a,length+half_length+allowance,
+                    half_length+allowance-shifted.dot(dir(a)),allowance+extra)) return false;
+      advanced=true;
+      at=points[i];
+      yaw=a;
+    }
+    return advanced;
+  }
+};
+}  // namespace apexnav_planner

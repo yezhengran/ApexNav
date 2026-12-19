@@ -15,6 +15,8 @@ from .sensor_geometry import CameraMount
 
 # Installed body including protruding supports, in base_link.
 LEFT, RIGHT, MARGIN = .435, .365, .08
+# Only the estimated lateral overhangs changed. Keep the actual chassis length.
+REVISED_LEFT, REVISED_RIGHT = .385, .315
 # Preference radius is independent of the swept-body check. Keep the
 # original body-sized exclusion for the explicit hard-inflation profile.
 INFLATION = .30
@@ -27,9 +29,10 @@ class GridSensors(ObservedFloor):
     """Check the full moving footprint on the raw map, without double inflation."""
     self_mask = None
 
-    def __init__(self,directory,*,measured_unknown=False):
+    def __init__(self,directory,*,measured_unknown=False,body_planning=False):
         self.topic=CLEARANCE_TOPIC if measured_unknown else TOPIC
-        super().__init__(padding=MARGIN,left_extent=LEFT,right_extent=RIGHT)
+        left,right=(REVISED_LEFT,REVISED_RIGHT) if body_planning else (LEFT,RIGHT)
+        super().__init__(padding=MARGIN,left_extent=left,right_extent=right)
         self.receiver=EnvironmentReceiver(Path(directory)/'environment-pose.json')
         self.current=None
         self.error=None
@@ -39,7 +42,7 @@ class GridSensors(ObservedFloor):
         # always take precedence. The region never follows the moving robot.
         self.seed=self.cells(np.stack(np.meshgrid(
             np.arange(-.21375-.4,.21375+.6,.0125),
-            np.arange(-RIGHT-.4,LEFT+.4,.0125)),axis=-1))
+            np.arange(-right-.4,left+.4,.0125)),axis=-1))
 
     def cells(self,points):
         a=np.floor(np.asarray(points).reshape(-1,2)/self.resolution)
@@ -100,6 +103,15 @@ class GridSensors(ObservedFloor):
                 raise CollisionBlocked(f'RGB-D footprint blocked at ({x},{y}), occupancy={state}')
         # The checked snapshot itself must remain fresh through rasterization.
         validate_grid_time(pose,stamp,time.time())
+
+    def check_retreat(self,pose):
+        # Check the whole remaining corridor every tick. No startup blind-area
+        # exception, including for the rear edge, while moving backwards.
+        grid=self.grid()
+        validate_grid_time(pose,grid['stamp_ns']*1e-9,time.time())
+        for x,y in self.swept_cells(pose,(-10,0),7.):
+            if not (-200<=x<200 and -200<=y<200) or grid['grid'][y+200,x+200]!=0:
+                raise CollisionBlocked('Retreat corridor is unobserved or obstructed')
 
     def checked_continuous_command(self,pose,command):
         if pose.get('selection_hold'): return (0,0)

@@ -152,6 +152,8 @@ private:
   std::chrono::steady_clock::time_point wait_since_{};
   int planMeasuredApproach(const Vector2d& base, double yaw);
   bool turn_replan_=false, directional_replan_=false, fallback_path_=false;
+  bool body_planning_=false, supervised_retreat_=false, retreat_used_=false;
+  std::chrono::steady_clock::time_point retreat_since_{}, straight_since_{};
   FrontierRecovery recovery_;
   FrontierProgress frontier_progress_;
   double frontier_progress_s_=0.;

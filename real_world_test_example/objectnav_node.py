@@ -35,6 +35,8 @@ def arguments(argv=None):
     p.add_argument('--require-horizontal-range-m', type=float)
     p.add_argument('--require-visited-radius-m', type=float)
     p.add_argument('--require-isolated-residuals',action='store_true')
+    p.add_argument('--require-body-planning', action='store_true')
+    p.add_argument('--require-supervised-retreat', action='store_true')
     p.add_argument('--require-frontier-progress-s', type=float)
     p.add_argument('--require-height-policy', choices=('binary20','observed20','floor20'))
     p.add_argument('--require-ground-free', action='store_true')
@@ -333,6 +335,8 @@ def run(args):
             if args.require_async_mapping: names.append('map_ros/async_mapping')
             if args.require_horizontal_range_m is not None: names.append('map_ros/horizontal_range_m')
             if args.require_visited_radius_m is not None: names.append('map_ros/visited_radius_m')
+            if args.require_body_planning: names.append('navigation.body_planning')
+            if args.require_supervised_retreat: names.append('navigation.supervised_retreat')
             if args.require_isolated_residuals: names.append('map_ros/isolated_residuals')
             if args.require_frontier_progress_s is not None: names.append('navigation.frontier_progress_s')
             if args.require_height_policy: names.append('map_ros/height_policy')
@@ -366,7 +370,8 @@ def run(args):
             if args.require_dynamic_depth and not values[names.index('map_ros/dynamic_depth')].bool_value:
                 raise RuntimeError('Dynamic depth clearing unavailable: check the physical planner overlay')
             for name in ('map_ros/async_mapping','map_ros/ground_free','map_ros/isolated_residuals','navigation.measured_approach',
-                         'navigation.turn_replan', 'navigation.directional_replan', 'navigation.soft_inflation'):
+                         'navigation.turn_replan', 'navigation.directional_replan', 'navigation.soft_inflation',
+                         'navigation.body_planning','navigation.supervised_retreat'):
                 if name in names and not (visual and args.continuous and values[names.index(name)].bool_value):
                     raise RuntimeError('Missing physical RGB-D planner option '+name)
             if visual and values[names.index('navigation.odom_max_age_ms')].integer_value != odometry_age_ms('rgbd', True):

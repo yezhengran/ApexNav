@@ -6,11 +6,19 @@
 #include <plan_env/review_rank.h>
 #include <exploration_manager/candidate_choice.h>
 #include <exploration_manager/physical_approach.h>
+#include <exploration_manager/body_route.h>
 
 using namespace std::chrono_literals;
 
 namespace apexnav_planner {
 namespace {
+BodyRoute bodyRoute(const SDFMap2D::Ptr& map)
+{
+  Vector2d origin,size;
+  map->getRegion(origin,size);
+  return {origin,map->getResolution(),[map](const Eigen::Vector2i& c){return map->bodyRisk(c);}};
+}
+
 InflationQuery inflationQuery(const SDFMap2D::Ptr& map)
 {
   if (!map->softInflation()) return {};
@@ -33,6 +41,8 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.stabilize_approach", false);
     node_->declare_parameter("navigation.measured_approach", false);
     node_->declare_parameter("navigation.turn_replan", false);
+    node_->declare_parameter("navigation.body_planning", false);
+    node_->declare_parameter("navigation.supervised_retreat", false);
     node_->declare_parameter("navigation.directional_replan", false);
     node_->declare_parameter("navigation.frontier_progress_s", 0.);
     node_->declare_parameter("navigation.prefer_confirmed_target", false);
@@ -69,6 +79,12 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (!std::isfinite(frontier_progress_s_) || frontier_progress_s_<0. ||
       (frontier_progress_s_>0. && (!turn_replan_ || frontier_progress_s_<.5)))
     throw std::invalid_argument("Frontier progress checks require turn replanning and an interval of at least 0.5 s");
+  body_planning_=node_->get_parameter("navigation.body_planning").as_bool();
+  supervised_retreat_=node_->get_parameter("navigation.supervised_retreat").as_bool();
+  retreat_used_=false;
+  straight_since_={};
+  if ((body_planning_ && !turn_replan_) || (supervised_retreat_ && !body_planning_))
+    throw std::invalid_argument("Body planning and supervised retreat require physical recovery");
   recovery_={};
   approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
@@ -358,6 +374,21 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
             return;
           }
         }
+        if (supervised_retreat_ && !retreat_used_ && msg->reason=="recent_straight" &&
+            !msg->blocked && msg->episode_token && msg->episode_token==continuous_route_.episode_token &&
+            msg->route_id==continuous_route_.route_id && age>=0 && age<=300000000)
+          straight_since_=std::chrono::steady_clock::now();
+        if (continuous_route_.mode==4 && msg->stopped && msg->reached && !msg->blocked &&
+            msg->episode_token && msg->episode_token==continuous_route_.episode_token &&
+            msg->route_id==continuous_route_.route_id && age>=0 && age<=300000000 &&
+            msg->reason=="retreat_complete") {
+          recovery_.attempts=0;
+          recovery_.active=recovery_.turning=recovery_.looked_back=false;
+          continuousHold("retreat_replan");
+          continuous_plan_time_={};
+          review_replan_=fd_->replan_flag_=true;
+          return;
+        }
         if (frontier_progress_.active && msg->reached && !msg->blocked &&
             msg->episode_token && msg->episode_token == continuous_route_.episode_token &&
             msg->route_id == continuous_route_.route_id && age>=0 && age<=300000000) {
@@ -380,7 +411,12 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
             if (msg->reason.rfind("pivot_right_blocked ",0)==0) blocked_turn=-1;
           }
           recovery_.reject(expl_manager_->ed_->next_pos_,blocked_turn);
-          continuousHold("obstacle_replan");
+          if (supervised_retreat_ && !retreat_used_ && blocked_turn &&
+              msg->reason.find(" retreat_available")!=std::string::npos) {
+            retreat_used_=true;
+            retreat_since_=std::chrono::steady_clock::now();
+            continuousMotion(4,"supervised_retreat");
+          } else continuousHold("obstacle_replan");
         }
         if (continuous_route_.mode == 2) {
           if (continuous_scan_direction_ > 0) {
@@ -486,6 +522,8 @@ bool ExplorationFSM::confirmedTarget(int id) const
 bool ExplorationFSM::approachStillClear(const vector<Vector2d>& path) const
 {
   const auto& map = expl_manager_->sdf_map_;
+  if (body_planning_ && !bodyRoute(map).path(fd_->odom_pos_.head<2>(),fd_->odom_yaw_,path))
+    return false;
   return approachClear(fd_->odom_pos_.head<2>(), path, map->getResolution(),
       [&](const Vector2d& p) { Eigen::Vector2i cell; map->posToIndex(p,cell); return cell; },
       [&](const Eigen::Vector2i& cell) {
@@ -539,8 +577,13 @@ void ExplorationFSM::checkFrontierRoute()
   const Vector2d base=fd_->odom_pos_.head<2>();
   const double now=std::chrono::duration<double>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
-  const auto decision=frontier_progress_.check(base,fd_->odom_yaw_,now,frontier_progress_s_,
+  const bool turn_blocked=body_planning_ && frontier_progress_.turning &&
+      !bodyRoute(map).pivot(base,fd_->odom_yaw_,frontier_progress_.heading);
+  const auto decision=turn_blocked ? FrontierProgress::INVALID :
+      frontier_progress_.check(base,fd_->odom_yaw_,now,frontier_progress_s_,
       [&](const auto& suffix) {
+        // The first projected point is a cross-track correction, not a new turn.
+        if (body_planning_ && !bodyRoute(map).path(base,fd_->odom_yaw_,suffix,2)) return false;
         return approachClear(base,suffix,map->getResolution(),
             [&](const Vector2d& p) { Eigen::Vector2i c; map->posToIndex(p,c); return c; },
             [&](const Eigen::Vector2i& cell) { return map->planningFree(cell); },0.);
@@ -550,6 +593,11 @@ void ExplorationFSM::checkFrontierRoute()
       static_cast<unsigned long>(continuous_route_.route_id),
       decision==FrontierProgress::REACHED ? "reached" :
       decision==FrontierProgress::INVALID ? "path invalid" : "progress timeout");
+  if (body_planning_ && decision==FrontierProgress::INVALID) {
+    recovery_.active=recovery_.turning=false;
+    review_replan_=true;
+    continuousHold("footprint_replan");
+  }
   frontier_progress_.reset();
   continuous_plan_time_={};
 }
@@ -594,6 +642,14 @@ void ExplorationFSM::continuousTick()
   }
   if (visual_recovery_) { continuousHold("visual_recovery"); continuousPublish(); return; }
   if (continuous_paused_) { continuousHold("perception_checkpoint"); continuousPublish(); return; }
+  if (continuous_route_.mode==4 && state_==ROS_STATE::PLAN_ACTION) {
+    if (std::chrono::steady_clock::now()-retreat_since_>60s) {
+      continuousHold("retreat_timeout");
+      transitState(FINISH,"retreat_timeout");
+    }
+    continuousPublish();
+    return;
+  }
   if (state_ == ROS_STATE::INIT) {
     continuousHold("initial_observation");
     if (fd_->have_odom_ && fd_->have_confidence_) transitState(WAIT_TRIGGER,"continuous_init");
@@ -798,8 +854,14 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
   // Don't immediately send another frontier path already inside the
   // follower's arrival tolerance. Keep the separate final approach tolerance.
   const double min_leg=frontier_progress_s_>0. && result==FINAL_RESULT::EXPLORE ? .08 : .03;
+  const auto footprint=bodyRoute(map);
+  const auto fits=[&](const std::vector<Vector2d>& path) {
+    return footprint.path(base,fd_->odom_yaw_,path);
+  };
   const bool ordinary=result!=FINAL_RESULT::NO_FRONTIER && !approach_wait_ &&
       (selected_mode_!=EXPL_RESULT::SEARCH_EXTREME || terminal_route_) &&
+      (!body_planning_ || (continuous_face_ ?
+         footprint.pivot(base,fd_->odom_yaw_,continuous_heading_) : fits(ed->next_best_path_))) &&
       !r.excluded(ed->next_pos_) && (continuous_face_ ||
         approachClear(base,ed->next_best_path_,map->getResolution(),index,free,min_leg));
   if (ordinary && !r.needs_turn && !r.turning && (!r.active || terminal_route_)) {
@@ -830,13 +892,19 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
   }
   if (r.turning && std::abs(std::remainder(r.heading-fd_->odom_yaw_,2*M_PI))<=.08)
     r.turning=false;
+  if (body_planning_ && r.turning && !footprint.pivot(base,fd_->odom_yaw_,r.heading))
+    r.active=r.turning=false;
   if (!r.turning) {
     Vector2d origin,size;
     map->getRegion(origin,size);
     auto path=r.plan(base,fd_->odom_yaw_,origin,map->getResolution(),free,
         [&](const Eigen::Vector2i& c){return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN;},
-        inflationQuery(map), [&](const Eigen::Vector2i& c){return map->visitedOnly(c);});
-    if (r.needs_turn && ++r.attempts>3) return FINAL_RESULT::STUCKING;
+        inflationQuery(map), [&](const Eigen::Vector2i& c){return map->visitedOnly(c);},
+        body_planning_ ? std::function<bool(const std::vector<Vector2d>&)>(fits) : nullptr);
+    if (r.needs_turn && ++r.attempts>3) {
+      RCLCPP_WARN(node_->get_logger(),"Frontier recovery exhausted after %d blocks",r.attempts);
+      return FINAL_RESULT::STUCKING;
+    }
     if (path.empty()) {
       // A single look back can reveal a different opening. Only issue FACE,
       // and only from a clear cell. The executor checks the whole swept body.
@@ -845,6 +913,21 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
       r.looked_back=r.turning=true;
       const int side=r.preferred_turn ? r.preferred_turn : 1;
       r.heading=std::remainder(fd_->odom_yaw_+side*5.*M_PI/6.,2.*M_PI);
+      if (body_planning_ && !footprint.pivot(base,fd_->odom_yaw_,r.heading)) {
+        r.heading=std::remainder(fd_->odom_yaw_-side*5.*M_PI/6.,2.*M_PI);
+        if (!footprint.pivot(base,fd_->odom_yaw_,r.heading)) {
+          const auto now=std::chrono::steady_clock::now();
+          if (supervised_retreat_ && !retreat_used_ && now-straight_since_<500ms) {
+            // No viable frontier or turn. Request a pause, never a motor command.
+            retreat_used_=true;
+            retreat_since_=now;
+            continuousMotion(4,"turn_clearance_retreat");
+            kept_frontier=true;
+            return FINAL_RESULT::EXPLORE;
+          }
+          return FINAL_RESULT::STUCKING;
+        }
+      }
       r.goal=base;
     } else {
       const Vector2d delta=path[1]-base;

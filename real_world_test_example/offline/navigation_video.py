@@ -78,6 +78,8 @@ def status(control, route, ns):
         return '零速等待'
     if route and route['mode'] == 2:
         return '转向补图'
+    if v < 0:
+        return '受阻后直线退回'
     return '沿路线前进' if v else ('向左转向' if w > 0 else '向右转向')
 
 
