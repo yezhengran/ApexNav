@@ -158,6 +158,7 @@ private:
   Vector2d forward_block_position_=Vector2d::Zero();
   FrontierRecovery recovery_;
   bool candidate_frontiers_=false;
+  bool unknown_pivot_=false;
   int frontier_hint_id_=-1;
   Vector2d frontier_hint_=Vector2d::Zero();
   void updateFrontierHint();

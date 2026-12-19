@@ -91,6 +91,64 @@ class FeedbackReaderTests(unittest.TestCase):
 
 
 class GridMode(unittest.TestCase):
+    def test_level_floor_uses_mount_and_extends_only_the_current_near_field(self):
+        from real_world_test_example import sensor_node
+        profile=['--rgbd-only','--flat-room','--compact-body','--strict-inflation']
+        args=session.arguments(profile)
+        self.assertEqual((args.visited_radius_m,args.near_free_m),(.30,.30))
+        self.assertTrue(args.planar_depth and args.unknown_pivot)
+        prev=session.arguments(profile+['--visited-radius-m','.25','--no-unknown-pivot','--no-planar-depth'])
+        self.assertFalse(prev.near_free_m or prev.planar_depth or prev.unknown_pivot)
+        for flags in (['--planar-depth'],['--unknown-pivot'],profile+['--no-blind-zone-free','--unknown-pivot'],
+                      profile+['--visited-radius-m','0.301'],profile+['--visited-radius-m','nan']):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(flags)
+        mount=CameraMount(np.array([-.15,0.,.76]),np.array([-.5,.5,-.5,.5]),False)
+        receiver=Mock(source='rgbd')
+        receiver.camera_at.return_value='raw'
+        base=(2.,3.,math.pi/2)
+        pos,quat=sensor_node.mapping_pose(mount,receiver,11.,base,True)
+        np.testing.assert_allclose(pos,[2.,2.85,.76])
+        np.testing.assert_allclose(quat,mount.world_pose(*base)[1])
+        receiver.camera_at.assert_not_called()
+        self.assertEqual(sensor_node.mapping_pose(mount,receiver,11.,base,False),'raw')
+        receiver.camera_at.assert_called_once_with(11.)
+
+    def test_round_033_unknown_at_right_front_and_measured_veto(self):
+        old=GridSensors('/tmp',measured_unknown=True,body_planning=True,blind_zone_free=True,compact_body=True)
+        new=GridSensors('/tmp',measured_unknown=True,body_planning=True,blind_zone_free=True,compact_body=True,
+                        near_free_m=.30,unknown_pivot=True)
+        grid=np.zeros((400,400),np.int8)
+        for g in (old,new):
+            g.node=Mock()
+            g.node.count_publishers.return_value=1
+            g.current=dict(grid=grid,stamp_ns=time.time_ns())
+        p=dict(visual(time.monotonic(),time.time()),xy_m=[2.6045702085569453,-.9055455196546939],
+               yaw_rad=5.8259671456283)
+        grid[177,255]=-1
+        with self.assertRaises(CollisionBlocked):old.check(p,(7,28))
+        for cmd in [(7,28),(0,100),(0,-100),(30,0),(-10,0)]:
+            new.check(p,cmd)
+            self.assertEqual(new.last_clearance['unsupported'],0)
+            for risk in (50,100):
+                grid[177,255]=risk
+                with self.assertRaises(MeasuredBlock):new.check(p,cmd)
+            grid[177,255]=-1
+        self.assertEqual(grid[177,255],-1)
+        new.current['stamp_ns']-=1_000_000_000
+        with self.assertRaises(StopProbe):new.check(p,(0,100))
+
+    def test_unknown_turn_exception_never_extends_a_moving_arc_or_reverse(self):
+        g=GridSensors('/tmp',measured_unknown=True,body_planning=True,blind_zone_free=True,
+                      near_free_m=.30,unknown_pivot=True)
+        p=dict(visual(time.monotonic(),time.time()),xy_m=[2.025,.025])
+        # Isolate the radial predicate from the chassis dimensions.
+        cells={(46,0),(47,0),(60,0),(61,0)}
+        with patch.object(g,'swept_cells',return_value=cells),patch.object(g,'_footprints',return_value=set()):
+            self.assertEqual(g._unsupported(p,(0,-100),.6,cells,False),{(61,0)})
+            for cmd,reverse in [((1,100),False),((30,0),False),((-10,0),True)]:
+                self.assertEqual(g._unsupported(p,cmd,.6,cells,reverse),cells-{(46,0)})
+
     def test_frontier_progress_preserves_legacy_and_immediate_safety_updates(self):
         args=session.arguments(['--rgbd-only'])
         self.assertEqual((args.frontier_progress_s,args.map_interval_ms,args.odom_max_age_ms),(5.,100,400))

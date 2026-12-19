@@ -224,6 +224,8 @@ def arguments(argv=None):
     p.add_argument('--body-planning', action='store_true')
     p.add_argument('--compact-body', action='store_true')
     p.add_argument('--blind-zone-free', action='store_true')
+    p.add_argument('--near-free-m',type=float,default=0.)
+    p.add_argument('--unknown-pivot',action='store_true')
     p.add_argument('--supervised-retreat', action='store_true')
     p.add_argument('--recovery-seconds', type=int, choices=(3,6,12), default=3)
     p.add_argument('--defer-can-until-hold', action='store_true',
@@ -272,6 +274,9 @@ def arguments(argv=None):
         p.error('Compact body requires RGB-D body planning')
     if args.blind_zone_free and not args.body_planning:
         p.error('Blind zone handling requires body planning')
+    if not 0. <= args.near_free_m <= .30 or ((args.near_free_m or args.unknown_pivot)
+                                            and not args.blind_zone_free):
+        p.error('Near-field exceptions require blind-zone handling and at most 30 cm of base coverage')
     if args.body_planning and not (grid and args.measured_unknown):
         p.error('Revised body profile needs the measured RGB-D grid')
     if args.supervised_retreat and not (args.body_planning and args.visual_recovery and args.async_can_receive):
@@ -387,7 +392,7 @@ def main(argv=None):
             deadline_s=args.seconds,
             requires_observed_floor=args.collision_source!='lidar-plane',
             collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m, blind_zone_free=args.blind_zone_free,
-            compact_body=args.compact_body,
+            compact_body=args.compact_body,near_free_m=args.near_free_m,unknown_pivot=args.unknown_pivot,
             scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
             motion_profile=args.motion_profile, motion_tolerance=asdict(MOTION_TOLERANCES[args.motion_profile]),
             no_can_pose_fallback=True)))
@@ -405,7 +410,7 @@ def main(argv=None):
         pose_source=args.localization_source, can_role='fault_checks_only', dynamic_obstacles=args.dynamic_obstacles,
         visual_recovery=args.visual_recovery,
         collision_source=args.collision_source, initial_clearance_m=args.initial_clearance_m, blind_zone_free=args.blind_zone_free,
-        compact_body=args.compact_body,
+        compact_body=args.compact_body,near_free_m=args.near_free_m,unknown_pivot=args.unknown_pivot,
         scan_profile=args.scan_profile, continuous_padding_m=args.continuous_padding,
         limits=dict(max_actions=args.max_actions, max_forward_m=args.max_forward_m,
                     max_turn_deg=args.max_turn_deg, seconds=args.seconds, padding_m=args.padding),
@@ -439,7 +444,8 @@ def main(argv=None):
             from .rgbd_grid_navigation import GridSensors
             sensors=GridSensors(args.sensor_directory,measured_unknown=args.measured_unknown,
                                 body_planning=args.body_planning,blind_zone_free=args.blind_zone_free,
-                                compact_body=args.compact_body)
+                                compact_body=args.compact_body,near_free_m=args.near_free_m,
+                                unknown_pivot=args.unknown_pivot)
             sensors.start(node)
             report['initial_front_clearance_m']=.6
         pub = node.create_publisher(String, '/real_world/objectnav/action_receipt', 10)

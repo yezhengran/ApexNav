@@ -12,7 +12,7 @@ using namespace std::chrono_literals;
 
 namespace apexnav_planner {
 namespace {
-BodyRoute bodyRoute(const SDFMap2D::Ptr& map)
+BodyRoute bodyRoute(const SDFMap2D::Ptr& map, const Eigen::Vector2d& base, bool unknown_pivot)
 {
   Vector2d origin,size;
   map->getRegion(origin,size);
@@ -20,6 +20,13 @@ BodyRoute bodyRoute(const SDFMap2D::Ptr& map)
                  tracerFootprint(map->compactBody())};
   if (map->strictInflation())
     body.center_free=[map](const Eigen::Vector2i& c){return map->planningFree(c);};
+  if (unknown_pivot) {
+    body.pivot_base=base;
+    body.pivot_unknown=[map](const Eigen::Vector2i& c) {
+      return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN &&
+             map->getInflateOccupancy(c)==0 && !map->bodyRisk(c);
+    };
+  }
   return body;
 }
 
@@ -47,6 +54,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     node_->declare_parameter("navigation.turn_replan", false);
     node_->declare_parameter("navigation.body_planning", false);
     node_->declare_parameter("navigation.candidate_frontiers", false);
+    node_->declare_parameter("navigation.unknown_pivot", false);
     node_->declare_parameter("navigation.supervised_retreat", false);
     node_->declare_parameter("navigation.directional_replan", false);
     node_->declare_parameter("navigation.frontier_progress_s", 0.);
@@ -92,6 +100,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
     throw std::invalid_argument("Body planning and supervised retreat require physical recovery");
   recovery_={};
   candidate_frontiers_=node_->get_parameter("navigation.candidate_frontiers").as_bool();
+  unknown_pivot_=node_->get_parameter("navigation.unknown_pivot").as_bool();
   frontier_hint_id_=-1;
   approach_.reset();
   continuous_route_ = plan_env::msg::ContinuousRoute();
@@ -168,6 +177,10 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   if (candidate_frontiers_ && (!expl_manager_->sdf_map_->strictInflation() || !body_planning_ ||
                               !continuous_ || !turn_replan_ || frontier_progress_s_<=0.))
     throw std::invalid_argument("Candidate frontiers require strict continuous RGB-D planning");
+  if (unknown_pivot_ && (!continuous_ || !turn_replan_ || !body_planning_ ||
+      !expl_manager_->sdf_map_->strictInflation() || !node_->get_parameter("map_ros/flat_room").as_bool() ||
+      !node_->get_parameter("map_ros/blind_zone_free").as_bool()))
+    throw std::invalid_argument("Unknown pivot cells require strict flat-room RGB-D navigation");
   expl_manager_->object_map2d_->stop_review_gating_ = review_stop_;
   expl_manager_->object_map2d_->fused_review_gating_ = review_fused_;
   expl_manager_->object_map2d_->confidence_review_ = review_confidence_;
@@ -549,7 +562,8 @@ bool ExplorationFSM::confirmedTarget(int id) const
 bool ExplorationFSM::approachStillClear(const vector<Vector2d>& path) const
 {
   const auto& map = expl_manager_->sdf_map_;
-  if (body_planning_ && !bodyRoute(map).path(fd_->odom_pos_.head<2>(),fd_->odom_yaw_,path))
+  const auto base=fd_->odom_pos_.head<2>();
+  if (body_planning_ && !bodyRoute(map,base,unknown_pivot_).path(base,fd_->odom_yaw_,path))
     return false;
   return approachClear(fd_->odom_pos_.head<2>(), path, map->getResolution(),
       [&](const Vector2d& p) { Eigen::Vector2i cell; map->posToIndex(p,cell); return cell; },
@@ -629,12 +643,12 @@ void ExplorationFSM::checkFrontierRoute()
   const double now=std::chrono::duration<double>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
   const bool turn_blocked=body_planning_ && frontier_progress_.turning &&
-      !bodyRoute(map).pivot(base,fd_->odom_yaw_,frontier_progress_.heading);
+      !bodyRoute(map,base,unknown_pivot_).pivot(base,fd_->odom_yaw_,frontier_progress_.heading);
   const auto decision=turn_blocked ? FrontierProgress::INVALID :
       frontier_progress_.check(base,fd_->odom_yaw_,now,frontier_progress_s_,
       [&](const auto& suffix) {
         // The first projected point is a cross-track correction, not a new turn.
-        if (body_planning_ && !bodyRoute(map).path(base,fd_->odom_yaw_,suffix,2)) return false;
+        if (body_planning_ && !bodyRoute(map,base,unknown_pivot_).path(base,fd_->odom_yaw_,suffix,2)) return false;
         return approachClear(base,suffix,map->getResolution(),
             [&](const Vector2d& p) { Eigen::Vector2i c; map->posToIndex(p,c); return c; },
             [&](const Eigen::Vector2i& cell) { return map->planningFree(cell); },0.);
@@ -681,8 +695,8 @@ void ExplorationFSM::continuousPublish()
   // or remote-view route also needs a fresh grid check between 0.5 s plans.
   const auto& map=expl_manager_->sdf_map_;
   if (map->strictInflation() && !frontier_progress_.active && continuous_route_.mode==1) {
-    const auto body=bodyRoute(map);
     const Vector2d base=fd_->odom_pos_.head<2>();
+    const auto body=bodyRoute(map,base,unknown_pivot_);
     FrontierProgress remaining;
     std::vector<Vector2d> path;
     for (const auto& p:continuous_route_.points) path.emplace_back(p.x,p.y);
@@ -961,7 +975,7 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
   // Don't immediately send another frontier path already inside the
   // follower's arrival tolerance. Keep the separate final approach tolerance.
   const double min_leg=frontier_progress_s_>0. && result==FINAL_RESULT::EXPLORE ? .08 : .03;
-  const auto footprint=bodyRoute(map);
+  const auto footprint=bodyRoute(map,base,unknown_pivot_);
   SweptSearch search{footprint};
   const bool strict=map->strictInflation();
   if (strict && !r.pending.empty()) {
@@ -1081,7 +1095,8 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
     if (path.empty()) {
       // A single look back can reveal a different opening. Only issue FACE,
       // and only from a clear cell. The executor checks the whole swept body.
-      if (r.looked_back || !free(index(base))) return FINAL_RESULT::STUCKING;
+      if (r.looked_back || !(unknown_pivot_ ? footprint.centerAllowed(index(base),true)
+                                             : free(index(base)))) return FINAL_RESULT::STUCKING;
       r.active=false;
       r.looked_back=r.turning=true;
       const int side=r.preferred_turn ? r.preferred_turn : 1;

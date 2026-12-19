@@ -185,9 +185,11 @@ class TestRealSensors(unittest.TestCase):
                     self.assertTrue((data[3:]==round(65535/4.99)).all())
                     self.assertEqual(pose.header.frame_id, 'world')
                     self.assertEqual(pose.child_frame_id, 'camera_color_optical_frame')
-                    self.assertAlmostEqual(pose.pose.pose.position.z, .78 if fault=='rgbd' else .76)
+                    planar='--planar-depth' in options
+                    self.assertEqual(summary['planar_depth'],planar)
+                    self.assertAlmostEqual(pose.pose.pose.position.z, .78 if fault=='rgbd' and not planar else .76)
                     if fault=='rgbd':
-                        self.assertAlmostEqual(pose.pose.pose.position.y, .012)
+                        self.assertAlmostEqual(pose.pose.pose.position.y, 0. if planar else .012)
                         tracked = [s for s in statuses if s['state']=='tracking']
                         self.assertTrue(tracked)
                         self.assertTrue(all(s['source']=='rgbd' and s['time_is_synchronized'] for s in tracked))
@@ -221,6 +223,8 @@ class TestRealSensors(unittest.TestCase):
     def test_pending_frame_expiry_stops_stream(self): self.check_stream('phase-stall')
     def test_rgbd_source_and_observed_camera_pose_reach_ros(self): self.check_stream('rgbd')
     def test_delayed_visual_poses_keep_the_map_streaming(self): self.check_stream('rgbd','--dynamic-depth')
+    def test_flat_room_projection_uses_the_fixed_mount(self):
+        self.check_stream('rgbd','--dynamic-depth','--planar-depth')
     def test_sampled_map_and_pose_resume_after_expiry(self):
         self.check_stream('rgbd','--dynamic-depth','--visual-recovery','--rgbd-interval-ms','200')
     def test_camera_only_transient_stale_pair_is_dropped_then_resumes(self): self.check_stream('camera-only-gap')

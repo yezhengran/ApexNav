@@ -20,24 +20,36 @@ struct BodyRoute {
   // Strict profile only. Applies to the reference point, independently of
   // the physical rectangle, so the inflation radius is never added twice.
   std::function<bool(const Cell&)> center_free{};
+  // Only a zero-linear-speed pivot may use this exception. Keep the
+  // distance relative to current odometry even when testing future bends.
+  std::function<bool(const Cell&)> pivot_unknown{};
+  Point pivot_base=Point::Zero();
   static constexpr double half_length=TracerFootprint::half_length, axle=.13;
 
   Cell index(const Point& p) const {
     return ((p-origin)/res).array().floor().cast<int>();
   }
 
-  bool centerLine(const Point& a, const Point& b) const {
+  bool centerAllowed(const Cell& c, bool turning) const {
+    if (!center_free || center_free(c)) return true;
+    if (!turning || !pivot_unknown) return false;
+    const Point middle=origin+res*(c.cast<double>()+Point::Constant(.5));
+    return (middle-pivot_base).squaredNorm()<=1.+1e-12 && pivot_unknown(c);
+  }
+
+  bool centerLine(const Point& a, const Point& b, bool turning=false) const {
     if (!center_free) return true;
     if (!a.allFinite() || !b.allFinite() || !(res>=.02 && res<=.1) || (b-a).norm()>20.) return false;
     Cell last=index(a);
-    if (!center_free(last)) return false;
+    if (!centerAllowed(last,turning)) return false;
     const int n=std::max(1,int(std::ceil(2.*(b-a).norm()/res)));
     for (int i=1;i<=n;++i) {
       const Cell k=index(i==n ? b : Point(a+(b-a)*(double(i)/n)));
       if (k==last) continue;
-      if (!center_free(k)) return false;
+      if (!centerAllowed(k,turning)) return false;
       if (k.x()!=last.x() && k.y()!=last.y() &&
-          (!center_free(Cell(k.x(),last.y())) || !center_free(Cell(last.x(),k.y())))) return false;
+          (!centerAllowed(Cell(k.x(),last.y()),turning) ||
+           !centerAllowed(Cell(last.x(),k.y()),turning))) return false;
       last=k;
     }
     return true;
@@ -75,7 +87,7 @@ struct BodyRoute {
     for (int i=0;i<=steps;++i) {
       const double a=yaw+delta*i/steps;
       const Point next=center-axle*dir(a);
-      if (!centerLine(last,next) || !clearBox(next,a,half_length+pad,half_length+pad,pad)) return false;
+      if (!centerLine(last,next,true) || !clearBox(next,a,half_length+pad,half_length+pad,pad)) return false;
       last=next;
     }
     return true;

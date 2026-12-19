@@ -164,6 +164,10 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
                             progress=True,remote=True,compact=True,strict=True,hint=2)
 
+    def test_flat_pivot_keeps_candidate_guidance(self):
+        self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
+                            progress=True,remote=True,compact=True,strict=True,hint=2,local_pivot=True)
+
     def test_rejected_remote_candidate_never_guides_exploration(self):
         self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
                             progress=True,remote=True,compact=True,strict=True,hint=3)
@@ -187,7 +191,7 @@ class ContinuousNavigationROS(unittest.TestCase):
 
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
                        asynchronous=False, directional=False, progress=False, retreat=False, remote=False,
-                       compact=False,strict=False,hint=None):
+                       compact=False,strict=False,hint=None,local_pivot=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
@@ -197,7 +201,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                 # Widen the synthetic wall's preference band to cover the 50 cm stop pose.
                 *(['turn_replan:=true','planning_inflation:=0.85','soft_inflation:=true',
                    'height_policy:='+('binary20' if progress else 'observed20' if asynchronous else 'floor20')] if soft else []),
-                *(['frontier_progress_s:=5.0','visited_radius_m:=0.25','isolated_residuals:=true',
+                *(['unknown_pivot:=true'] if local_pivot else []),
+                *(['frontier_progress_s:=5.0','visited_radius_m:='+('0.30' if local_pivot else '0.25'),'isolated_residuals:=true',
                    'base_in_optical_y:=0.76','base_in_optical_z:=0.12'] if progress else []),
                 *(['async_mapping:=true','horizontal_range_m:=3.0'] if asynchronous else []),
                 *(['independent_target_range:=true','flat_room:=true','body_planning:=true',

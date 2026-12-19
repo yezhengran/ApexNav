@@ -12,6 +12,28 @@ int main() {
   const Vector2d start(0.,0.);
   BodyRoute compact=body;
   compact.body=tracerFootprint(true);
+  {
+    // An axle-offset pivot crosses an unknown cell. Only a local, uninflated
+    // unknown may pass. The same cell remains unusable for a straight leg.
+    auto turn=compact;
+    hit={70,70};
+    const Vector2i gap(0,-1);
+    turn.center_free=[&](Vector2i c){return c!=gap;};
+    assert(!turn.pivot(start,0.,M_PI/2));
+    turn.pivot_unknown=[&](Vector2i c){return c==gap;};
+    assert(turn.pivot(start,0.,M_PI/2));
+    assert(!turn.centerLine(start,{.025,-.025}));
+    turn.pivot_base={1.025,-.025};
+    assert(turn.pivot(start,0.,M_PI/2));
+    turn.pivot_base.x()+=.001;
+    assert(!turn.pivot(start,0.,M_PI/2));
+    turn.pivot_base=start;
+    hit={1,0};
+    assert(!turn.pivot(start,0.,M_PI/2));
+    hit={70,70};
+    turn.pivot_unknown=[](Vector2i){return false;};
+    assert(!turn.pivot(start,0.,M_PI/2));
+  }
   assert(compact.body.left==.20 && compact.body.right==.20 && compact.body.allowance==.12);
   for(int y:{6,-7}) {
     hit={18,y}; // Nearest cell edge 30 cm, inside 20 + 12 cm.

@@ -32,11 +32,15 @@ class GridSensors(ObservedFloor):
     self_mask = None
 
     def __init__(self,directory,*,measured_unknown=False,body_planning=False,blind_zone_free=False,
-                 compact_body=False):
+                 compact_body=False,near_free_m=0.,unknown_pivot=False):
         if compact_body and not (body_planning and measured_unknown):
             raise ValueError('Compact body requires body planning and independent clearance')
         if blind_zone_free and not (body_planning and measured_unknown):
             raise ValueError('Blind zones require the revised body and independent clearance grid')
+        if not 0. <= near_free_m <= .30 or ((near_free_m or unknown_pivot) and not blind_zone_free):
+            raise ValueError('Invalid near-field unknown-cell profile')
+        self.near_free_m=near_free_m
+        self.unknown_pivot=unknown_pivot
         self.blind_zone_free=blind_zone_free
         self.compact_body=compact_body
         self.last_clearance=None
@@ -121,9 +125,18 @@ class GridSensors(ObservedFloor):
         if not self.blind_zone_free:
             return unknown if retreat else unknown-self.seed
         current=(*pose['xy_m'],pose['yaw_rad'])
+        # Match SDFMap2D::markVisited at cell centres. The pivot rule is
+        # transient: it must not turn unobserved space into a forward route.
+        pivot=self.unknown_pivot and not retreat and command[0]==0 and command[1]!=0
+        radius=1. if pivot else self.near_free_m
+        if radius:
+            x,y=current[:2]
+            unknown={(i,j) for i,j in unknown if
+                     ((i+.5)*self.resolution-x)**2+((j+.5)*self.resolution-y)**2>radius**2+1e-12}
+            if not unknown:
+                return set()
         if command[0]<0:
-            # Keep the entire newly exposed rear strip subject to the rear check,
-            # even inside the startup rectangle. Do not move that rectangle.
+            # The startup rectangle cannot authorize a new rear strip.
             return unknown-self.footprint(*current)
         unresolved=unknown-self.seed
         if not unresolved or command==(0,0):

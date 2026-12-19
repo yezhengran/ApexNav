@@ -141,7 +141,7 @@ void MapROS::init()
   if (!node_->has_parameter("map_ros/visited_radius_m"))
     node_->declare_parameter("map_ros/visited_radius_m", 0.);
   visited_radius_m_=node_->get_parameter("map_ros/visited_radius_m").as_double();
-  if (!std::isfinite(visited_radius_m_) || visited_radius_m_<0. || visited_radius_m_>.25)
+  if (!std::isfinite(visited_radius_m_) || visited_radius_m_<0. || visited_radius_m_>.30)
     throw std::invalid_argument("Invalid visited radius");
   if (!node_->has_parameter("map_ros/blind_zone_free"))
     node_->declare_parameter("map_ros/blind_zone_free",false);
@@ -185,6 +185,8 @@ void MapROS::init()
   if (!node_->has_parameter("map_ros/flat_room"))
     node_->declare_parameter("map_ros/flat_room", false);
   flat_room_=node_->get_parameter("map_ros/flat_room").as_bool();
+  if (visited_radius_m_>.25 && !(flat_room_ && blind_zone_free_))
+    throw std::invalid_argument("Extended base coverage requires flat-room blind-zone handling");
   if (flat_room_ && !binary20_)
     throw std::invalid_argument("Flat room requires physical RGB-D binary20");
   if (async_mapping_ && (!observed20_ || !node_->has_parameter("navigation.turn_replan") ||

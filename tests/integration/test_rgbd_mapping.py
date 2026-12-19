@@ -69,11 +69,15 @@ class RgbdMappingROS(unittest.TestCase):
     def test_compact_body_bounds_the_inspected_start_rectangle(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True,blind=True,compact=True)
 
+    def test_flat_room_disc_follows_the_current_base_to_thirty_cm(self):
+        self.floor_sequence(True,observed=True,asynchronous=True,binary=True,visited=True,blind=True,
+                            compact=True,radius=.30)
+
     def test_level_room_and_far_target_keep_geometry_separate(self):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,room=True)
 
     def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False,
-                       residual=False,blind=False,room=False,compact=False,soft_cells=6,strict=False):
+                       residual=False,blind=False,room=False,compact=False,soft_cells=6,strict=False,radius=.25):
         policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
@@ -85,7 +89,8 @@ class RgbdMappingROS(unittest.TestCase):
                 *(['blind_zone_free:=true','body_planning:=true'] if blind else []),
                 *(['compact_body:=true'] if compact else []),
                 *(['body_planning:=true','strict_inflation:=true','planning_inflation:=0.45'] if strict else []),
-                *(['visited_radius_m:=0.25','base_in_optical_x:=0.15',
+                *(['flat_room:=true'] if radius>.25 else []),
+                *([f'visited_radius_m:={radius}','base_in_optical_x:=0.15',
                    'base_in_optical_z:=0.76'] if visited else []),
                 *(['soft_inflation:=true',f'planning_inflation:={soft_cells*.05:.2f}'] if soft else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
@@ -288,7 +293,7 @@ class RgbdMappingROS(unittest.TestCase):
                     # One real floor pixel, otherwise a blind area. The disc
                     # follows the base origin, 15 cm ahead of the camera.
                     y,x=np.indices(g['grid'].shape)*.05-10.+.025
-                    disc=(x-.15)**2+y**2 <= .25**2+1e-12
+                    disc=(x-.15)**2+y**2 <= radius**2+1e-12
                     if blind:
                         sides=(abs(y)<.60) if compact else (y>=-.68)&(y<=.73)
                         disc|=(x>=-.58)&(x<=.78)&sides
@@ -299,12 +304,12 @@ class RgbdMappingROS(unittest.TestCase):
                     self.assertEqual(raw[202,202],-1)
 
                     # Move and rotate the mount 90 degrees. No filling along
-                    # the unobserved jump. Include grid centers exactly 25 cm away.
+                    # the unobserved jump. Include grid centers exactly at the radius.
                     od.pose.pose.position.x,od.pose.pose.position.y=1.025,.025
                     q=od.pose.pose.orientation
                     q.x=q.y=2**-.5
                     g=publish(frame)
-                    disc|=(x-1.025)**2+(y-.175)**2 <= .25**2+1e-12
+                    disc|=(x-1.025)**2+(y-.175)**2 <= radius**2+1e-12
                     raw=guard.grid()['grid']
                     self.assertEqual(np.count_nonzero(raw==0),2)
                     np.testing.assert_array_equal(g['grid']==0,disc|(raw==0))
@@ -314,6 +319,18 @@ class RgbdMappingROS(unittest.TestCase):
                     q.x,q.y=1.,0.
                     g=publish(frame)
                     np.testing.assert_array_equal(g['grid']==0,disc|(raw==0))
+                    if radius>.25:
+                        # Flat-room mode discards below-floor samples. Give
+                        # this exposure real evidence elsewhere to publish.
+                        mixed=np.full_like(frame,round(.86/4.99*65535))
+                        mixed[41,107]=round(.66/4.99*65535)
+                        g=publish(mixed)
+                        self.assertEqual(guard.grid()['grid'][202,204],50)
+                        self.assertEqual(guard.grid()['grid'][202,202],-1)
+                        g=publish(np.full_like(frame,round(.55/4.99*65535)))
+                        self.assertEqual(state(.12),100)
+                        self.assertEqual(guard.grid()['grid'][202,202],100)
+                        return
 
                 # Low returns are distinct from unobserved cells even in
                 # the operator-checked starting area. Only planning differs.

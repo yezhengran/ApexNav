@@ -44,6 +44,13 @@ class SnapshotReader:
         self.pool.shutdown(wait=True, cancel_futures=True)
 
 
+def mapping_pose(mount, receiver, stamp, base_xy_yaw, planar_depth):
+    """Use the same depth-time planar base and rigid mount as TF on level floors."""
+    if not planar_depth and receiver is not None and receiver.source == 'rgbd':
+        return receiver.camera_at(stamp)
+    return mount.world_pose(*base_xy_yaw)
+
+
 def mapping_depth(depth, dynamic=False):
     """Encode the physical grid input; 0 is missing, 65535 is background-only."""
     import numpy as np
@@ -98,6 +105,8 @@ def arguments(argv=None):
     parser.add_argument('--direct-visual', action='store_true',
         help='Publish RGB-D odometry and depth from a single camera session')
     parser.add_argument('--dynamic-depth', action='store_true')
+    parser.add_argument('--planar-depth', action='store_true',
+                        help='Use fixed mounting height and orientation on verified level floors')
     parser.add_argument('--visual-recovery', action='store_true')
     parser.add_argument('--rgbd-interval-ms', type=int, choices=(100,200), default=100)
     parser.add_argument('--camera-only', action='store_true',
@@ -105,6 +114,8 @@ def arguments(argv=None):
     parser.add_argument('--publish-map-depth', action='store_true',
         help='Also send rectified map depth and the exposure-time optical pose in camera-only mode')
     args = parser.parse_args(argv)
+    if args.planar_depth and not (args.direct_visual and args.dynamic_depth):
+        parser.error('Planar depth requires streaming RGB-D odometry')
     if (args.visual_recovery or args.rgbd_interval_ms != 100) and not (args.direct_visual and args.dynamic_depth):
         parser.error('Timed recovery and sampling require adaptive visual mapping')
     if args.direct_visual and (args.camera_only or args.odometry_source != 'environment'):
@@ -344,9 +355,9 @@ def run(args):
                     if time.monotonic()-self.last_camera < (2. if args.visual_recovery else .5) or time.monotonic()-self.started<3:
                         return  # Wait for two real poses bracketing exposure; never extrapolate.
                     raise
-                translation, quaternion = mount.world_pose(dx, dy, dyaw)
-                if environmental and receiver.source == 'rgbd':
-                    translation, quaternion = receiver.camera_at(frame['depth_stamp'])
+                translation, quaternion = mapping_pose(
+                    mount, receiver if environmental else None, frame['depth_stamp'],
+                    (dx, dy, dyaw), args.planar_depth)
                 rgb, depth = rectify_rgbd(frame['rgb'], frame['depth'], frame['intrinsic'], frame['distortion'])
                 rgb_msg = self.bridge.cv2_to_imgmsg(rgb, 'rgb8')
                 rgb_msg.header.frame_id, rgb_msg.header.stamp = 'camera_color_optical_frame', stamp(frame['stamp'])
@@ -411,7 +422,7 @@ def run(args):
     finally:
         receiver.close()
         summary = dict(frames=0, odometry_samples=0, error=failure, interrupted=interrupted,
-            diagnostic_calibration=mount.diagnostic_only, starts_motion=False)
+            diagnostic_calibration=mount.diagnostic_only, starts_motion=False, planar_depth=args.planar_depth)
         if node is not None:
             if rclpy.ok():
                 node.stop.publish(Empty())
