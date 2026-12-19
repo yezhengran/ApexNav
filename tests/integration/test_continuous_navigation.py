@@ -439,12 +439,15 @@ class ContinuousNavigationROS(unittest.TestCase):
                     if fault == 'settling':
                         script = SETTLING_CHILD
                     grid_fault=fault in ('grid-delay','grid-edge','grid-and-pose')
-                    camera_only=grid_fault or fault=='frame-gap'
+                    camera_only=grid_fault or fault in ('frame-gap','async-can-delay')
                     recover = camera_only or fault in ('visual-delay','no-replan','control-delay')
                     if recover:
                         script = GRID_CHILD if camera_only else RECOVERY_CHILD
-                    if fault == 'control-delay':
-                        script = script.replace("'visual-delay','no-replan'", "'visual-delay','no-replan','control-delay'").replace(
+                    if fault == 'async-can-delay':
+                        script = script.replace("'--continuous',",
+                            "'--continuous','--async-can-receive','--measured-unknown','--recovery-seconds','12',")
+                    if fault in ('control-delay','async-can-delay'):
+                        script = script.replace("'visual-delay','no-replan'", "'visual-delay','no-replan','control-delay','async-can-delay'").replace(
                             "if io.x>.006 and not hasattr(self,'freeze'):", "if False:").replace(
                             "        self.check(pose,cmd)", """        if IO.instance.x>.006 and not hasattr(self,'lag'):
             self.lag=True
@@ -461,7 +464,10 @@ class ContinuousNavigationROS(unittest.TestCase):
                         rclpy.spin_once(node,timeout_sec=.02)
                     self.assertTrue((run/'ready.json').exists())
                     start=time.monotonic();last=0.
-                    while child.poll() is None and time.monotonic()-start<(13 if fault in ('persistent','turn-blocked') else 6):
+                    # Keep the synthetic planner on HOLD beyond the old 6 s budget.
+                    delayed_plan=fault=='async-can-delay'
+                    timeout=13 if delayed_plan or fault in ('persistent','turn-blocked') else 6
+                    while child.poll() is None and time.monotonic()-start<timeout:
                         elapsed=time.monotonic()-start
                         if elapsed-last>.08:
                             last=elapsed;stamp=node.get_clock().now()
@@ -474,7 +480,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     revision=1
                                     if any(s.reason=='visual_timeout' for s in statuses):
                                         revision,mode,reason=2,0,'visual_recovery'
-                                    if fault!='no-replan' and any(s.reason=='visual_ready' for s in statuses):
+                                    if (fault!='no-replan' and (not delayed_plan or elapsed>=8.)
+                                            and any(s.reason=='visual_ready' for s in statuses)):
                                         revision,mode,reason=3,1,'navigation'
                                 pub.publish(ContinuousRoute(header=Header(stamp=stamp.to_msg(),frame_id='world'),
                                     episode_token=42,route_id=revision,reason=reason,
@@ -482,7 +489,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                                     points=[Point(x=0.,y=0.),Point(x=1.,y=.12 if fault=='smooth' else 0.)]))
                             beat.publish(String(data=json.dumps(dict(token=42,stamp_ns=stamp.nanoseconds))))
                         if fault in ('ok','recover','pose-gap','turn-recover','smooth','settling') and elapsed>3.:stop.publish(Empty())
-                        if recover and fault!='no-replan' and elapsed>4.:stop.publish(Empty())
+                        if recover and fault!='no-replan' and elapsed>(10. if delayed_plan else 4.):stop.publish(Empty())
                         rclpy.spin_once(node,timeout_sec=.01)
                     if child.poll() is None: child.terminate();child.wait(timeout=4)
                     log.seek(0);detail=log.read()
@@ -522,9 +529,18 @@ class ContinuousNavigationROS(unittest.TestCase):
                                 self.assertEqual(event['stage'],'footprint' if fault=='grid-edge' else 'follower')
                                 self.assertGreater(event['new_stamp_s'],event['expired_stamp_s'])
                                 self.assertEqual((event['hold_route'],event['new_route']),(2,3))
-                            if fault == 'control-delay':
+                            if fault in ('control-delay','async-can-delay'):
                                 m=json.loads((run/'continuous-metrics.json').read_text())
                                 self.assertEqual(m['early_brakes'], 1)
+                                if fault=='async-can-delay':
+                                    self.assertTrue(m['async_can_receive'])
+                                    self.assertIsNone(m['can_reader_error'])
+                                    self.assertGreater(held[-1]['stamp_ns']-held[0]['stamp_ns'],6_000_000_000)
+                                    self.assertTrue(all(t['controller_cpu_s']>=0 for t in m['slow_ticks']))
+                                    self.assertGreater(m['can_polls'],100)
+                                    self.assertLess(m['max_can_poll_gap_s'],.10)
+                                    self.assertEqual(m['recovery_seconds'],12)
+                                    self.assertGreater(resumed[0]['grid_stamp_s'],held[0]['grid_stamp_s'])
                                 self.assertTrue(any(t['geometry_s'] >= .1 for t in m['slow_ticks']))
                     elif fault=='settling':
                         self.assertTrue(report['completed'],detail)
@@ -595,6 +611,7 @@ class ContinuousNavigationROS(unittest.TestCase):
     def test_pose_receiver_expires_while_waiting_for_map(self):self.stream('grid-and-pose')
     def test_rgbd_gap_stays_stopped_through_rematch_and_replan(self):self.stream('frame-gap')
     def test_slow_control_brakes_then_resumes_only_after_replanning(self):self.stream('control-delay')
+    def test_async_feedback_during_delayed_control_requires_new_route(self):self.stream('async-can-delay')
     def test_visual_delay_without_replan_exits_at_zero(self):self.stream('no-replan')
     def test_smooth_tracking_records_routes_and_limits_forward_steering(self):self.stream('smooth')
     def test_stream_obstacle_rejects_before_nonzero_can(self):self.stream('obstacle')

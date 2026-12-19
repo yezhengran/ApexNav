@@ -1,6 +1,8 @@
 """Streaming branch of the single, locked CAN executor (never a second owner)."""
+import copy
 import json
 import math
+import threading
 import time
 
 from .action_execution import StopProbe, CollisionBlocked, PoseTimingError, PoseBacklogWait, GridTimingError
@@ -9,10 +11,70 @@ from .continuous_control import Follower
 from .environment_pose import ADAPTIVE_VISUAL_AGE_MS, relative_motion
 
 
+class CanFeedbackReader:
+    """Own RX only during continuous control. TX stays with CommandWatchdog."""
+
+    def __init__(self, io, watchdog):
+        self.io, self.watchdog = io, watchdog
+        self.quit = threading.Event()
+        self.worker = threading.Thread(target=self._run, name='can-feedback', daemon=True)
+        self.failure = None
+        self.turning = False
+        self.polls = 0
+        self.max_gap_s = 0.
+        self.current = None
+
+    def _record(self):
+        now = time.monotonic()
+        self.io.feedback.check(now, commanded=True)
+        # Values and timestamps are immutable tuples. Give the controller
+        # its own dictionary so a later receive cannot alter this tick.
+        snapshot = copy.copy(self.io.feedback)
+        snapshot.latest = self.io.feedback.latest.copy()
+        if self.current is not None:
+            self.max_gap_s = max(self.max_gap_s, now-self.current[0])
+        self.current = (now, snapshot)
+        self.polls += 1
+
+    def start(self):
+        self.io.receive(0)
+        self._record()
+        self.worker.start()
+
+    def _run(self):
+        try:
+            while not self.quit.is_set():
+                self.io.feedback.turning = self.turning
+                self.io.receive(0)
+                self._record()
+                self.quit.wait(.005)
+        except Exception as exc:
+            # Queued frames, invalid data and bus errors remain hard faults.
+            self.failure = exc
+            self.watchdog.trip(f'CAN receiver: {exc}')
+
+    def sample(self):
+        if self.failure is not None: raise self.failure
+        if not self.worker.is_alive() or self.current is None:
+            raise StopProbe('CAN feedback receiver stopped')
+        stamp, feedback = self.current
+        now = time.monotonic()
+        if not 0 <= now-stamp <= .10:
+            raise StopProbe('CAN feedback receiver is not keeping up')
+        feedback.check(now, commanded=True)
+        return feedback
+
+    def close(self):
+        # Nonblocking receive is bounded to 512 packets. Relinquish the
+        # socket before the normal final stop verification reads it.
+        self.quit.set()
+        if self.worker.ident is not None: self.worker.join()
+
+
 class VisualRecovery:
     """Stop on stale visual odometry. Resume only after a planner hold and a new revision."""
     def __init__(self, seconds=3):
-        if seconds not in (3,6): raise ValueError('Invalid visual recovery budget')
+        if seconds not in (3,6,12): raise ValueError('Invalid visual recovery budget')
         self.seconds = seconds
         self.started = self.ready_route = None
         self.poses = 0
@@ -21,6 +83,7 @@ class VisualRecovery:
         self.grid_count = self.grid_completed = 0
         self.grid_after = self.grid_fault = None
         self.grid_events = []
+        self.brake_after = None
         self.last_rematch = 0.
         self.rematch_pending = False
         self.rematch_events = []
@@ -44,6 +107,10 @@ class VisualRecovery:
         self.poses = 0
         self.sequence = pose['sequence']
         self.ready_route = None
+
+    def after_brake(self, now, pose, stamp):
+        self.brake_after = stamp
+        self.interrupt(now, pose)
 
     def hold(self, now, pose, route, waiting):
         # The marker persists on all poses in the new segment. Even when
@@ -71,12 +138,14 @@ class VisualRecovery:
             raise StopProbe('Visual recovery timed out waiting for a fresh route')
         if self.grid_after is not None and pose.get('collision_stamp_s',0.)<=self.grid_after:
             waiting = True
+        if self.brake_after is not None and pose.get('collision_stamp_s',0.) <= self.brake_after:
+            waiting = True
         if self.rematch_pending and pose.get('collision_stamp_s',0.) <= self.last_rematch:
             waiting = True
         if waiting or expired or stale_route:
             self.interrupt(now, pose)
         elif self.ready_route is not None and route and route['id'] > self.ready_route:
-            if (self.grid_after is not None or self.rematch_pending) and route['mode']==0:
+            if (self.grid_after is not None or self.rematch_pending or self.brake_after is not None) and route['mode']==0:
                 return True  # visual_replan is a HOLD, not a motion plan.
             if self.rematch_pending:
                 self.rematch_events[-1].update(replanned_s=now, new_stamp_s=pose['collision_stamp_s'],
@@ -90,6 +159,7 @@ class VisualRecovery:
             # The old route is invalid. Even the first new command is held
             # for one tick so the next iteration rechecks all sensors.
             self.started = self.ready_route = None
+            self.brake_after = None
             self.completed += 1
         elif pose['sequence'] > self.sequence and pose['exposure_monotonic_s'] >= self.started:
             self.sequence = pose['sequence']
@@ -99,7 +169,7 @@ class VisualRecovery:
     def status(self, route, stopped, feedback, pose):
         if self.started is None:
             return ''
-        if ((self.grid_after is not None or self.rematch_pending) and self.ready_route is not None and route
+        if ((self.grid_after is not None or self.rematch_pending or self.brake_after is not None) and self.ready_route is not None and route
                 and route['id']>self.ready_route and route['mode']==0):
             return ''  # Planner already accepted the handshake and is replanning.
         if (stopped and self.poses >= 3 and route and route['mode'] == 0
@@ -197,6 +267,7 @@ def run_stream(node, args, io, sensors, cancelled):
         alternative_turns=args.motion_profile == 'navigation' and getattr(args,'collision_source',None)!='rgbd-grid',
         smooth_tracking=args.smooth_tracking, grid_only=getattr(args,'collision_source',None)=='rgbd-grid')
     watchdog = CommandWatchdog(io, early_brake=args.visual_recovery)
+    reader = CanFeedbackReader(io,watchdog) if args.async_can_receive else None
     watchdog.start()
     zero_since = zero_pose = None
     published = 0.
@@ -206,19 +277,25 @@ def run_stream(node, args, io, sensors, cancelled):
     pose_wait = PoseBacklogWait()
     receiver_wait_ticks = 0
     recovery = VisualRecovery(args.recovery_seconds) if args.visual_recovery else None
-    settling = (SettlingHold(3 if args.recovery_seconds==6 else 2) if args.localization_source == 'rgbd' and args.smooth_tracking
+    settling = (SettlingHold(3 if args.recovery_seconds>=6 else 2) if args.localization_source == 'rgbd' and args.smooth_tracking
                 and args.dynamic_obstacles else None)
     slow_ticks = []
+    previous_cpu = time.thread_time()
     try:
         logged_route = -1
+        if reader: reader.start()
         with ((args.output/'continuous.jsonl').open('w') as log,
               (args.output/'routes.jsonl').open('w') as routes):
             while not cancelled():
                 tick = time.monotonic()
                 previous_tx = watchdog.tick
                 if state['error']: raise StopProbe(state['error'])
-                io.receive(0)
-                io.feedback.check(time.monotonic(), commanded=True)
+                if reader:
+                    feedback = reader.sample()
+                else:
+                    io.receive(0)
+                    feedback = io.feedback
+                    feedback.check(time.monotonic(), commanded=True)
                 pose = None
                 current_route = state['route']
                 try:
@@ -248,7 +325,7 @@ def run_stream(node, args, io, sensors, cancelled):
                     waiting_for_pose = True
                     command = (0, 0)
                 zero_only = settling is not None and settling.required(
-                    time.monotonic(), zero_since, io.feedback, pose, waiting=waiting_for_pose)
+                    time.monotonic(), zero_since, feedback, pose, waiting=waiting_for_pose)
                 resumes = recovery.completed if recovery else 0
                 recovering = recovery is not None and recovery.hold(tick,pose,current_route,waiting_for_pose)
                 if zero_only or recovering:
@@ -292,24 +369,33 @@ def run_stream(node, args, io, sensors, cancelled):
                 if cancelled(): break
                 resume = recovery is not None and recovery.completed > resumes
                 try:
+                    if reader: feedback = reader.sample()
                     sent = watchdog.send(*command, resume=resume)
                 finally:
                     end = time.monotonic()
+                    cpu = time.thread_time()
                     if end-previous_tx >= .04:
                         slow_ticks.append(dict(t=tick, tx_gap_s=end-previous_tx,
+                            controller_cpu_s=cpu-previous_cpu,
                             before_loop_s=tick-previous_tx, inputs_s=inputs_ready-tick,
                             control_s=control_ready-inputs_ready, checks_and_send_s=end-control_ready,
                             geometry_s=geometry_end-geometry_start if geometry_end is not None else 0.,
                             early_brakes=watchdog.brake_count, fault=watchdog.reason))
+                    previous_cpu = cpu
                 if not sent:
                     # The independent guard already stopped the chassis.
                     # Discard this tick's command and require fresh observations,
                     # a verified pause and a new plan before releasing the lock.
-                    recovery.interrupt(watchdog.tick, pose)
+                    if reader:
+                        recovery.after_brake(watchdog.tick,pose,time.time())
+                    else:
+                        recovery.interrupt(watchdog.tick, pose)
                     waiting_for_pose = recovering = True
                     command = (0, 0)
                 follower.accept_command(command, tick)
-                io.feedback.turning = command[0] == 0 and command[1] != 0
+                turning = command[0] == 0 and command[1] != 0
+                if reader: reader.turning = turning
+                else: feedback.turning = turning
                 if command != (0, 0): zero_since = None
                 if command == (0, 0) and zero_since is None:
                     zero_since = watchdog.tick
@@ -322,7 +408,7 @@ def run_stream(node, args, io, sensors, cancelled):
                 stopped = False
                 if not waiting_for_pose and zero_since is not None:
                     if zero_only:
-                        stopped = settling.confirmed(io.feedback, pose, time.monotonic())
+                        stopped = settling.confirmed(feedback, pose, time.monotonic())
                     elif not settling or post_stop_sample(pose, zero_since, time.monotonic()):
                         if zero_pose is None:
                             zero_pose = dict(pose)
@@ -330,12 +416,12 @@ def run_stream(node, args, io, sensors, cancelled):
                             delta = relative_motion(zero_pose, pose)
                             if delta['displacement_m'] > .02 or abs(delta['angle_deg']) > 1.:
                                 zero_since, zero_pose = tick, None if settling else dict(pose)
-                            elif not settling or quiet_interval(io.feedback, zero_pose, pose, zero_since):
-                                io.feedback.check(time.monotonic(), stationary=True, commanded=True)
+                            elif not settling or quiet_interval(feedback, zero_pose, pose, zero_since):
+                                feedback.check(time.monotonic(), stationary=True, commanded=True)
                                 stopped = True
                 if tick-published >= .1:
                     published = tick
-                    recovery_reason = recovery.status(current_route,stopped,io.feedback,pose) if recovery else ''
+                    recovery_reason = recovery.status(current_route,stopped,feedback,pose) if recovery else ''
                     if recovery_reason:
                         stopped = recovery_reason == 'visual_ready'
                     status = ContinuousStatus(episode_token=args.task_token,
@@ -358,13 +444,20 @@ def run_stream(node, args, io, sensors, cancelled):
                     log.flush()
                 time.sleep(max(0., .02-(time.monotonic()-tick)))
     finally:
-        watchdog.trip('Continuous stream ended')
-        watchdog.close()
+        try:
+            watchdog.trip('Continuous stream ended')
+        finally:
+            if reader: reader.close()
+            watchdog.close()
         (args.output/'continuous-metrics.json').write_text(json.dumps(dict(
             distance_m=follower.distance, turn_deg=math.degrees(follower.turn), smooth_tracking=args.smooth_tracking,
             raw_pose_path_length_m=follower.raw_distance, raw_absolute_turn_rad=follower.raw_turn,
             command_distance_m=follower.command_distance, command_turn_rad=follower.command_turn,
             settling_holds=settling.count if settling else 0,
+            async_can_receive=reader is not None,
+            can_polls=reader.polls if reader else 0,
+            max_can_poll_gap_s=reader.max_gap_s if reader else None,
+            can_reader_error=str(reader.failure) if reader and reader.failure else None,
             recovery_seconds=recovery.seconds if recovery else 0,
             settle_seconds=settling.seconds if settling else 0,
             visual_holds=recovery.count if recovery else 0,

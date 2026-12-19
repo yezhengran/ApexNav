@@ -3,6 +3,7 @@ import contextlib
 import io
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -12,9 +13,10 @@ import numpy as np
 from real_world_test_example import navigation_session as session
 from real_world_test_example.action_execution import (
     CollisionBlocked, StopProbe, PoseTimingError, GridTimingError, validate_grid_time)
-from real_world_test_example.action_executor_node import arguments, check_starting_footprint
+from real_world_test_example.action_executor_node import arguments, check_starting_footprint, Feedback
+from real_world_test_example.tracer_move_10cm import QueuedCanFrame
 from real_world_test_example.continuous_control import Follower
-from real_world_test_example.continuous_executor import VisualRecovery
+from real_world_test_example.continuous_executor import CanFeedbackReader, VisualRecovery
 from real_world_test_example.environment_pose import EnvironmentReceiver
 from real_world_test_example.probe_sensors import ProbeSensors
 from real_world_test_example.rgbd_grid_navigation import GridSensors, INFLATION
@@ -26,6 +28,65 @@ def visual(now,wall):
         coordinate_frame='world',state='tracking',localization_mode='rgbd_direct',adaptive_visual=True,
         sequence=2,xy_m=[0.,0.],yaw_rad=0.,exposure_monotonic_s=now,exposure_wall_s=wall,
         collision_stamp_s=wall,drive_axle_offset_m=[.13,0.])
+
+
+class FeedbackReaderTests(unittest.TestCase):
+    def setUp(self):
+        self.io=Mock(feedback=Feedback())
+        self.watchdog=Mock()
+        self.reader=CanFeedbackReader(self.io,self.watchdog)
+        self.addCleanup(self.reader.close)
+
+    def update(self,wait):
+        self.assertEqual(wait,0)
+        now=time.monotonic()
+        self.io.feedback.update(0x211,bytes.fromhex('0001010c00000000'),now)
+        self.io.feedback.update(0x221,bytes(8),now)
+        self.io.feedback.update(0x311,bytes(8),now)
+
+    def test_independent_receiver_keeps_a_consistent_snapshot_and_joins(self):
+        polled=threading.Event()
+        def receive(wait):
+            self.update(wait)
+            if self.reader.polls>=3: polled.set()
+        self.io.receive.side_effect=receive
+        self.reader.start()
+        before=self.reader.sample()
+        old=before.latest[0x221]
+        self.assertTrue(polled.wait(1.))
+        self.assertGreater(self.reader.sample().latest[0x221][1],old[1])
+        self.assertEqual(before.latest[0x221],old)
+        self.reader.close()
+        self.assertFalse(self.reader.worker.is_alive())
+        self.watchdog.trip.assert_not_called()
+        with self.assertRaisesRegex(StopProbe,'stopped'): self.reader.sample()
+
+    def test_queued_frame_and_missing_feedback_both_latch_stop(self):
+        for queued in (True,False):
+            with self.subTest(queued=queued):
+                reader=CanFeedbackReader(self.io,self.watchdog)
+                def receive(wait):
+                    self.update(wait)
+                    if not reader.polls: return
+                    if queued: raise QueuedCanFrame('queued')
+                    self.io.feedback.latest.pop(0x221)
+                self.io.receive.side_effect=receive
+                reader.start()
+                reader.worker.join(1.)
+                reader.close()
+                self.watchdog.trip.assert_called_once()
+                self.watchdog.reset_mock()
+                with self.assertRaisesRegex(QueuedCanFrame if queued else StopProbe,
+                                            'queued' if queued else 'Missing/stale'):
+                    reader.sample()
+
+    def test_stalled_receiver_cannot_supply_motion(self):
+        self.update(0)
+        self.reader._record()
+        now=self.reader.current[0]
+        with patch.object(self.reader.worker,'is_alive',return_value=True), \
+                patch('time.monotonic',return_value=now+.101):
+            with self.assertRaisesRegex(StopProbe,'not keeping up'):self.reader.sample()
 
 
 class GridMode(unittest.TestCase):
@@ -41,13 +102,18 @@ class GridMode(unittest.TestCase):
 
     def test_async_camera_defaults_and_legacy_replay(self):
         new=session.arguments(['--rgbd-only'])
-        self.assertEqual((new.async_mapping,new.horizontal_range_m,new.recovery_seconds),(True,3.,6))
+        self.assertEqual((new.async_mapping,new.horizontal_range_m,new.recovery_seconds),(True,3.,12))
+        self.assertTrue(new.async_can_receive)
+        old=session.arguments(['--rgbd-only','--no-async-can-receive','--recovery-seconds','6'])
+        self.assertEqual((old.async_can_receive,old.recovery_seconds),(False,6))
         for flags in (['--rgbd-only','--height-policy','floor20'],
                       ['--rgbd-only','--no-async-mapping','--horizontal-range-m','0'],
                       ['--no-rgbd-only']):
             prev=session.arguments(flags)
             self.assertEqual((prev.async_mapping,prev.horizontal_range_m,prev.recovery_seconds),(False,0.,3))
-        for flags in (['--no-rgbd-only','--async-mapping'],['--height-policy','legacy','--horizontal-range-m','2'],
+            self.assertFalse(prev.async_can_receive)
+        for flags in (['--no-rgbd-only','--async-can-receive'],['--no-visual-recovery','--recovery-seconds','12'],
+                      ['--no-rgbd-only','--async-mapping'],['--height-policy','legacy','--horizontal-range-m','2'],
                       ['--horizontal-range-m','nan'],['--horizontal-range-m','-1'],['--horizontal-range-m','5']):
             with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
                 session.arguments(flags)
@@ -260,6 +326,30 @@ class GridMode(unittest.TestCase):
         r.grid_timeout(15.,p,GridTimingError(p,104.,105.),'follower')
         r.grid_timeout(20.,p,GridTimingError(p,109.,110.),'follower')
         with self.assertRaisesRegex(StopProbe,'timed out'):r.hold(21.,p,hold,True)
+
+    def test_brake_waits_for_new_grid_and_route_beyond_six_seconds(self):
+        r=VisualRecovery(12)
+        p=dict(visual(10.,100.),visual_recovery=True)
+        r.after_brake(10.,p,100.)
+        hold=dict(mode=0,reason='visual_recovery',id=12)
+        feedback=Mock(last_motion_stamp=None,latest={0x221:(None,19.)})
+        for i in range(8):
+            t=18.+i*.1
+            p.update(sequence=5+i,exposure_monotonic_s=t)
+            if i>=5:p['collision_stamp_s']=t+90.
+            self.assertTrue(r.hold(t,p,hold,False))
+            if i<7:self.assertEqual(r.status(hold,True,feedback,p),'visual_timeout')
+        self.assertEqual(r.status(hold,True,feedback,p),'visual_ready')
+        interim=dict(mode=0,reason='visual_replan',id=13)
+        self.assertTrue(r.hold(18.75,p,interim,False))
+        self.assertIsNotNone(r.brake_after)
+        path=dict(mode=1,reason='navigation',id=14)
+        self.assertTrue(r.hold(18.8,p,path,False))
+        self.assertIsNone(r.brake_after)
+        self.assertFalse(r.hold(18.85,p,path,False))
+        r.after_brake(19.,p,109.)
+        r.after_brake(30.,p,120.)
+        with self.assertRaisesRegex(StopProbe,'timed out'):r.hold(31.,p,hold,True)
 
     def test_recovery_deadline_not_extended_by_repeated_expiry(self):
         r=VisualRecovery()

@@ -39,6 +39,7 @@ def arguments(argv=None):
     p.add_argument('--require-soft-inflation', action='store_true')
     p.add_argument('--require-turn-replan', action='store_true')
     p.add_argument('--visual-recovery', action='store_true')
+    p.add_argument('--recovery-seconds', type=int, choices=(3,6,12), default=3)
     p.add_argument('--output', type=Path)
     p.add_argument('--budget-cny', type=float, default=1.)
     p.add_argument('--budget-ledger', type=Path,
@@ -54,6 +55,8 @@ def arguments(argv=None):
     p.add_argument('--localization-status-topic', default='/real_world/localization_status')
     a = p.parse_args(argv)
     if a.continuous and not a.navigate: p.error('--continuous requires --navigate')
+    if a.recovery_seconds > 3 and not (a.visual_recovery and a.require_async_mapping):
+        p.error('Extended visual recovery requires asynchronous RGB-D mapping')
     if a.visual_recovery and not (a.continuous and a.require_dynamic_depth):
         p.error('Visual recovery requires continuous RGB-D mapping')
     if a.require_stable_approach and not a.continuous: p.error('--require-stable-approach needs --continuous')
@@ -413,7 +416,7 @@ def run(args):
 
             retries = apply_observation(ApplyObservation.Request(observation=packet), send,
                 wait_for_map if args.continuous and args.require_dynamic_depth else None,
-                recovery_seconds=(7. if args.require_async_mapping else 4.) if args.visual_recovery else 1.)
+                recovery_seconds=args.recovery_seconds+1. if args.visual_recovery else 1.)
             self.wait(lambda: view.last_association == step)
             (args.output/f'observation-{step:06d}.json').write_text(json.dumps(dict(
                 task_token=token, observation_id=step, capture_stamp=frame.stamp,
