@@ -25,7 +25,8 @@ public:
 
   template<class Cloud>
   void update(const Cloud& points, const Eigen::Vector2d& origin, double resolution,
-              int nx, int ny, double max_height, bool height20=false, bool observed20=false) {
+              int nx, int ny, double max_height, bool height20=false, bool observed20=false,
+              bool binary20=false) {
     visible.clear();
     observed_unknown.clear();
     if (height20) uncertain.resize(nx*ny, 0);
@@ -63,9 +64,10 @@ public:
         visible.push_back(i);
         if (height20) uncertain[i]=NONE;
       } else if (height20 && (cells[i]==LOW || cells[i]==BELOW)) {
-        // Never treat a low hit as a probabilistic miss. Only the planner
-        // interprets the LOW_SURFACE label as known space.
-        observed_unknown.push_back(i);
+        // Only the old policies reset occupancy. In binary mode any valid
+        // low return is a planning miss. Keep its independent clearance veto.
+        if (binary20) visible.push_back(i);
+        else observed_unknown.push_back(i);
         uncertain[i]=observed20 && cells[i]==LOW ? LOW_SURFACE : UNRESOLVED;
       }
     }

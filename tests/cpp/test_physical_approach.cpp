@@ -47,7 +47,21 @@ int main() {
     assert(!observed.observedLow(50) && !observed.observedLow(30));
     std::reverse(low.begin(),low.end());
   }
+  // Binary planning evidence survives a shift below the floor estimate.
+  // The separate safety layer must still flag that measurement.
+  GroundSupport binary;
+  for (int order=0;order<2;++order) {
+    binary.update(low,{0.,0.},.05,10,10,1.1,true,true,true);
+    assert(binary.visible==std::vector<int>({0,10,20,40,50}));
+    assert(binary.observed_unknown.empty());
+    assert(!binary.uncertain[0] && binary.observedLow(20));
+    assert(binary.uncertain[50]==GroundSupport::UNRESOLVED);
+    std::reverse(low.begin(),low.end());
+  }
   std::vector<Sample> missing{{.111,.01,NAN}};
+  binary.update(missing,{0.,0.},.05,10,10,1.1,true,true,true);
+  assert(binary.visible.empty() && binary.observed_unknown.empty());
+  assert(binary.observedLow(20) && binary.uncertain[50]);
   observed.update(missing,{0.,0.},.05,10,10,1.1,true,true);
   assert(observed.visible.empty() && observed.uncertain[20]);
   observed.update(floor,{0.,0.},.05,10,10,1.1,true,true);

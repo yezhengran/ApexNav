@@ -27,7 +27,7 @@ bool SDFMap2D::applyObservation(const plan_env::msg::NavigationObservation& obse
 
 bool SDFMap2D::observedLow(int adr) const
 {
-  return map_ros_->observed20_ && map_ros_->ground_.observedLow(adr) &&
+  return !map_ros_->binary20_ && map_ros_->observed20_ && map_ros_->ground_.observedLow(adr) &&
       !md_->virtual_ground_buffer_[adr];
 }
 
@@ -419,8 +419,7 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     }
   }
 
-  // Keep raw log odds independent of the planner's low-surface policy.
-  // A low return must not delay detection of a subsequent high obstacle.
+  // Historical policies only. Binary fusion never queues a reset to UNKNOWN.
   for (const int adr : map_ros_->ground_.observed_unknown) {
     if (md_->count_hit_[adr] || md_->occupancy_buffer_[adr] > mp_->min_occupancy_log_) continue;
     md_->occupancy_buffer_[adr] = mp_->clamp_min_log_ - mp_->unknown_flag_;
@@ -430,8 +429,9 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     update_maxd=update_maxd.cwiseMax(tmp);
   }
 
-  // Direct surface observations only fill unknown cells. In particular, they
-  // cannot clear an old hit, a virtual drop, or a simultaneous obstacle.
+  // Direct ground/low endpoints contribute at most one miss per exposure.
+  // An occupied cell needs verified 3-D clearance, even if a low point in
+  // the same column is visible. Missing observations never enter the queue.
   for (const int adr : map_ros_->ground_.visible) {
     if (md_->virtual_ground_buffer_[adr] || md_->count_hit_[adr] || flag_occ.count(adr) ||
         flag_free.count(adr) || map_ros_->cleared_cells_.count(adr)) continue;
@@ -441,7 +441,7 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     update_mind=update_mind.cwiseMin(tmp);
     update_maxd=update_maxd.cwiseMax(tmp);
     free_grids.push_back(cell);
-    if (getOccupancy(cell)==UNKNOWN) setCacheOccupancy(adr,0);
+    if (map_ros_->binary20_ || getOccupancy(cell)==UNKNOWN) setCacheOccupancy(adr,0);
   }
 
   // Revisit only previously occupied, explicitly observed surfaces. Missing
@@ -452,7 +452,7 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     indexToPos(cell, tmp);
     update_mind = update_mind.cwiseMin(tmp);
     update_maxd = update_maxd.cwiseMax(tmp);
-    if (!flag_free.count(adr) && !(map_ros_->height20_ && map_ros_->ground_.uncertain[adr]))
+    if (!flag_free.count(adr) && (map_ros_->binary20_ || !(map_ros_->height20_ && map_ros_->ground_.uncertain[adr])))
       free_grids.push_back(cell);
     setCacheOccupancy(adr, 0);
   }
@@ -492,16 +492,20 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     }
     md_->count_hit_[adr] = md_->count_miss_[adr] = 0;
     
-    // Initialize unknown voxels with minimum occupancy
+    // UNKNOWN denotes no evidence, never an extra vote. Start binary
+    // fusion with neutral odds. A verified new foreground return must be
+    // able to block immediately even after many free observations.
     if (md_->occupancy_buffer_[adr] < mp_->clamp_min_log_ - 1e-3)
-      md_->occupancy_buffer_[adr] = mp_->min_occupancy_log_;
+      md_->occupancy_buffer_[adr] = map_ros_->binary20_ ? 0. : mp_->min_occupancy_log_;
+    if (map_ros_->binary20_ && log_odds_update > 0.)
+      md_->occupancy_buffer_[adr] = std::max(0., md_->occupancy_buffer_[adr]);
 
     // Update occupancy with clamping
     double last_occupancy = md_->occupancy_buffer_[adr];
     md_->occupancy_buffer_[adr] =
         std::min(std::max(md_->occupancy_buffer_[adr] + log_odds_update, mp_->clamp_min_log_),
             mp_->clamp_max_log_);
-    if (map_ros_->height20_ && map_ros_->ground_.uncertain[adr] &&
+    if (!map_ros_->binary20_ && map_ros_->height20_ && map_ros_->ground_.uncertain[adr] &&
         md_->occupancy_buffer_[adr] <= mp_->min_occupancy_log_)
       md_->occupancy_buffer_[adr] = mp_->clamp_min_log_ - mp_->unknown_flag_;
     double now_occupancy = md_->occupancy_buffer_[adr];

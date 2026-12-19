@@ -37,12 +37,19 @@ class RgbdMappingROS(unittest.TestCase):
     def test_async_horizontal_range_preserves_unknown_until_near(self):
         self.floor_sequence(True,observed=True,asynchronous=True)
 
-    def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False):
+    def test_binary20_retains_known_cells_with_independent_guard(self):
+        self.floor_sequence(True,observed=True,binary=True)
+
+    def test_async_binary20_preserves_knowledge_and_range(self):
+        self.floor_sequence(True,observed=True,asynchronous=True,binary=True)
+
+    def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False):
+        policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 *(['async_mapping:=true','soft_inflation:=true','horizontal_range_m:=1.5',
                    'planning_inflation:=0.30'] if asynchronous else []),
-                *(['height_policy:='+('observed20' if observed else 'floor20')] if height20 else []),
+                *(['height_policy:='+policy] if height20 else []),
                 *(['soft_inflation:=true','planning_inflation:=0.30'] if soft else []),
                 'continuous:=true','occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                 'measured_approach:=true','stabilize_approach:=true','turn_replan:=true',
@@ -122,6 +129,10 @@ class RgbdMappingROS(unittest.TestCase):
                     while grids[-1]['stamp_ns']!=stamp or guard.grid()['stamp_ns']!=stamp:
                         self.assertLess(time.monotonic(),end)
                         spin(.02)
+                    if binary:
+                        before=grids[-2]['grid']
+                        after=grids[-1]['grid']
+                        self.assertFalse(np.any((before!=-1)&(after==-1)))
                     return grids[-1]
 
                 # Low returns are distinct from unobserved cells even in
@@ -140,8 +151,14 @@ class RgbdMappingROS(unittest.TestCase):
                     self.assertEqual(guard.grid()['grid'][202,204],50)
                     # The same pixel below floor level does not authorize driving.
                     g=publish(np.full_like(frame,round(.86/4.99*65535)))
-                    self.assertEqual(state(.22),-1)
+                    self.assertEqual(state(.22),0 if binary else -1)
                     self.assertEqual(guard.grid()['grid'][202,204],50)
+                    if binary:
+                        # Repeated low observations cannot mask a new tall obstacle.
+                        for _ in range(12):
+                            g=publish(np.full_like(frame,round(.66/4.99*65535)))
+                        self.assertEqual(state(.12),0)
+                        self.assertEqual(guard.grid()['grid'][202,202],50)
                 g=publish(frame)
                 self.assertEqual(state(.22),0)
                 self.assertEqual(guard.grid()['grid'][202,204],0)
@@ -154,6 +171,18 @@ class RgbdMappingROS(unittest.TestCase):
                     g=publish(np.full_like(frame,round(.66/4.99*65535)))
                     self.assertEqual(state(.12),100)
                     self.assertEqual(guard.grid()['grid'][202,202],100)
+                    if binary:
+                        # Once the old high surface has been disproved by
+                        # five deeper views, clearing must produce FREE, even
+                        # when the independent clearance layer sees a drop.
+                        for _ in range(5):
+                            spin(.12)
+                            g=publish(np.full_like(frame,round(.86/4.99*65535)))
+                        self.assertEqual(state(.12),0)
+                        self.assertEqual(guard.grid()['grid'][202,202],50)
+                        g=publish(other)
+                        self.assertEqual(state(.12),0)
+                        self.assertEqual(guard.grid()['grid'][202,202],50)
                 if soft:
                     end=time.monotonic()+2
                     while not inflated or inflated[-1]['stamp_ns']!=g['stamp_ns']:

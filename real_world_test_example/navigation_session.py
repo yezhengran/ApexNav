@@ -63,8 +63,8 @@ def arguments(argv=None):
                    help='Horizontal camera range for new occupancy and object evidence (default 3 m, 0 disables)')
     p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
                    help='Prefer routes outside inflation while keeping raw RGB-D footprint checks')
-    p.add_argument('--height-policy', choices=('observed20','floor20','legacy'),
-                   help='Pure RGB-D: observed20 maps measured low surfaces as free for planning, floor20 leaves them unknown')
+    p.add_argument('--height-policy', choices=('binary20','observed20','floor20','legacy'),
+                   help='Pure RGB-D: binary20 keeps measured cells known, older policies are available for replay')
     p.add_argument('--ground-free', action='store_true', help='Fill unknown cells from height-filtered floor returns')
     p.add_argument('--measured-approach', action='store_true', help='Plan and verify a 50 cm front-to-object gap')
     p.add_argument('--control-mode', choices=('continuous','discrete'), default='continuous')
@@ -123,16 +123,16 @@ def arguments(argv=None):
         if args.execute and args.rgbd_only:
             p.error('Explicit --rgbd-only required for camera-only motion after checking the blind area')
     if args.height_policy is None:
-        args.height_policy='observed20' if args.rgbd_only else 'legacy'
+        args.height_policy='binary20' if args.rgbd_only else 'legacy'
     if args.height_policy!='legacy' and not args.rgbd_only:
         p.error('Height policy requires pure RGB-D navigation')
-    observed = args.rgbd_only and args.height_policy=='observed20'
+    observed = args.rgbd_only and args.height_policy in ('binary20','observed20')
     if args.directional_replan and not observed:
-        p.error('Directional replanning requires pure RGB-D observed20 navigation')
+        p.error('Directional replanning requires binary20 or observed20 RGB-D navigation')
     if args.async_mapping is None: args.async_mapping=observed
     if args.horizontal_range_m is None: args.horizontal_range_m=3. if observed else 0.
     if (args.async_mapping or args.horizontal_range_m!=0.) and not observed:
-        p.error('Asynchronous mapping and horizontal range need the pure observed20 RGB-D profile')
+        p.error('Asynchronous mapping and horizontal range need binary20 or observed20 RGB-D')
     if args.horizontal_range_m!=0. and not 1. <= args.horizontal_range_m <= 4.99:
         p.error('Horizontal range must be zero or 1–4.99 metres')
     if args.soft_inflation is None:
@@ -424,8 +424,8 @@ def host_run(args):
         if ((args.async_mapping and 'map_ros/async_mapping' not in launch.read_text()) or
                 (args.horizontal_range_m and 'map_ros/horizontal_range_m' not in launch.read_text())):
             raise RuntimeError('Use the asynchronous RGB-D and horizontal range overlay before starting sensors')
-        if args.height_policy=='observed20' and 'observed20' not in launch.read_text():
-            raise RuntimeError('Use the observed20 mapping overlay before starting sensors')
+        if args.height_policy in ('binary20','observed20') and args.height_policy not in launch.read_text():
+            raise RuntimeError(f'Use a {args.height_policy} mapping overlay before starting sensors')
         if args.soft_inflation:
             search=args.overlay.parent/'path_searching/lib/libpath_searching.so'
             if not search.is_file() or 'navigation.soft_inflation' not in launch.read_text():

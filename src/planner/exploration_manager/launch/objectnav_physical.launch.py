@@ -32,7 +32,7 @@ def generate_launch_description():
     clearing_arg = DeclareLaunchArgument('dynamic_depth', default_value='false', choices=['true','false'])
     ground_arg = DeclareLaunchArgument('ground_free', default_value='false', choices=['true','false'])
     height_arg = DeclareLaunchArgument('height_policy', default_value='legacy',
-                                       choices=['legacy','floor20','observed20'])
+                                       choices=['legacy','floor20','observed20','binary20'])
     measured_arg = DeclareLaunchArgument('measured_approach', default_value='false', choices=['true','false'])
     async_arg = DeclareLaunchArgument('async_mapping', default_value='false', choices=['true','false'])
     range_arg = DeclareLaunchArgument('horizontal_range_m', default_value='0.0')

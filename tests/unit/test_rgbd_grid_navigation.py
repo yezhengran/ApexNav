@@ -92,7 +92,16 @@ class FeedbackReaderTests(unittest.TestCase):
 
 class GridMode(unittest.TestCase):
     def test_height_policy_is_camera_only_and_preserves_legacy(self):
-        self.assertEqual(session.arguments(['--rgbd-only']).height_policy,'observed20')
+        self.assertEqual(session.arguments(['--rgbd-only']).height_policy,'binary20')
+        for name in ('binary20','observed20'):
+            flags=['--height-policy',name,'--directional-replan']
+            args=session.arguments(['--rgbd-only',*flags])
+            self.assertEqual(args.height_policy,name)
+            self.assertTrue(args.async_mapping and args.soft_inflation)
+            self.assertEqual(args.horizontal_range_m,3.)
+            self.assertIsNone(args.limits['max_turn_deg'])
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(['--no-rgbd-only','--height-policy',name])
         self.assertEqual(session.arguments(['--rgbd-only','--height-policy','floor20']).height_policy,'floor20')
         with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
             session.arguments(['--no-rgbd-only','--height-policy','observed20'])

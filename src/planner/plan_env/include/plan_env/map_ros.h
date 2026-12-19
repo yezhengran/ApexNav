@@ -217,7 +217,7 @@ private:
   rclcpp::Time map_start_time_;       ///< Timestamp of mapping system initialization
 
   bool ground_free_ = false, measured_approach_ = false;
-  bool height20_ = false, observed20_ = false;
+  bool height20_ = false, observed20_ = false, binary20_ = false;
   bool soft_inflation_ = false;
   double horizontal_range_m_ = 0.;
   bool async_mapping_ = false;

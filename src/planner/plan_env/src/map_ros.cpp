@@ -123,9 +123,10 @@ void MapROS::init()
   if (!node_->has_parameter("map_ros/height_policy"))
     node_->declare_parameter("map_ros/height_policy", "legacy");
   const auto policy=node_->get_parameter("map_ros/height_policy").as_string();
-  if (policy!="legacy" && policy!="floor20" && policy!="observed20")
+  if (policy!="legacy" && policy!="floor20" && policy!="observed20" && policy!="binary20")
     throw std::invalid_argument("Unknown physical depth height policy");
-  observed20_=policy=="observed20";
+  binary20_=policy=="binary20";
+  observed20_=binary20_ || policy=="observed20";
   height20_=observed20_ || policy=="floor20";
   if (height20_ && (!dynamic_depth_ || !ground_free_ || filter_max_height_<=.20))
     throw std::invalid_argument("Height classification requires physical RGB-D ground processing");
@@ -138,10 +139,10 @@ void MapROS::init()
   horizontal_range_m_=node_->get_parameter("map_ros/horizontal_range_m").as_double();
   if (!std::isfinite(horizontal_range_m_) || (horizontal_range_m_!=0. &&
       (!observed20_ || horizontal_range_m_<1. || horizontal_range_m_>depth_filter_maxdist_)))
-    throw std::invalid_argument("Horizontal range requires observed20 and a valid metric distance");
+    throw std::invalid_argument("Horizontal range requires observed20 or binary20 and a valid metric distance");
   if (async_mapping_ && (!observed20_ || !node_->has_parameter("navigation.turn_replan") ||
                          !node_->get_parameter("navigation.turn_replan").as_bool()))
-    throw std::invalid_argument("Asynchronous mapping requires the physical observed20 grid profile");
+    throw std::invalid_argument("Asynchronous mapping requires a physical observed20 or binary20 grid");
   if (!node_->has_parameter("navigation.soft_inflation"))
     node_->declare_parameter("navigation.soft_inflation", false);
   soft_inflation_=node_->get_parameter("navigation.soft_inflation").as_bool();
@@ -401,7 +402,7 @@ void MapROS::publishOccupancyGrids()
   grid_pub_->publish(grid);
   inflated_grid_pub_->publish(inflated);
   if (clearance_pub_) {
-    // Both policies preserve the same clearance veto for a measured low
+    // All height policies preserve the same clearance veto for a measured low
     // surface, regardless of the public map's free/unknown classification.
     for (size_t i=0;i<ground_.uncertain.size();++i) {
       if (!ground_.uncertain[i]) continue;
@@ -709,7 +710,7 @@ void MapROS::rgbdPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr& img
   if (ground_free_) {
     const auto& mp = *map_->mp_;
     ground_.update(depth_cloud_->points, mp.map_origin_, mp.resolution_,
-                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_, observed20_);
+                   mp.map_voxel_num_.x(), mp.map_voxel_num_.y(), filter_max_height_, height20_, observed20_, binary20_);
   }
   filterPointCloudToXY(stamp);
   if (filtered_depth_cloud2d_->empty() && cleared_cells_.empty() && ground_.visible.empty()
