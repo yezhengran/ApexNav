@@ -8,11 +8,11 @@
 第 017 轮结束后，默认预览改用相机占据图检查障碍。只做离线预览可运行
 
 ```bash
-/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-only --robust-visual --flat-room --compact-body
+/usr/bin/python3 -m real_world_test_example.navigation_session --rgbd-only --robust-visual --flat-room --compact-body --strict-inflation
 ```
 
 实机运行需显式指定 `--rgbd-only`，不传 `--laser-self-mask` 或 `--rgbd-assist`。
-新版使用 `outputs/build/fav-body20-20261219/install/setup.bash`。预览中的
+新版使用 `outputs/build/fav-strict45-20261219/install/setup.bash`。预览中的
 `collision_source` 为 `rgbd-grid`，`registration_profile` 为空。进程不启动激光、读取雷达回波或等待雷达心跳。
 此模式同时开启单帧地面补图、实测停靠和受阻转向重规划。
 
@@ -20,10 +20,13 @@
 该参数关闭疑似落差拦截，保留凸起、低矮物、障碍物和新进入区域的覆盖检查。
 普通场景省略 `--flat-room` 即恢复原落差检查。实机启动前仍要逐轮确认。
 
-- 默认纯 RGB-D `binary20` 使用 45 cm 规划膨胀半径（欧氏距离，沿坐标轴 9 格，含边界）。
-  用 `--soft-radius-m 0.30` 可回放原 30 cm 半径。膨胀区内已知空闲格
-  按 3 倍代价选路，允许通行。前沿观察点距候选边界约 40 cm。使用 `--no-soft-inflation`
-  或 `--height-policy legacy` 保留原来的 51.5 cm 禁行半径。
+- 第 031 轮使用 `--compact-body --strict-inflation`，预览和记录应显示 `strict_inflation=true`、
+  `soft_inflation=false`、`grid_inflation_m=0.45`。以占据格中心为圆心，按欧氏距离膨胀
+  45 cm（沿坐标轴 9 格，含边界）。只在膨胀区外已知空闲格规划车身中心线，禁止跨过对角禁行格。
+  前沿观察点距候选边界约 40 cm，远距离找物和实测停靠沿用独立的目标距离。若当前中心已在
+  膨胀区内，不为出发额外放宽约束。45 cm 是栅格规划半径，实测外缘净距还会受车宽、定位和跟踪误差影响。
+- 旧配置回放时省略 `--strict-inflation`。使用 `--soft-inflation --soft-radius-m 0.30`
+  或 `0.45` 可恢复膨胀格 3 倍代价。原 `--no-soft-inflation` 和 `legacy` 仍保留 51.5 cm 禁行半径。
 - `binary20` 默认开启 `--body-planning`。本车已确认电脑、支架、传感器和线缆均未超出底盘左右外缘，
   使用 `--compact-body`。装载变化后需重新核对。省略此参数可恢复第 030 轮的左右半宽 38.5、31.5 cm 和规划余量 15 cm。
   前后半长均为 21.375 cm，轮轴在中心前方约 13 cm。
@@ -37,8 +40,11 @@
 - 相机在前方，无法实时覆盖车后和近地盲区。启动前须核实整机前方 60 cm、侧后方 40 cm
   的初始空隙和支架外廓，避开台阶、散线与低矮杂物，保持看护。已确认的起步净空区固定在世界坐标原点。
 - 只接受同一视觉坐标系、单一来源且不超过 400 ms 的地图。定位或地图中断时先保持零速。
-  检测到路径受阻时，撤销旧路线并排除其终点附近 55 cm，重新搜索已知可通行区域边缘。
-  优先转向其他前沿。如果没有可用路线且当前位置可通行，依次预检左右约 150°、90°、60°、30°，
+  严格模式下，前沿路径受阻时先撤销原指令，保留原观察点。搜索在原拐点附近及直线两侧尝试新转折点，
+  每次扩展先验证沿途空闲、绕偏置轮轴转向和车身扫掠，再尝试接回后续路段。对实测拦截避开原首段方向。
+  单次规划给绕行候选约 45 ms，每个终点最多检查 128 个转折方案，运行中同一终点最多重试两次。
+  无解后再排除终点附近 55 cm，选择其他前沿。已确认的目标仍优先于探索。
+  如果没有可用路线且当前位置可通行，依次预检左右约 150°、90°、60°、30°，
   最多执行一个通过检查的回看方向。全部失败时停车，规划预检不能发起退车。
 
 ### 实机盲区与未知格
@@ -149,7 +155,7 @@
 只接受简化路径的首段转向与受阻方向相反且角度明确的路线。若无合适路径，
 沿用一次转身观察的机会，转向同样避开受阻方向。原模式最多三次恢复，默认不倒车，始终检查实时避障。
 带线速度的行驶、全景补图和主动观测保留各自原有的受阻处理。未加开关时沿用第 024 轮行为。
-需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-body20-20261219/install/setup.bash` 已包含此参数。
+需要包含 `navigation.directional_replan` 的新构建，当前构建 `outputs/build/fav-strict45-20261219/install/setup.bash` 已包含此参数。
 [第 024 轮记录与回放](../docs/experiments/2026-12-19-tracer-plant-024.zh-CN.md)列出了转向角度与车身外廓假设。
 
 ### 异步建图与水平距离

@@ -407,6 +407,20 @@ class GridMode(unittest.TestCase):
         with self.assertRaisesRegex(StopProbe,'timed out'):
             rec.hold(13.,p,None,False)
 
+    def test_strict_inflation_profile_keeps_old_radii_separate(self):
+        flags=['--rgbd-only','--compact-body','--strict-inflation']
+        a=session.arguments(flags)
+        self.assertFalse(a.soft_inflation)
+        cfg=session.tolerance_config(a.tolerance_profile,True,a.soft_inflation,a.soft_radius_m,a.strict_inflation)
+        self.assertTrue(cfg['strict_inflation'])
+        self.assertEqual((cfg['grid_inflation_m'],cfg['body_clearance_m']),(.45,.08))
+        for extra in (['--soft-inflation'],['--soft-radius-m','.30'],['--frontier-progress-s','0'],
+                      ['--no-body-planning'],['--no-rgbd-only']):
+            with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+                session.arguments(flags+extra)
+        with self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):
+            session.arguments(['--rgbd-only','--strict-inflation'])
+
     def test_compact_profile_reserves_nominal_margins_and_covers_stock_body(self):
         args=session.arguments(['--rgbd-only','--compact-body'])
         cfg=session.body_config(args)

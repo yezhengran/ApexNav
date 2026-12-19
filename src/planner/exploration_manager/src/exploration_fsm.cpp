@@ -16,13 +16,16 @@ BodyRoute bodyRoute(const SDFMap2D::Ptr& map)
 {
   Vector2d origin,size;
   map->getRegion(origin,size);
-  return {origin,map->getResolution(),[map](const Eigen::Vector2i& c){return map->bodyRisk(c);},
-          tracerFootprint(map->compactBody())};
+  BodyRoute body{origin,map->getResolution(),[map](const Eigen::Vector2i& c){return map->bodyRisk(c);},
+                 tracerFootprint(map->compactBody())};
+  if (map->strictInflation())
+    body.center_free=[map](const Eigen::Vector2i& c){return map->planningFree(c);};
+  return body;
 }
 
 InflationQuery inflationQuery(const SDFMap2D::Ptr& map)
 {
-  if (!map->softInflation()) return {};
+  if (!map->physicalGridRouting()) return {};
   return [map](const Eigen::Vector2i& cell){return map->getInflateOccupancy(cell)==1;};
 }
 }  // namespace
@@ -412,7 +415,10 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
             if (msg->reason.rfind("pivot_left_blocked ",0)==0) blocked_turn=1;
             if (msg->reason.rfind("pivot_right_blocked ",0)==0) blocked_turn=-1;
           }
-          recovery_.reject(expl_manager_->ed_->next_pos_,blocked_turn);
+          // Keep the actual commanded endpoint before considering another frontier.
+          const bool retry=expl_manager_->sdf_map_->strictInflation() &&
+              rememberFrontier(blocked_turn,true);
+          if (!retry) recovery_.reject(expl_manager_->ed_->next_pos_,blocked_turn);
           const auto now=std::chrono::steady_clock::now();
           const Vector2d here=fd_->odom_pos_.head<2>();
           if (supervised_retreat_ && continuous_route_.mode==1 &&
@@ -423,7 +429,7 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
           }
           // Only measured, rejected commands count. Never infer a blockage from
           // a route-search failure, a grid timeout or merely having a straight trail.
-          if (supervised_retreat_ && !retreat_used_ && blocked_turn && forward_block_route_ &&
+          if (!retry && supervised_retreat_ && !retreat_used_ && blocked_turn && forward_block_route_ &&
               msg->route_id>forward_block_route_ && now-forward_block_time_<=10s &&
               (here-forward_block_position_).norm()<=.02 &&
               msg->reason.find(" retreat_available")!=std::string::npos) {
@@ -586,6 +592,30 @@ void ExplorationFSM::continuousMotion(int mode, const string& reason)
   }
 }
 
+bool ExplorationFSM::rememberFrontier(int turn,bool measured)
+{
+  if (!frontier_progress_.active || frontier_progress_.path.size()<2) return false;
+  const auto& path=frontier_progress_.path;
+  const Vector2d base=fd_->odom_pos_.head<2>();
+  if ((path.back()-base).norm()<.08) return false;
+  double bearing=frontier_progress_.heading;
+  size_t next=1;
+  if (!frontier_progress_.turning) {
+    double best=std::numeric_limits<double>::infinity();
+    for (size_t i=1;i<path.size();++i) {
+      const Vector2d d=path[i]-path[i-1];
+      if (d.squaredNorm()<1e-10) continue;
+      const double t=std::clamp((base-path[i-1]).dot(d)/d.squaredNorm(),0.,1.);
+      const double e=(base-path[i-1]-t*d).squaredNorm();
+      if (e<=best) {best=e;next=i;bearing=SweptSearch::angle(d);}
+    }
+  }
+  // A bend behind the vehicle must not reappear as a rejoin point.
+  SweptSearch::Path remaining{base};
+  remaining.insert(remaining.end(),path.begin()+next,path.end());
+  return recovery_.retry(remaining,bearing,turn,measured);
+}
+
 void ExplorationFSM::checkFrontierRoute()
 {
   const auto& map=expl_manager_->sdf_map_;
@@ -608,7 +638,10 @@ void ExplorationFSM::checkFrontierRoute()
       static_cast<unsigned long>(continuous_route_.route_id),
       decision==FrontierProgress::REACHED ? "reached" :
       decision==FrontierProgress::INVALID ? "path invalid" : "progress timeout");
-  if (body_planning_ && decision==FrontierProgress::INVALID) {
+  const bool stalled=decision==FrontierProgress::STALLED;
+  if (body_planning_ && (decision==FrontierProgress::INVALID || (map->strictInflation() && stalled))) {
+    if (map->strictInflation() && !rememberFrontier(0,stalled) && !frontier_progress_.path.empty())
+      recovery_.reject(frontier_progress_.path.back());
     recovery_.active=recovery_.turning=false;
     review_replan_=true;
     continuousHold("footprint_replan");
@@ -636,6 +669,26 @@ void ExplorationFSM::continuousPublish()
     } else {
       continuousHold("approach_invalidated");
       review_replan_ = true;
+    }
+  }
+  // Frontier routes are checked in checkFrontierRoute. A target, inspection
+  // or remote-view route also needs a fresh grid check between 0.5 s plans.
+  const auto& map=expl_manager_->sdf_map_;
+  if (map->strictInflation() && !frontier_progress_.active && continuous_route_.mode==1) {
+    const auto body=bodyRoute(map);
+    const Vector2d base=fd_->odom_pos_.head<2>();
+    FrontierProgress remaining;
+    std::vector<Vector2d> path;
+    for (const auto& p:continuous_route_.points) path.emplace_back(p.x,p.y);
+    remaining.start(path,false,0.,fd_->odom_yaw_,0.);
+    const auto decision=remaining.check(base,fd_->odom_yaw_,0.,1.,[&](const auto& suffix) {
+      return body.path(base,fd_->odom_yaw_,suffix,2);
+    });
+    if (decision==FrontierProgress::INVALID ||
+        (decision==FrontierProgress::REACHED && !body.centerLine(base,path.back()))) {
+      continuousHold("strict_target_replan");
+      review_replan_=true;
+      continuous_plan_time_={};
     }
   }
   continuous_route_.header.frame_id = "world";
@@ -855,7 +908,8 @@ void ExplorationFSM::FSMCallback()
 int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
 {
   if (result==FINAL_RESULT::REACH_OBJECT || result==FINAL_RESULT::STUCKING ||
-      active_view_.id || (result!=FINAL_RESULT::NO_FRONTIER && fd_->newest_action_>=ACTION::INSPECT))
+      (active_view_.id && !expl_manager_->sdf_map_->strictInflation()) ||
+      (result!=FINAL_RESULT::NO_FRONTIER && fd_->newest_action_>=ACTION::INSPECT))
     return result;
   auto& ed=expl_manager_->ed_;
   const auto& map=expl_manager_->sdf_map_;
@@ -870,6 +924,34 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
   // follower's arrival tolerance. Keep the separate final approach tolerance.
   const double min_leg=frontier_progress_s_>0. && result==FINAL_RESULT::EXPLORE ? .08 : .03;
   const auto footprint=bodyRoute(map);
+  SweptSearch search{footprint};
+  const bool strict=map->strictInflation();
+  if (strict && !r.pending.empty()) {
+    if (result==FINAL_RESULT::SEARCH_OBJECT || active_view_.id) r.pending.clear();
+    else {
+      auto path=r.retryPath(search,base,fd_->odom_yaw_);
+      RCLCPP_INFO(node_->get_logger(),"Same frontier (%.3f,%.3f) checked %d bends, route points=%zu",
+                  r.goal.x(),r.goal.y(),search.checked,path.size());
+      if (!path.empty()) {
+        ed->next_best_path_=std::move(path);
+        ed->next_pos_=r.goal;
+        ed->selected_object_id_=-1;
+        selected_mode_=EXPL_RESULT::EXPLORATION;
+        fd_->newest_action_=ACTION::MOVE_FORWARD;
+        fallback_path_=true;
+        continuous_face_=terminal_route_=approach_wait_=false;
+        return FINAL_RESULT::EXPLORE;
+      }
+    }
+  }
+  if (strict && !r.needs_turn && !continuous_face_ && !approach_wait_ &&
+      result!=FINAL_RESULT::NO_FRONTIER && ed->next_best_path_.size()>=2) {
+    auto path=search.connect(base,fd_->odom_yaw_,ed->next_best_path_);
+    if (!path.empty()) {
+      ed->next_best_path_=std::move(path);
+      ed->next_pos_=ed->next_best_path_.back();
+    }
+  }
   const auto fits=[&](const std::vector<Vector2d>& path) {
     return footprint.path(base,fd_->odom_yaw_,path);
   };
@@ -879,6 +961,10 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
          footprint.pivot(base,fd_->odom_yaw_,continuous_heading_) : fits(ed->next_best_path_))) &&
       !r.excluded(ed->next_pos_) && (continuous_face_ ||
         approachClear(base,ed->next_best_path_,map->getResolution(),index,free,min_leg));
+  if (strict && active_view_.id) {
+    if (!ordinary) fd_->newest_action_=ACTION::INSPECTION_FAILED;
+    return result;
+  }
   if (ordinary && !r.needs_turn && !r.turning && (!r.active || terminal_route_)) {
     r.active=false;
     return result;
@@ -915,7 +1001,10 @@ int ExplorationFSM::validatePhysicalRoute(int result, bool& kept_frontier)
     auto path=r.plan(base,fd_->odom_yaw_,origin,map->getResolution(),free,
         [&](const Eigen::Vector2i& c){return map->isInMap(c) && map->getOccupancy(c)==SDFMap2D::UNKNOWN;},
         inflationQuery(map), [&](const Eigen::Vector2i& c){return map->visitedOnly(c);},
-        body_planning_ ? std::function<bool(const std::vector<Vector2d>&)>(fits) : nullptr);
+        body_planning_ ? std::function<bool(const std::vector<Vector2d>&)>(fits) : nullptr,
+        strict ? &search : nullptr);
+    if (strict) RCLCPP_INFO(node_->get_logger(),"Frontier search checked %d bends, detours=%d, points=%zu",
+                            search.checked,search.detours,path.size());
     if (r.needs_turn && ++r.attempts>3) {
       RCLCPP_WARN(node_->get_logger(),"Frontier recovery exhausted after %d blocks",r.attempts);
       return FINAL_RESULT::STUCKING;

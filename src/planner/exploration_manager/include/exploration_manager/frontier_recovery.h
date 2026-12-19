@@ -1,5 +1,6 @@
 #pragma once
 #include <exploration_manager/approach_stability.h>
+#include <exploration_manager/swept_search.h>
 #include <algorithm>
 #include <queue>
 #include <tuple>
@@ -44,6 +45,34 @@ struct FrontierRecovery {
   double heading=0.;
   int attempts=0;
   int preferred_turn=0;  // +1 left, -1 right, for the next recovery only.
+  SweptSearch::Path pending;
+  SweptSearch::Block blocked_leg{0.,0,false};
+  int same_goal_attempts=0;
+
+  bool retry(const SweptSearch::Path& guide, double bearing, int turn, bool measured) {
+    if (guide.size()<2 || !guide.back().allFinite() || !std::isfinite(bearing)) return false;
+    if ((goal-guide.back()).norm()>.08) same_goal_attempts=0;
+    if (same_goal_attempts>=2) return false;
+    ++same_goal_attempts;
+    goal=guide.back();
+    pending=guide;
+    blocked_leg={bearing,turn,measured};
+    active=turning=false;
+    return true;
+  }
+
+  SweptSearch::Path retryPath(SweptSearch& search,const Point& base,double yaw) {
+    if (pending.empty()) return {};
+    auto path=search.connect(base,yaw,pending,blocked_leg);
+    pending.clear();
+    if (path.empty()) reject(goal,blocked_leg.turn);
+    else {
+      active=true;
+      needs_turn=turning=false;
+      preferred_turn=0;
+    }
+    return path;
+  }
 
   bool excluded(const Point& p) const {
     for (const auto& banned:rejected) if ((p-banned).norm()<.55) return true;
@@ -64,7 +93,8 @@ struct FrontierRecovery {
                           double res, Free free, Unknown unknown,
                           const InflationQuery& inflated={},
                           const std::function<bool(const Cell&)>& visited_only={},
-                          const std::function<bool(const std::vector<Point>&)>& feasible={}) {
+                          const std::function<bool(const std::vector<Point>&)>& feasible={},
+                          SweptSearch* search=nullptr) {
     if (!base.allFinite() || !origin.allFinite() || !std::isfinite(yaw) ||
         !(res>=.02 && res<=.10)) return {};
     const auto index=[&](const Point& p)->Cell{return ((p-origin)/res).array().floor().cast<int>();};
@@ -119,12 +149,12 @@ struct FrontierRecovery {
       const double diff=std::abs(std::remainder(std::atan2(d.y(),d.x())-yaw,2.*M_PI));
       if (needs_turn && diff<.8) continue;
       const double value=.12*gain-res*cost[k]+(needs_turn && !side ? .35 : -.12)*diff;
-      if (side || feasible) candidates.emplace_back(value,k);
+      if (side || feasible || search) candidates.emplace_back(value,k);
       if (value>score) {score=value;best=k;}
     }
     if (best<0) return {};
     if (retaining) candidates={{score,best}};
-    else if (!side && !feasible) candidates.emplace_back(score,best);
+    else if (!side && !feasible && !search) candidates.emplace_back(score,best);
     else std::stable_sort(candidates.begin(),candidates.end(),
         [](const auto& a,const auto& b){return a.first>b.first;});
     // The frontier bearing can disagree with the first leg around a corner.
@@ -139,12 +169,17 @@ struct FrontierRecovery {
       auto path=simplifyGridPath(base,backward,res,index,free,inflated);
       if (inflated && !retaining && !trimFrontierView(path,point(dest))) continue;
       if (path.size()<2) continue;
+      if (search) {
+        path=search->connect(base,yaw,path);
+        if (path.empty()) continue;
+      }
       if (side) {
         const Point first=path[1]-base;
         const double turn=side*std::remainder(std::atan2(first.y(),first.x())-yaw,2.*M_PI);
         if (!(turn>.35 && turn<M_PI-.12)) continue;
       }
       if (feasible && !feasible(path)) continue;
+      if ((goal-path.back()).norm()>.08) same_goal_attempts=0;
       active=true;
       goal=path.back();
       return path;

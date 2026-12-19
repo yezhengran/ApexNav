@@ -25,8 +25,10 @@ LIMITS = dict(max_actions=64, max_forward_m=6., max_turn_deg=None,
               max_linear_m_s=.03, max_angular_rad_s=.1)
 
 
-def grid_inflation(soft, soft_radius_m=None):
+def grid_inflation(soft, soft_radius_m=None, strict=False):
     from .rgbd_grid_navigation import INFLATION, HARD_INFLATION
+    if strict:
+        return .45
     if not soft:
         return HARD_INFLATION
     return INFLATION if soft_radius_m is None else soft_radius_m
@@ -44,12 +46,13 @@ def body_config(args):
                 plan_sides_m=[left+margin,right+margin],executor_sides_m=[left+MARGIN,right+MARGIN])
 
 
-def tolerance_config(profile, grid=False, soft=False, soft_radius_m=None):
+def tolerance_config(profile, grid=False, soft=False, soft_radius_m=None, strict=False):
     if grid:
         from .rgbd_grid_navigation import MARGIN
         return dict(motion_profile=profile,motion_tolerance=asdict(MOTION_TOLERANCES[profile]),
             registration_profile=None,registration_policy=None,body_clearance_m=MARGIN,
-            grid_inflation_m=grid_inflation(soft,soft_radius_m),initial_front_m=.6,initial_sides_rear_m=.4)
+            grid_inflation_m=grid_inflation(soft,soft_radius_m,strict),strict_inflation=strict,
+            initial_front_m=.6,initial_sides_rear_m=.4)
     registration = 'front150_navigation' if profile == 'navigation' else 'front150_relaxed'
     return dict(motion_profile=profile, motion_tolerance=asdict(MOTION_TOLERANCES[profile]),
         registration_profile=registration, registration_policy=asdict(POLICIES[registration]))
@@ -95,6 +98,8 @@ def arguments(argv=None):
                    help='For verified level rooms only: discard below-floor outliers without a drop veto')
     p.add_argument('--soft-inflation', action=argparse.BooleanOptionalAction, default=None,
                    help='Prefer routes outside inflation while keeping raw RGB-D footprint checks')
+    p.add_argument('--strict-inflation', action='store_true',
+                   help='Exclude the 45 cm band and search same-frontier detours with body and pivot checks')
     p.add_argument('--soft-radius-m', type=float, choices=(.30,.45),
                    help='RGB-D soft planning radius in metres (default 0.45, historical 0.30)')
     p.add_argument('--height-policy', choices=('binary20','observed20','floor20','legacy'),
@@ -196,6 +201,10 @@ def arguments(argv=None):
         p.error('Independent target range requires a range-limited physical RGB-D grid')
     if args.flat_room and args.height_policy!='binary20':
         p.error('Flat room requires pure RGB-D binary20')
+    if args.strict_inflation:
+        if args.soft_inflation or not args.compact_body or not args.frontier_progress_s:
+            p.error('Strict 45 cm planning requires compact RGB-D body tracking without soft inflation')
+        args.soft_inflation=False
     if args.soft_inflation is None:
         args.soft_inflation=args.rgbd_only and args.height_policy!='legacy'
     if args.soft_inflation and (not args.rgbd_only or args.height_policy=='legacy'):
@@ -380,7 +389,7 @@ def ros_run(args):
         marker = 'standby.json' if args.control_mode == 'continuous' else 'ready.json'
         wait_file(root/'executor'/marker, children, ['executor',*bridges], 10)
         if args.rgbd_only:
-            inflation=grid_inflation(args.soft_inflation,args.soft_radius_m)
+            inflation=grid_inflation(args.soft_inflation,args.soft_radius_m,args.strict_inflation)
         else:
             from .laser_self_mask import LaserSelfMask
             mask=LaserSelfMask(args.laser_self_mask, read_json(sensors/'laser-mount.json'))
@@ -403,6 +412,7 @@ def ros_run(args):
             *(['ground_free:=true'] if args.ground_free else []),
             *(['measured_approach:=true'] if args.measured_approach else []),
             *(['soft_inflation:=true'] if args.soft_inflation else []),
+            *(['strict_inflation:=true'] if args.strict_inflation else []),
             *(['turn_replan:=true'] if args.rgbd_only else []),
             *(['directional_replan:=true'] if args.directional_replan else []),
             *([f'odom_max_age_ms:={args.odom_max_age_ms}'] if visual and adaptive else []),
@@ -428,6 +438,7 @@ def ros_run(args):
             *(['--require-ground-free'] if args.ground_free else []),
             *(['--require-measured-approach'] if args.measured_approach else []),
             *(['--require-soft-inflation'] if args.soft_inflation else []),
+            *(['--require-strict-inflation'] if args.strict_inflation else []),
             *(['--require-turn-replan'] if args.rgbd_only else []),
             *(['--require-directional-replan'] if args.directional_replan else []),
             *(['--continuous'] if args.control_mode == 'continuous' else []),
@@ -471,7 +482,7 @@ def ros_run(args):
             ground_free=args.ground_free, measured_approach=args.measured_approach,
             visual_recovery=args.visual_recovery, robust_visual=args.robust_visual, rgbd_interval_ms=args.rgbd_interval_ms,
             occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
-            **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation,args.soft_radius_m))
+            **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation,args.soft_radius_m,args.strict_inflation))
         (output/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
         for sig, handler in old.items(): signal.signal(sig,handler)
     print(json.dumps(report), flush=True)
@@ -498,6 +509,7 @@ def host_run(args):
     token = args.task_token or time.time_ns()
     files = [*list((ROOT/'real_world_test_example').glob('*.py')),
         ROOT/'src/planner/exploration_manager/include/exploration_manager/body_route.h',
+        ROOT/'src/planner/exploration_manager/include/exploration_manager/swept_search.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/frontier_recovery.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/frontier_progress.h',
         ROOT/'src/planner/exploration_manager/include/exploration_manager/exploration_manager.h',
@@ -553,7 +565,9 @@ def host_run(args):
             raise RuntimeError('Use the visited-radius mapping overlay before starting sensors')
         if args.height_policy in ('binary20','observed20') and args.height_policy not in launch.read_text():
             raise RuntimeError(f'Use a {args.height_policy} mapping overlay before starting sensors')
-        if args.soft_inflation:
+        if args.strict_inflation and 'navigation.strict_inflation' not in launch.read_text():
+            raise RuntimeError('Rebuild the 45 cm strict planner overlay')
+        if args.soft_inflation or args.strict_inflation:
             search=args.overlay.parent/'path_searching/lib/libpath_searching.so'
             if not search.is_file() or 'navigation.soft_inflation' not in launch.read_text():
                 raise RuntimeError('Use the soft inflation overlay before starting sensors')
@@ -587,7 +601,7 @@ def host_run(args):
         limits=args.limits, control_mode=args.control_mode, task_token=token, target=args.target,
         rgbd_only=args.rgbd_only, scan_profile='rgbd_grid' if args.rgbd_only else 'front150',
         occupancy_source=args.occupancy_source, rgbd_assist=args.rgbd_assist,
-        **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation,args.soft_radius_m),
+        **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation,args.soft_radius_m,args.strict_inflation),
         cloud_review=True, budget_ledger=str(args.budget_ledger), shared_objectnav=True)
     (args.output/'source.json').write_text(json.dumps(source,ensure_ascii=False,indent=2)+'\n')
     old = {}
@@ -618,6 +632,7 @@ def host_run(args):
             *(['--supervised-retreat'] if args.supervised_retreat else []),
             '--frontier-progress-s',str(args.frontier_progress_s),
             '--soft-inflation' if args.soft_inflation else '--no-soft-inflation',
+            *(['--strict-inflation'] if args.strict_inflation else []),
             *(['--soft-radius-m',str(args.soft_radius_m)] if args.soft_radius_m is not None else []),
             *(['--rgbd-only'] if args.rgbd_only else []),
             *(['--directional-replan'] if args.directional_replan else []),
@@ -688,7 +703,7 @@ def main(argv=None):
     if not args.execute:
         print(json.dumps(dict(mode='preview',starts_motion=False,opens_device=False,limits=args.limits,control_mode=args.control_mode,
             navigation_style=args.navigation_style,
-            **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation,args.soft_radius_m),
+            **tolerance_config(args.tolerance_profile,args.rgbd_only,args.soft_inflation,args.soft_radius_m,args.strict_inflation),
             workflow=('RGB-D occupancy, turn and replan, camera-only perception' if args.rgbd_only else
                       'shared ObjectNav FSM, front150 collision checks, RGB-D target perception'),
             localization_source=args.localization_source,scene_policy=args.scene_policy,

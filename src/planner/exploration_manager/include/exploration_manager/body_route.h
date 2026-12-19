@@ -17,7 +17,31 @@ struct BodyRoute {
   double res;
   std::function<bool(const Cell&)> risk;
   TracerFootprint body=tracerFootprint(false);
+  // Strict profile only. Applies to the reference point, independently of
+  // the physical rectangle, so the inflation radius is never added twice.
+  std::function<bool(const Cell&)> center_free{};
   static constexpr double half_length=TracerFootprint::half_length, axle=.13;
+
+  Cell index(const Point& p) const {
+    return ((p-origin)/res).array().floor().cast<int>();
+  }
+
+  bool centerLine(const Point& a, const Point& b) const {
+    if (!center_free) return true;
+    if (!a.allFinite() || !b.allFinite() || !(res>=.02 && res<=.1) || (b-a).norm()>20.) return false;
+    Cell last=index(a);
+    if (!center_free(last)) return false;
+    const int n=std::max(1,int(std::ceil(2.*(b-a).norm()/res)));
+    for (int i=1;i<=n;++i) {
+      const Cell k=index(i==n ? b : Point(a+(b-a)*(double(i)/n)));
+      if (k==last) continue;
+      if (!center_free(k)) return false;
+      if (k.x()!=last.x() && k.y()!=last.y() &&
+          (!center_free(Cell(k.x(),last.y())) || !center_free(Cell(last.x(),k.y())))) return false;
+      last=k;
+    }
+    return true;
+  }
 
   // Separating axes for an oriented rectangle and an axis-aligned map cell.
   bool clearBox(Point p, double yaw, double front, double rear, double side) const {
@@ -47,11 +71,27 @@ struct BodyRoute {
     // intermediate poses between the yaw samples, including the rear swing.
     const double pad=body.allowance+.8*std::abs(delta)/steps/2.;
     const Point center=at+axle*dir(yaw);
+    Point last=at;
     for (int i=0;i<=steps;++i) {
       const double a=yaw+delta*i/steps;
-      if (!clearBox(center-axle*dir(a),a,half_length+pad,half_length+pad,pad)) return false;
+      const Point next=center-axle*dir(a);
+      if (!centerLine(last,next) || !clearBox(next,a,half_length+pad,half_length+pad,pad)) return false;
+      last=next;
     }
     return true;
+  }
+
+  bool leg(const Point& at, double yaw, const Point& end) const {
+    const Point d=end-at;
+    const double length=d.norm();
+    if (!d.allFinite() || length>20. || length<1e-5 || !centerLine(at,end)) return false;
+    const double a=std::atan2(d.y(),d.x());
+    if (!pivot(at,yaw,a)) return false;
+    // Include both the nominal polyline and the offset after rotating.
+    const Point shifted=axle*(dir(yaw)-dir(a));
+    const double extra=std::abs(shifted.dot(Point(-std::sin(a),std::cos(a))));
+    return clearBox(at,a,length+half_length+body.allowance,
+                    half_length+body.allowance-shifted.dot(dir(a)),body.allowance+extra);
   }
 
   bool path(Point at, double yaw, const std::vector<Point>& points, size_t first=1) const {
@@ -63,12 +103,7 @@ struct BodyRoute {
       if (!d.allFinite() || length>20.) return false;
       if (length<1e-5) continue;
       const double a=std::atan2(d.y(),d.x());
-      if (!pivot(at,yaw,a)) return false;
-      // Include both the nominal polyline and the offset after rotating.
-      const Point shifted=axle*(dir(yaw)-dir(a));
-      const double extra=std::abs(shifted.dot(Point(-std::sin(a),std::cos(a))));
-      if (!clearBox(at,a,length+half_length+body.allowance,
-                    half_length+body.allowance-shifted.dot(dir(a)),body.allowance+extra)) return false;
+      if (!leg(at,yaw,points[i])) return false;
       advanced=true;
       at=points[i];
       yaw=a;

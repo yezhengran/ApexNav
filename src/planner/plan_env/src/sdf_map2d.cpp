@@ -44,6 +44,7 @@ bool SDFMap2D::observedLow(int adr) const
 }
 
 bool SDFMap2D::softInflation() const { return map_ros_->soft_inflation_; }
+bool SDFMap2D::strictInflation() const { return map_ros_->strict_inflation_; }
 bool SDFMap2D::streamsOccupancy() const { return map_ros_->streamsOccupancy(); }
 bool SDFMap2D::usesLaserOccupancy() const { return map_ros_->usesLaserOccupancy(); }
 bool SDFMap2D::observationReady()

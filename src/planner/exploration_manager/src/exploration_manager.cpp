@@ -692,7 +692,7 @@ bool ExplorationManager::searchRemoteView(const Vector3d& start, int id,
   // A distant confirmation may have no mapped stand-off yet. Seek progress
   // within the connected, observed grid. Never use this waypoint for STOP.
   Vector2d target;
-  if (!sdf_map_->softInflation() || object_map2d_->reviewState(id)!=ObjectMap2D::CONFIRMED ||
+  if (!sdf_map_->physicalGridRouting() || object_map2d_->reviewState(id)!=ObjectMap2D::CONFIRMED ||
       !object_map2d_->reviewEligible(id,false) ||
       !sdf_map_->measuredTarget(id,node_->get_clock()->now().nanoseconds(),target,false) ||
       !sdf_map_->remoteTargetPoint(target) ||
@@ -700,7 +700,7 @@ bool ExplorationManager::searchRemoteView(const Vector3d& start, int id,
   const Vector2d base=start.head<2>();
   const double distance=(target-base).norm();
   if (distance<=2.6) return false;  // local measured approach handles this band
-  // In soft mode A* stops in known free space and checks the final segment.
+  // Physical A* stops in known free space and checks the final segment.
   // Aim for up to one metre of progress before the next observation.
   const double radius=std::max(2.4,distance-1.);
   path_finder_->reset();

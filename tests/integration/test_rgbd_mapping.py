@@ -36,6 +36,9 @@ class RgbdMappingROS(unittest.TestCase):
     def test_soft_radius_covers_nine_cells_but_not_ten(self):
         self.floor_sequence(True,soft=True,soft_cells=9)
 
+    def test_strict_exclusion_includes_exactly_nine_cells(self):
+        self.floor_sequence(True,observed=True,binary=True,compact=True,strict=True)
+
     def test_observed20_planning_and_physical_layers(self):
         self.floor_sequence(True,observed=True)
 
@@ -70,7 +73,7 @@ class RgbdMappingROS(unittest.TestCase):
         self.floor_sequence(True,observed=True,asynchronous=True,binary=True,room=True)
 
     def floor_sequence(self,height20,soft=False,observed=False,asynchronous=False,binary=False,visited=False,
-                       residual=False,blind=False,room=False,compact=False,soft_cells=6):
+                       residual=False,blind=False,room=False,compact=False,soft_cells=6,strict=False):
         policy='binary20' if binary else ('observed20' if observed else 'floor20')
         with tempfile.TemporaryFile(mode='w+') as log:
             child = subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
@@ -81,6 +84,7 @@ class RgbdMappingROS(unittest.TestCase):
                 *(['isolated_residuals:=true'] if residual else []),
                 *(['blind_zone_free:=true','body_planning:=true'] if blind else []),
                 *(['compact_body:=true'] if compact else []),
+                *(['body_planning:=true','strict_inflation:=true','planning_inflation:=0.45'] if strict else []),
                 *(['visited_radius_m:=0.25','base_in_optical_x:=0.15',
                    'base_in_optical_z:=0.76'] if visited else []),
                 *(['soft_inflation:=true',f'planning_inflation:={soft_cells*.05:.2f}'] if soft else []),
@@ -104,7 +108,7 @@ class RgbdMappingROS(unittest.TestCase):
                 node.create_subscription(ContinuousRoute,'/real_world/objectnav/route',heartbeats.append,10)
                 from real_world_test_example.rgbd_grid_navigation import GridSensors
                 inflated=[]
-                if soft:
+                if soft or strict:
                     node.create_subscription(OccupancyGrid,'/grid_map/inflated_grid',
                         lambda m:inflated.append(grid_from_message(m)),
                         QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -347,6 +351,16 @@ class RgbdMappingROS(unittest.TestCase):
                 # A dense 21 cm surface populates the occupied layer.
                 g=publish(np.full_like(frame,round(.55/4.99*65535)))
                 self.assertEqual(state(.12),100)
+                if strict:
+                    until=time.monotonic()+2
+                    while not inflated or inflated[-1]['stamp_ns']!=g['stamp_ns']:
+                        self.assertLess(time.monotonic(),until)
+                        spin(.02)
+                    import cv2
+                    y,x=np.ogrid[-9:10,-9:10]
+                    expected=cv2.dilate((g['grid']==100).astype(np.uint8),(x*x+y*y<=81).astype(np.uint8))
+                    np.testing.assert_array_equal(inflated[-1]['grid']==100,expected>0)
+                    return
                 if observed:
                     self.assertEqual(guard.grid()['grid'][202,202],100)
                     if visited:

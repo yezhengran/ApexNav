@@ -223,6 +223,7 @@ private:
   bool ground_free_ = false, measured_approach_ = false;
   bool height20_ = false, observed20_ = false, binary20_ = false;
   bool soft_inflation_ = false;
+  bool strict_inflation_ = false;
   double horizontal_range_m_ = 0.;
   bool independent_target_range_ = false;
   bool flat_room_ = false;

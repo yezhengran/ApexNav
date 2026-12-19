@@ -156,6 +156,18 @@ class ContinuousNavigationROS(unittest.TestCase):
         self.shared_planner(visible=True,stable=True,measured=True,soft=True,asynchronous=True,
                             progress=True,remote=True,compact=True)
 
+    def test_strict_grid_remote_target_remains_reachable(self):
+        self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
+                            progress=True,remote=True,compact=True,strict=True)
+
+    def test_strict_grid_measured_approach(self):
+        self.shared_planner(visible=True,stable=True,measured=True,asynchronous=True,
+                            progress=True,compact=True,strict=True)
+
+    def test_strict_grid_retries_frontier_before_switching(self):
+        self.shared_planner(stable=True,measured=True,asynchronous=True,
+                            progress=True,compact=True,strict=True)
+
     def test_frontier_heartbeats_keep_route_until_reached_or_blocked(self):
         self.shared_planner(stable=True,measured=True,soft=True,asynchronous=True,progress=True)
 
@@ -167,7 +179,7 @@ class ContinuousNavigationROS(unittest.TestCase):
 
     def shared_planner(self, visible=False, stable=False, measured=False, reroute=False, soft=False,
                        asynchronous=False, directional=False, progress=False, retreat=False, remote=False,
-                       compact=False):
+                       compact=False,strict=False):
         with tempfile.TemporaryDirectory() as directory, open('/tmp/continuous-fsm-test.log','w+') as log:
             child=subprocess.Popen(['ros2','launch','exploration_manager','objectnav_physical.launch.py',
                 f'stabilize_approach:={str(stable).lower()}',
@@ -183,6 +195,8 @@ class ContinuousNavigationROS(unittest.TestCase):
                 *(['independent_target_range:=true','flat_room:=true','body_planning:=true',
                    'blind_zone_free:=true'] if remote else []),
                 *(['compact_body:=true'] if compact else []),
+                *(['turn_replan:=true','planning_inflation:=0.45','strict_inflation:=true',
+                   'height_policy:=binary20','body_planning:=true'] if strict else []),
                 *(['occupancy_source:=rgbd','dynamic_depth:=true','ground_free:=true',
                    'measured_approach:=true'] if measured else []),
                 'continuous:=true','fx_:=64.0','fy_:=64.0','cx_:=64.0','cy_:=64.0'],
@@ -203,7 +217,7 @@ class ContinuousNavigationROS(unittest.TestCase):
                 associations=[];acks=[]
                 node.create_subscription(DetectionAssociation,'/detector/associations',associations.append,10)
                 node.create_subscription(Int32,PREFIX+'review_ack',acks.append,10)
-                if soft:
+                if soft or strict:
                     layers={}
                     for name in ('inflated_grid','rgbd_clearance'):
                         node.create_subscription(OccupancyGrid,'/grid_map/'+name,
@@ -306,6 +320,14 @@ class ContinuousNavigationROS(unittest.TestCase):
                     self.assertEqual(routes[-1].mode,1,[(r.mode,r.reason) for r in routes[-5:]])
                     self.assertGreater(len(routes[-1].points),1)
                     self.assertGreater(routes[-1].points[-1].x,.4)
+                    if strict:
+                        grid=layers['inflated_grid']
+                        origin=grid.info.origin.position
+                        for p,q in zip(routes[-1].points,routes[-1].points[1:]):
+                            for t in np.linspace(0.,1.,101):
+                                ix=math.floor((p.x+(q.x-p.x)*t-origin.x)/grid.info.resolution)
+                                iy=math.floor((p.y+(q.y-p.y)*t-origin.y)/grid.info.resolution)
+                                self.assertEqual(grid.data[iy*grid.info.width+ix],0)
                     if remote:
                         self.assertEqual(routes[-1].reason,'navigation')
                         grid=layers['rgbd_clearance']
@@ -428,6 +450,15 @@ class ContinuousNavigationROS(unittest.TestCase):
                             episode_token=42,route_id=route_id,reached=not blocked,
                             blocked=blocked,reason='synthetic'))
                     start=len(routes)
+                    if strict:
+                        report(path.route_id,blocked=True)
+                        spin(1.1)
+                        retry=routes[-1]
+                        self.assertEqual(retry.mode,1,retry.reason)
+                        self.assertGreater(retry.route_id,path.route_id)
+                        self.assertEqual(retry.points[-1],path.points[-1])
+                        self.assertNotEqual(retry.points,path.points)
+                        return
                     report(path.route_id-1)
                     spin(1.6)
                     self.assertGreater(len(routes)-start,7)

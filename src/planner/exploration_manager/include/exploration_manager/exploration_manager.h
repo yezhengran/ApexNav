@@ -158,8 +158,8 @@ inline bool ExplorationManager::searchFrontierPath(const Vector2d& start, const 
   path_finder_->reset();
   if (path_finder_->astarSearch(start, end, 0.25, 0.01) == Astar2D::REACH_END) {
     refined_path = path_finder_->getPath();
-    if (sdf_map_->softInflation() && !trimFrontierView(refined_path,end)) return false;
-    refined_pos = sdf_map_->softInflation() ? refined_path.back() : end;
+    if (sdf_map_->physicalGridRouting() && !trimFrontierView(refined_path,end)) return false;
+    refined_pos = sdf_map_->physicalGridRouting() ? refined_path.back() : end;
     return true;
   }
   return false;
@@ -192,7 +192,7 @@ inline void ExplorationManager::shortenPath(vector<Vector2d>& path)
   }
 
   // Preserve the weighted A* detour in the continuous RGB-D profile.
-  if (sdf_map_->softInflation()) return;
+  if (sdf_map_->physicalGridRouting()) return;
   // Shorten the path by keeping only critical intermediate points
   const double dist_thresh = 3.0;  // Minimum distance threshold for waypoint retention
   vector<Vector2d> short_tour = { path.front() };

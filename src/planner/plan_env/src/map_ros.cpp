@@ -193,6 +193,13 @@ void MapROS::init()
   if (!node_->has_parameter("navigation.soft_inflation"))
     node_->declare_parameter("navigation.soft_inflation", false);
   soft_inflation_=node_->get_parameter("navigation.soft_inflation").as_bool();
+  if (!node_->has_parameter("navigation.strict_inflation"))
+    node_->declare_parameter("navigation.strict_inflation", false);
+  strict_inflation_=node_->get_parameter("navigation.strict_inflation").as_bool();
+  if (strict_inflation_ && (soft_inflation_ || !compact_body_ ||
+      !node_->has_parameter("navigation.turn_replan") || !node_->get_parameter("navigation.turn_replan").as_bool() ||
+      std::abs(map_->mp_->obstacles_inflation_-.45)>1e-9 || std::abs(map_->mp_->resolution_-.05)>1e-9))
+    throw std::invalid_argument("Strict RGB-D planning requires compact body, turn replanning and a 45 cm exclusion on a 5 cm grid");
   if (soft_inflation_ && (!height20_ || !node_->has_parameter("navigation.turn_replan") ||
                           !node_->get_parameter("navigation.turn_replan").as_bool()))
     throw std::invalid_argument("Soft inflation requires physical height-filtered RGB-D and turn replanning");

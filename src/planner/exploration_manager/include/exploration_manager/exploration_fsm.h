@@ -160,6 +160,7 @@ private:
   FrontierProgress frontier_progress_;
   double frontier_progress_s_=0.;
   void checkFrontierRoute();
+  bool rememberFrontier(int turn,bool measured);
   int validatePhysicalRoute(int result, bool& kept_frontier);
   ApproachStability approach_;
   bool approachStillClear(const vector<Vector2d>& path) const;

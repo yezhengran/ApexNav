@@ -70,7 +70,8 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
     double success_dist, double max_time, int safety_mode)
 {
   const bool soft = sdf_map_->softInflation();
-  if (soft && !sdf_map_->planningFree(start_pt)) return NO_PATH;
+  const bool physical = sdf_map_->physicalGridRouting();
+  if (physical && !sdf_map_->planningFree(start_pt)) return NO_PATH;
   Node2DPtr cur_node = path_node_pool_[0];
   cur_node->parent = nullptr;
   cur_node->position = start_pt;
@@ -98,7 +99,7 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
       // Frontiers and object centres may be unknown or occupied. Do not
       // append an unchecked last segment to an otherwise known-free route.
       bool connect = true;
-      if (soft) {
+      if (physical) {
         const Vector2d d = end_pt-cur_node->position;
         const int n = std::max(1, static_cast<int>(std::ceil(2.*d.norm()/sdf_map_->getResolution())));
         for (int i=1; i<=n; ++i) {
@@ -131,7 +132,7 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
       nbr_pos = cur_pos + step;
 
       // Only legacy profiles skip the first step.
-      if (soft || (nbr_pos - start_pt).norm() > 0.25) {
+      if (physical || (nbr_pos - start_pt).norm() > 0.25) {
         // Check safety
         if (!checkPointSafety(nbr_pos, safety_mode))
           continue;
@@ -241,7 +242,7 @@ double Astar2D::getEuclHeu(const Eigen::Vector2d& x1, const Eigen::Vector2d& x2)
 
 void Astar2D::backtrack(const Node2DPtr& end_node, const Eigen::Vector2d& end)
 {
-  if (!sdf_map_->softInflation() || (end-end_node->position).norm()>1e-6)
+  if (!sdf_map_->physicalGridRouting() || (end-end_node->position).norm()>1e-6)
     path_nodes_.push_back(end);
   path_nodes_.push_back(end_node->position);
   Node2DPtr cur_node = end_node;
@@ -298,7 +299,7 @@ bool Astar2D::checkPointSafety(const Eigen::Vector2d& pos, int safety_mode)
   if (!sdf_map_->isInMap(pos))
     return false;
 
-  if (sdf_map_->softInflation()) return sdf_map_->planningFree(pos);
+  if (sdf_map_->physicalGridRouting()) return sdf_map_->planningFree(pos);
 
   // EXTREME: allow any position inside the map (bypass occupancy checks)
   if (safety_mode == SAFETY_MODE::EXTREME)

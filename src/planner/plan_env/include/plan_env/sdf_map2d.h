@@ -81,6 +81,8 @@ public:
   bool applyObservation(const plan_env::msg::NavigationObservation& observation);
   bool streamsOccupancy() const;
   bool softInflation() const;
+  bool strictInflation() const;
+  bool physicalGridRouting() const { return softInflation() || strictInflation(); }
   template<class Location> bool planningFree(const Location& location) {
     return getOccupancy(location)==FREE && (softInflation() || getInflateOccupancy(location)==0);
   }
@@ -300,9 +302,8 @@ inline void SDFMap2D::inflatePoint(
   pts.clear();
   Eigen::Vector2d pt_pos;
   indexToPos(pt, pt_pos);
-  // Six 5 cm steps can round just above 0.30 after world coordinate
-  // subtraction. Include the exact boundary on both sides in soft mode.
-  const double radius = mp_->obstacles_inflation_ + (softInflation() ? 1e-12 : 0.);
+  // Include tangent cells despite round-off in world-coordinate subtraction.
+  const double radius = mp_->obstacles_inflation_ + (physicalGridRouting() ? 1e-12 : 0.);
   // Generate all points within the inflation radius
   for (int x = -step; x <= step; ++x)
     for (int y = -step; y <= step; ++y) {

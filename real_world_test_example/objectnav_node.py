@@ -46,6 +46,7 @@ def arguments(argv=None):
     p.add_argument('--require-ground-free', action='store_true')
     p.add_argument('--require-measured-approach', action='store_true')
     p.add_argument('--require-soft-inflation', action='store_true')
+    p.add_argument('--require-strict-inflation', action='store_true')
     p.add_argument('--require-turn-replan', action='store_true')
     p.add_argument('--require-directional-replan', action='store_true')
     p.add_argument('--visual-recovery', action='store_true')
@@ -351,6 +352,8 @@ def run(args):
             if args.require_ground_free: names.append('map_ros/ground_free')
             if args.require_measured_approach: names.append('navigation.measured_approach')
             if args.require_soft_inflation: names.append('navigation.soft_inflation')
+            if args.require_strict_inflation:
+                names.extend(['navigation.strict_inflation','navigation.soft_inflation','sdf_map.obstacles_inflation'])
             if args.require_turn_replan: names.append('navigation.turn_replan')
             if args.require_directional_replan: names.append('navigation.directional_replan')
             if visual: names.append('navigation.odom_max_age_ms')
@@ -377,10 +380,17 @@ def run(args):
                 raise RuntimeError('Physical RGB-D height policy does not match the session')
             if args.require_dynamic_depth and not values[names.index('map_ros/dynamic_depth')].bool_value:
                 raise RuntimeError('Dynamic depth clearing unavailable: check the physical planner overlay')
+            if args.require_strict_inflation:
+                if (not visual or not args.continuous or not values[names.index('navigation.strict_inflation')].bool_value
+                        or values[names.index('navigation.soft_inflation')].bool_value
+                        or values[names.index('sdf_map.obstacles_inflation')].double_value != .45):
+                    raise RuntimeError('Strict 45 cm inflation unavailable')
+                # The generic checks below only apply to enabled options.
             for name in ('map_ros/async_mapping','map_ros/ground_free','map_ros/isolated_residuals','navigation.measured_approach',
                          'navigation.turn_replan', 'navigation.directional_replan', 'navigation.soft_inflation',
                          'navigation.body_planning','navigation.supervised_retreat','map_ros/blind_zone_free',
                          'map_ros/independent_target_range','map_ros/flat_room','navigation.compact_body'):
+                if name=='navigation.soft_inflation' and args.require_strict_inflation: continue
                 if name in names and not (visual and args.continuous and values[names.index(name)].bool_value):
                     raise RuntimeError('Missing physical RGB-D planner option '+name)
             if visual and values[names.index('navigation.odom_max_age_ms')].integer_value != odometry_age_ms('rgbd', True):
