@@ -1,50 +1,47 @@
 <div align="center">
-    <img src="assets/apexnav_logo_white.png" alt="ApexNav Logo" width="200">
-    <h2>ApexNav ROS2 Wrapper</h2>
-    <h4>An Adaptive Exploration Strategy for Zero-Shot Object Navigation with Target-centric Semantic Fusion</h4>
-    <strong>
-      <em>ROS2 Jazzy Migration of <a href="https://github.com/Robotics-STAR-Lab/ApexNav">ApexNav</a></em>
-    </strong>
-    <br>
-    <br>
-    <a href="https://ieeexplore.ieee.org/document/11150727"><img alt="Paper" src="https://img.shields.io/badge/Paper-IEEE-blue"/></a>
-    <a href="https://arxiv.org/abs/2504.14478"><img alt="Paper" src="https://img.shields.io/badge/Paper-arXiv-red"/></a>
-    <a href='https://robotics-star.com/ApexNav'><img src='https://img.shields.io/badge/Project_Page-ApexNav-green' alt='Project Page'></a>
-    <a href='https://github.com/Robotics-STAR-Lab/ApexNav'><img src='https://img.shields.io/badge/Original-ROS1_Version-orange' alt='Original'></a>
-
-<br>
-<br>
-
-<p align="center" style="font-size: 1.0em;">
-  <a href="">
-    <img src="assets/video_plant.gif" alt="apexnav_demo" width="80%">
-  </a>
-  <br>
-  <em>
-    ApexNav ensures highly <strong>reliable</strong> object navigation by leveraging <strong>Target-centric Semantic Fusion</strong>, and boosts <strong>efficiency</strong> with its <strong>Adaptive Exploration Strategy</strong>.
-  </em>
-</p>
-
+  <h1>FAV · 候选物核验实验</h1>
+  <p><strong>追踪每张裁剪图的来源，分析语义核验如何影响导航决策。</strong></p>
+  <p>Habitat · HM3Dv2 · ROS 2 Jazzy · 固定 50 回合配对实验</p>
 </div>
 
-## About This Repository
+[Tracer Mini 实机](https://github.com/yezhengran/FAV/tree/tracer-mini-migration) · [目标导航仿真](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5) · **早期核验实验** · [版权与代码来源](NOTICE.md)
 
-For the personal ObjectNav simulation-to-Tracer-Mini work, start with
-[`AGENTS.md`](AGENTS.md) and the [agent handoff](docs/OBJECTNAV_HANDOFF.zh-CN.md).
-The experiment branch is `codex/objectnav-sim-to-tracer-mini`.
+本分支保存 FAV 早期的候选物核验实现与配对实验。完整的 Top 5 语义记忆、自适应视角观测及三类评测见[仿真主分支](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5)。
 
-This is the **ROS2 Jazzy** port of [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav), originally built on ROS1 Noetic. The entire codebase has been migrated to work with **Ubuntu 24.04 + ROS2 Jazzy**.
+## 研究问题
 
-**ROS2 Jazzy support is now available thanks to the community contribution from [romaster93](https://github.com/romaster93).** Please note that this ROS2 port is community-maintained and is not the official paper release.
+当规划器准备靠近一个候选物时，能否追溯它对应的图像，并利用视觉语言模型检查这次判断？
 
-### What's Changed from the Original
-- **Build system**: catkin → ament_cmake + colcon
-- **C++ API**: roscpp → rclcpp
-- **Python API**: rospy → rclpy
-- **Launch files**: XML → Python launch files
-- **Message generation**: catkin message generation → rosidl_generate_interfaces
-- **TF**: tf → tf2_ros + tf_transformations (transforms3d)
-- **Executor**: MultiThreadedExecutor with separate callback groups for service calls
+- [证据关联](vlm/linked_review.py)把候选物与同一物体簇的裁剪图关联起来，保留来源与观测时刻。
+- [Qwen 核验](vlm/qwen_review.py)按触发条件返回确认、否定或不确定，对每个候选物最多调用两次。预算账本记录调用开销。
+- `selected_review / linked_stop_preserve` 在已有探索机制上增加复核。对已具备高置信停车资格的物体，证据不足时保留原资格，明确否定时只撤销当前候选。
+
+## 固定回合对照
+
+两组均使用 HM3Dv2 相同的前 50 个回合，顺序一致，种子为 100，每回合最多 500 步。
+
+| 配置 | 成功数 | 成功率 | SPL | SoftSPL |
+| --- | ---: | ---: | ---: | ---: |
+| ApexNav 基线 | 38/50 | 76% | 41.80% | 44.91% |
+| 加入 Qwen 复核 | 42/50 | 84% | 46.49% | 47.60% |
+
+两组相差 4 个成功回合。由于 50 对中有 49 对在首次复核前就发生了动作分歧，且只覆盖两个场景，这个结果仅反映两套流程在该子集上的表现，无法单独量化 Qwen 的作用。
+
+[配对结果、失败分析及运行来源](docs/experiments/2026-11-10-qwen-paired50.zh-CN.md) · [环境与数据](docker/README.md) · [历史交接](docs/OBJECTNAV_HANDOFF.zh-CN.md) · [协作说明](AGENTS.md)
+
+## 获取该版本
+
+```bash
+git clone --branch objectnav-review-evidence-fix https://github.com/yezhengran/FAV.git FAV-review
+cd FAV-review
+```
+
+仿真环境沿用 `docker/apexnav` 和容器路径 `/workspace/ApexNav`。运行云端核验会发送候选图并产生费用。请单独配置本地凭据与预算，保留历史记录供对照。
+
+<details>
+<summary>展开查看上游 ROS 2 环境安装、数据下载与基础仿真示例</summary>
+
+下方保留社区移植版的原生安装流程与基础示例。FAV 实验环境以本分支 [Docker 指南](docker/README.md) 为准。
 
 ## Installation
 > Tested on Ubuntu 24.04 with ROS2 Jazzy and Python 3.12
@@ -103,11 +100,8 @@ Download the following model weights and place them in the `data/` directory:
 
 ### 2. Setup Python Environment
 
-#### 2.1 Clone Repository
-``` bash
-git clone git@github.com:romaster93/ApexNav_ROS2_wrapper.git
-cd ApexNav_ROS2_wrapper
-```
+#### 2.1 Repository
+Use the FAV checkout from the instructions above. Run the following commands from its root directory.
 
 #### 2.2 Create Conda Environment
 ``` bash
@@ -129,11 +123,12 @@ pip install torch torchvision torchaudio --index-url https://download.pytorch.or
 ``` bash
 # habitat-lab v0.3.1
 git clone https://github.com/facebookresearch/habitat-lab.git
-cd habitat-lab; git checkout tags/v0.3.1;
+cd habitat-lab && git checkout tags/v0.3.1
 pip install -e habitat-lab
 
 # habitat-baselines v0.3.1
 pip install -e habitat-baselines
+cd ..
 ```
 
 #### 2.5 tf_transformations
@@ -249,37 +244,22 @@ python habitat_vel_control.py
 > For detailed real-world deployment instructions, see the [Real World README](./real_world_test_example/README.md).
 
 <p align="center" style="font-size: 1.0em;">
-  <a href="">
-    <img src="assets/auto_search.gif" alt="apexnav_demo2" width="80%">
-  </a>
+  <img src="assets/auto_search.gif" alt="ApexNav trajectory planning in Habitat" width="80%">
   <br>
   <em>
-    Trajectory Planning and MPC Control in Real-world Deployment Example in Habitat Simulator.
+    Upstream ApexNav example of trajectory planning and MPC control in Habitat.
   </em>
 </p>
 
-## TODO List
+</details>
 
-- [x] Release the main algorithm of ApexNav
-- [x] Complete Installation and Usage documentation
-- [x] Add datasets download documentation
-- [x] Release the code of real-world deployment
-- [x] Add ROS2 support
+## 代码来源、版权与引用
 
-## License
+FAV 基于 Robotics-STAR Lab 的 [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav) 和 romaster93 的 [ROS 2 Jazzy 社区移植版](https://github.com/romaster93/ApexNav_ROS2_wrapper) 开发。FAV 新增代码和文档 © 2026 yezhengran 及相应贡献者。原作者与第三方保留各自作品的权利。
 
-This repository is a derivative work of [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav), licensed under the [GNU General Public License v3.0](./LICENSE). The original code and algorithm were developed by:
+项目沿用 [GNU GPLv3](LICENSE)。**随附的 [LKH 求解器](src/planner/utils/lkh_mtsp_solver/LKH/README.txt) 另有研究用途说明**。引用、修改或再分发前请查阅 [代码来源、第三方许可与免责声明](NOTICE.md)。
 
-> Mingjie Zhang, Yuheng Du, Chengkai Wu, Jinni Zhou, Zhenchao Qi, Jun Ma, Boyu Zhou
-> **Robotics-STAR Lab** — HKUST(GZ) & SUSTech
-
-This wrapper only provides ROS2 Jazzy compatibility. All core algorithms and intellectual property belong to the original authors.
-
-## Acknowledgment
-
-- **[ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav)**: The original ROS1 implementation by Robotics-STAR Lab.
-- **[VLFM](https://github.com/bdaiinstitute/vlfm)**: For the concept of Vision-Language Frontier Maps.
-- **[FUEL](https://github.com/HKUST-Aerial-Robotics/FUEL)**: For the TSP-based efficient frontier exploration framework.
+如使用本分支的实验结果，请标注 [FAV](https://github.com/yezhengran/FAV) 和对应提交 SHA。ApexNav 的[项目主页](https://robotics-star.com/ApexNav)、[论文](https://ieeexplore.ieee.org/document/11150727)、[预印本](https://arxiv.org/abs/2504.14478)及[盆栽导航演示](assets/video_plant.gif)均来自上游。原论文引用如下。
 
 ## Citation
 

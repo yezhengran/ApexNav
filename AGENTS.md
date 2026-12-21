@@ -1,4 +1,4 @@
-# ApexNav 实验协作规则
+# FAV 实验协作规则
 
 开始工作前阅读 [新窗口交接](docs/OBJECTNAV_HANDOFF.zh-CN.md) 和 [实验指令](docker/experiment_commands.zh-CN.md)。
 
@@ -11,13 +11,13 @@
 
 ## 分支与提交
 
-- 工作分支：`codex/objectnav-sim-to-tracer-mini`。
-- 推送目标仅为 `origin`：`git@github.com:yezhengran/ApexNav.git`；`upstream` 仅作参考。
+- 工作分支：`objectnav-review-evidence-fix`。
+- 推送目标仅为 `origin`：`git@github.com:yezhengran/FAV.git`；`upstream` 仅作参考。
 - 用户已授权：每个完成且通过适当验证的逻辑改动，应主动 commit 并 push 到上述分支，无需每次重复询问。纯解释/诊断请求不因此变成修改请求。
 - 动手前核对分支、远程、工作区与暂存区；保留并区分用户未提交的工作。只按明确文件路径暂存本次修改，不盲目 `git add .`。
 - 提交前审阅 diff、做相关验证，检查凭据与大文件；不要上传数据集、权重、视频、日志、`config/vlm.env` 或本机密码/令牌。
 - 不向 `main`、`ros2-jazzy`、`dev/tracer-mini` 或 `upstream` 推送；不 force push、不重写已发布提交、不自行合并分支。
-- 正常推送命令：`git push origin HEAD:refs/heads/codex/objectnav-sim-to-tracer-mini`。先确认当前 HEAD 就在目标工作分支。
+- 正常推送命令：`git push origin HEAD:refs/heads/objectnav-review-evidence-fix`。先确认当前 HEAD 就在目标工作分支。
 - 推送完成后核对远程 SHA；最后报告 commit、测试和推送结果。推送失败须明确说明，保留本地提交，不声称已同步。
 
 ## 实验与运行
