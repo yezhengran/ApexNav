@@ -4,9 +4,9 @@
   <p>Habitat · HM3Dv2 · ROS 2 Jazzy · 固定 50 回合配对实验</p>
 </div>
 
-[Tracer Mini 实机](https://github.com/yezhengran/FAV/tree/tracer-mini-migration) · [目标导航仿真](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5) · **早期核验实验** · [版权与代码来源](NOTICE.md)
+[Tracer Mini 实机](https://github.com/yezhengran/FAV/tree/tracer-mini-migration) · [目标导航仿真](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5) · **早期核验实验**
 
-本分支保存 FAV 早期的候选物核验实现与配对实验。完整的 Top 5 语义记忆、自适应视角观测及三类评测见[仿真主分支](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5)。
+本分支保存 FAV 早期的候选物核验实现与配对实验。完整方法与[1000 回合验证结果](https://github.com/yezhengran/FAV/blob/objectnav-annular-top5/README.md#hm3dv2-验证结果)见仿真主分支，FAV 成功率为 **77.20%**，平均每回合耗时 **67.78 秒**。
 
 ## 研究问题
 
@@ -16,7 +16,7 @@
 - [Qwen 核验](vlm/qwen_review.py)按触发条件返回确认、否定或不确定，对每个候选物最多调用两次。预算账本记录调用开销。
 - `selected_review / linked_stop_preserve` 在已有探索机制上增加复核。对已具备高置信停车资格的物体，证据不足时保留原资格，明确否定时只撤销当前候选。
 
-## 固定回合对照
+## 早期实验 · 固定 50 回合对照
 
 两组均使用 HM3Dv2 相同的前 50 个回合，顺序一致，种子为 100，每回合最多 500 步。
 
@@ -252,26 +252,3 @@ python habitat_vel_control.py
 </p>
 
 </details>
-
-## 代码来源、版权与引用
-
-FAV 基于 Robotics-STAR Lab 的 [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav) 和 romaster93 的 [ROS 2 Jazzy 社区移植版](https://github.com/romaster93/ApexNav_ROS2_wrapper) 开发。FAV 新增代码和文档 © 2026 yezhengran 及相应贡献者。原作者与第三方保留各自作品的权利。
-
-项目沿用 [GNU GPLv3](LICENSE)。**随附的 [LKH 求解器](src/planner/utils/lkh_mtsp_solver/LKH/README.txt) 另有研究用途说明**。引用、修改或再分发前请查阅 [代码来源、第三方许可与免责声明](NOTICE.md)。
-
-如使用本分支的实验结果，请标注 [FAV](https://github.com/yezhengran/FAV) 和对应提交 SHA。ApexNav 的[项目主页](https://robotics-star.com/ApexNav)、[论文](https://ieeexplore.ieee.org/document/11150727)、[预印本](https://arxiv.org/abs/2504.14478)及[盆栽导航演示](assets/video_plant.gif)均来自上游。原论文引用如下。
-
-## Citation
-
-```bibtex
-@ARTICLE{zhang2025apexnav,
-  author={Zhang, Mingjie and Du, Yuheng and Wu, Chengkai and Zhou, Jinni and Qi, Zhenchao and Ma, Jun and Zhou, Boyu},
-  journal={IEEE Robotics and Automation Letters},
-  title={ApexNAV: An Adaptive Exploration Strategy for Zero-Shot Object Navigation With Target-Centric Semantic Fusion},
-  year={2025},
-  volume={10},
-  number={11},
-  pages={11530-11537},
-  keywords={Semantics;Navigation;Training;Robustness;Detectors;Noise measurement;Geometry;Three-dimensional displays;Object recognition;Faces;Search and rescue robots;vision-based navigation;autonomous agents},
-  doi={10.1109/LRA.2025.3606388}}
-```

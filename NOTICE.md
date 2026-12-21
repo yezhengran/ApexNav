@@ -32,10 +32,25 @@ FAV 对 ApexNav 的衍生代码及本项目新增代码沿用根目录的 [GNU G
 
 ## 引用与免责声明
 
-若研究使用了 FAV 的实现或结果，请记录 [FAV 仓库](https://github.com/yezhengran/FAV)、分支、具体提交 SHA 与实验配置。使用 ApexNav 方法时请引用[原论文](https://doi.org/10.1109/LRA.2025.3606388)，BibTeX 见 [README](README.md#citation)。使用其他第三方工作时请按相应项目的要求引用。
+若研究使用了 FAV 的实现或结果，请记录 [FAV 仓库](https://github.com/yezhengran/FAV)、分支、具体提交 SHA 与实验配置。使用 ApexNav 方法时请引用[原论文](https://doi.org/10.1109/LRA.2025.3606388)，BibTeX 见[下方引用条目](#apexnav-论文)。使用其他第三方工作时请按相应项目的要求引用。
 
 > yezhengran and contributors (2026). *FAV* [Software]. Branch `objectnav-review-evidence-fix`, commit `<SHA>`. https://github.com/yezhengran/FAV
 
 请将 `<SHA>` 替换为实际使用版本的 `git rev-parse HEAD` 输出。
 
 本项目按现状提供，供研究与实验参考。结果受数据、模型版本及运行环境影响。关于担保与责任限制，请参阅 [LICENSE 第 15、16 条](LICENSE)及各组件的原始条款。
+
+## ApexNav 论文
+
+```bibtex
+@ARTICLE{zhang2025apexnav,
+  author={Zhang, Mingjie and Du, Yuheng and Wu, Chengkai and Zhou, Jinni and Qi, Zhenchao and Ma, Jun and Zhou, Boyu},
+  journal={IEEE Robotics and Automation Letters},
+  title={ApexNAV: An Adaptive Exploration Strategy for Zero-Shot Object Navigation With Target-Centric Semantic Fusion},
+  year={2025},
+  volume={10},
+  number={11},
+  pages={11530-11537},
+  keywords={Semantics;Navigation;Training;Robustness;Detectors;Noise measurement;Geometry;Three-dimensional displays;Object recognition;Faces;Search and rescue robots;vision-based navigation;autonomous agents},
+  doi={10.1109/LRA.2025.3606388}}
+```
