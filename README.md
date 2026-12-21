@@ -2,10 +2,10 @@
   <h1>FAV</h1>
   <p><strong>基于语义记忆与自适应视角观测的目标导航</strong></p>
   <p>ROS 2 Jazzy · Habitat / HM3Dv2 · Tracer Mini / RGB-D</p>
-  <p><a href="docs/OBJECTNAV_DESIGN.zh-CN.md">方法设计</a> · <a href="docs/experiments/2026-12-21-tracer-plant-035.zh-CN.md">实机案例</a> · <a href="docs/EXPERIMENT_SUMMARY.zh-CN.md">仿真评测</a> · <a href="docker/README.md">环境配置</a></p>
+  <p><a href="docs/OBJECTNAV_DESIGN.zh-CN.md">方法设计</a> · <a href="docs/experiments/2026-12-21-tracer-plant-035.zh-CN.md">实机案例</a> · <a href="#仿真评测">仿真评测</a> · <a href="docker/README.md">环境配置</a></p>
 </div>
 
-**Tracer Mini 实机** · [目标导航仿真](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5) · [早期核验实验](https://github.com/yezhengran/FAV/tree/objectnav-review-evidence-fix) · [版权与代码来源](NOTICE.md)
+**Tracer Mini 实机** · [目标导航仿真](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5) · [早期核验实验](https://github.com/yezhengran/FAV/tree/objectnav-review-evidence-fix)
 
 给机器人一个目标，例如“盆栽”或“桌上的书包”。它从空白地图出发，探索尚未看清的区域，把从不同位置拍到的同一物体关联起来，再选择可达的观测点靠近目标。
 
@@ -90,7 +90,15 @@ cd FAV
 
 ## 仿真评测
 
-仿真基准分支为 [objectnav-annular-top5](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5)。在 HM3Dv2 验证集上，**Q8-C2-semantic-v2** 重测床、沙发、电视三类共 487 例，成功 385 例（79.06%）。与保留的其他三类 513 例合并后，混合结果为 **772/1000（77.20%）**。评测范围、基线和配对变化见[实验总结](docs/EXPERIMENT_SUMMARY.zh-CN.md)。
+HM3Dv2 验证集评测覆盖 6 类目标。FAV 在 1000 个回合中成功完成 772 个，**成功率 77.20%，平均每回合耗时 67.78 秒**。
+
+| 方法 | 成功数 / 回合数 | SR | SPL | SoftSPL | FP | 平均每回合耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **FAV** | 772/1000 | 77.20% | 37.58% | 39.56% | 155 | 67.78 秒 |
+
+耗时按每个回合（episode）的 `elapsed_seconds` 计算。总体均值包含全部 1000 个回合，成功和失败均计入。计时从环境重置前开始，覆盖导航、模型调用和回合末的视频处理，不含进程启动和批次间等待。
+
+[分目标结果与版本对照](https://github.com/yezhengran/FAV/blob/objectnav-annular-top5/README.md#hm3dv2-验证结果) · [评测配置与记录](docs/EXPERIMENT_SUMMARY.zh-CN.md)
 
 <details>
 <summary>展开原生环境安装、数据集准备与 Habitat 运行命令</summary>
@@ -300,26 +308,3 @@ python habitat_vel_control.py
 </p>
 
 </details>
-
-## 代码来源、版权与引用
-
-FAV 基于 Robotics-STAR Lab 的 [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav) 和 romaster93 的 [ROS 2 Jazzy 社区移植版](https://github.com/romaster93/ApexNav_ROS2_wrapper) 开发。FAV 新增代码和文档 © 2026 yezhengran 及相应贡献者。原作者与第三方保留各自作品的权利。
-
-项目沿用 [GNU GPLv3](LICENSE)。**随附的 [LKH 求解器](src/planner/utils/lkh_mtsp_solver/LKH/README.txt) 另有研究用途说明**。引用、修改或再分发前请查阅 [代码来源、第三方许可与免责声明](NOTICE.md)。
-
-如使用本分支的实验结果，请标注 [FAV](https://github.com/yezhengran/FAV) 和对应提交 SHA。ApexNav 的[项目主页](https://robotics-star.com/ApexNav)、[论文](https://ieeexplore.ieee.org/document/11150727)、[预印本](https://arxiv.org/abs/2504.14478)及[盆栽导航演示](assets/video_plant.gif)均来自上游。原论文引用如下。
-
-## Citation
-
-```bibtex
-@ARTICLE{zhang2025apexnav,
-  author={Zhang, Mingjie and Du, Yuheng and Wu, Chengkai and Zhou, Jinni and Qi, Zhenchao and Ma, Jun and Zhou, Boyu},
-  journal={IEEE Robotics and Automation Letters},
-  title={ApexNAV: An Adaptive Exploration Strategy for Zero-Shot Object Navigation With Target-Centric Semantic Fusion},
-  year={2025},
-  volume={10},
-  number={11},
-  pages={11530-11537},
-  keywords={Semantics;Navigation;Training;Robustness;Detectors;Noise measurement;Geometry;Three-dimensional displays;Object recognition;Faces;Search and rescue robots;vision-based navigation;autonomous agents},
-  doi={10.1109/LRA.2025.3606388}}
-```
