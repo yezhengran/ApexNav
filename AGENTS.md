@@ -12,7 +12,7 @@
 ## 分支与提交
 
 - 当前实机迁移工作分支：`codex/tracer-mini-migration`（用户于2026-12-07要求新建）；仿真基准分支`codex/objectnav-annular-top5`保留。
-- 推送目标仅为 `origin`：`git@github.com:yezhengran/ApexNav.git`；`upstream` 仅作参考。
+- 推送目标仅为 `origin`（`git@github.com:yezhengran/FAV.git`）。`upstream` 仅作参考。
 - 用户已授权：每个完成且通过适当验证的逻辑改动，应主动 commit 并 push 到上述分支，无需每次重复询问。纯解释/诊断请求不因此变成修改请求。
 - 动手前核对分支、远程、工作区与暂存区；保留并区分用户未提交的工作。只按明确文件路径暂存本次修改，不盲目 `git add .`。
 - 提交前审阅 diff、做相关验证，检查凭据与大文件；不要上传数据集、权重、视频、日志、`config/vlm.env` 或本机密码/令牌。

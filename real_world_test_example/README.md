@@ -1,7 +1,8 @@
-# FAV Real-world Test Example
+# FAV · Tracer Mini 实机导航
 
-[整轮实机导航](NAVIGATION_SESSION.zh-CN.md)默认使用 RGB-D 直接定位与建图，
-[前方 150° 雷达](LIDAR_FRONT150.zh-CN.md)负责近场避障。预览不启动设备。
+[第 035 轮盆栽导航](../docs/experiments/2026-12-21-tracer-plant-035.zh-CN.md)使用 D435i 的 RGB-D 图像完成平面定位、建图、避障和找物，未启用雷达。
+本地感知持续更新候选物记忆，Qwen 按需核验，ROS 2 规划器从探索前沿切换到目标附近的可达观测点。
+参见[整轮实机导航](NAVIGATION_SESSION.zh-CN.md)和[可选的雷达模式](LIDAR_FRONT150.zh-CN.md)。预览不启动设备。
 
 Tracer Mini 实机首次接线、CAN 一次安装配置及 10 cm 有界测试，见
 [Tracer Mini 实机接入](TRACER_MINI.zh-CN.md)。下方原示例仍是 Habitat 连续控制入口。
