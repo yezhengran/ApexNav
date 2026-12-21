@@ -5,6 +5,8 @@
   <p><a href="docs/OBJECTNAV_DESIGN.zh-CN.md">方法设计</a> · <a href="docs/experiments/2026-12-21-tracer-plant-035.zh-CN.md">实机案例</a> · <a href="docs/EXPERIMENT_SUMMARY.zh-CN.md">仿真评测</a> · <a href="docker/README.md">环境配置</a></p>
 </div>
 
+**Tracer Mini 实机** · [目标导航仿真](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5) · [早期核验实验](https://github.com/yezhengran/FAV/tree/objectnav-review-evidence-fix) · [版权与代码来源](NOTICE.md)
+
 给机器人一个目标，例如“盆栽”或“桌上的书包”。它从空白地图出发，探索尚未看清的区域，把从不同位置拍到的同一物体关联起来，再选择可达的观测点靠近目标。
 
 FAV 在 [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav) 的目标中心语义融合与前沿探索基础上，引入**物体级语义记忆、自适应视角观测和大小模型分层协作**。仿真和实机复用目标决策状态机，实机直接使用传感器和底盘反馈，无需运行 Habitat。
@@ -72,7 +74,7 @@ flowchart TD
 ## 快速开始
 
 ```bash
-git clone --branch codex/tracer-mini-migration git@github.com:yezhengran/FAV.git
+git clone --branch tracer-mini-migration https://github.com/yezhengran/FAV.git
 cd FAV
 ```
 
@@ -88,7 +90,7 @@ cd FAV
 
 ## 仿真评测
 
-仿真基准分支为 `codex/objectnav-annular-top5`。在 HM3Dv2 验证集上，**Q8-C2-semantic-v2** 重测床、沙发、电视三类共 487 例，成功 385 例（79.06%）。与保留的其他三类 513 例合并后，混合结果为 **772/1000（77.20%）**。评测范围、基线和配对变化见[实验总结](docs/EXPERIMENT_SUMMARY.zh-CN.md)。
+仿真基准分支为 [objectnav-annular-top5](https://github.com/yezhengran/FAV/tree/objectnav-annular-top5)。在 HM3Dv2 验证集上，**Q8-C2-semantic-v2** 重测床、沙发、电视三类共 487 例，成功 385 例（79.06%）。与保留的其他三类 513 例合并后，混合结果为 **772/1000（77.20%）**。评测范围、基线和配对变化见[实验总结](docs/EXPERIMENT_SUMMARY.zh-CN.md)。
 
 <details>
 <summary>展开原生环境安装、数据集准备与 Habitat 运行命令</summary>
@@ -299,22 +301,13 @@ python habitat_vel_control.py
 
 </details>
 
-## License
+## 代码来源、版权与引用
 
-This repository is a derivative work of [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav), licensed under the [GNU General Public License v3.0](./LICENSE). The original code and algorithm were developed by:
+FAV 基于 Robotics-STAR Lab 的 [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav) 和 romaster93 的 [ROS 2 Jazzy 社区移植版](https://github.com/romaster93/ApexNav_ROS2_wrapper) 开发。FAV 新增代码和文档 © 2026 yezhengran 及相应贡献者。原作者与第三方保留各自作品的权利。
 
-> Mingjie Zhang, Yuheng Du, Chengkai Wu, Jinni Zhou, Zhenchao Qi, Jun Ma, Boyu Zhou
-> **Robotics-STAR Lab** — HKUST(GZ) & SUSTech
+项目沿用 [GNU GPLv3](LICENSE)。**随附的 [LKH 求解器](src/planner/utils/lkh_mtsp_solver/LKH/README.txt) 另有研究用途说明**。引用、修改或再分发前请查阅 [代码来源、第三方许可与免责声明](NOTICE.md)。
 
-FAV extends the [community ROS 2 Jazzy port by romaster93](https://github.com/romaster93/ApexNav_ROS2_wrapper) with object verification, active observation and Tracer Mini deployment. See the design notes for the boundary between upstream work and local changes.
-
-## Acknowledgment
-
-- **[ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav)**: The original ROS1 implementation by Robotics-STAR Lab.
-- **[VLFM](https://github.com/bdaiinstitute/vlfm)**: For the concept of Vision-Language Frontier Maps.
-- **[FUEL](https://github.com/HKUST-Aerial-Robotics/FUEL)**: For the TSP-based efficient frontier exploration framework.
-
-The original ApexNav [project page](https://robotics-star.com/ApexNav), [IEEE paper](https://ieeexplore.ieee.org/document/11150727), [preprint](https://arxiv.org/abs/2504.14478) and [plant navigation demo](assets/video_plant.gif) describe the upstream method.
+如使用本分支的实验结果，请标注 [FAV](https://github.com/yezhengran/FAV) 和对应提交 SHA。ApexNav 的[项目主页](https://robotics-star.com/ApexNav)、[论文](https://ieeexplore.ieee.org/document/11150727)、[预印本](https://arxiv.org/abs/2504.14478)及[盆栽导航演示](assets/video_plant.gif)均来自上游。原论文引用如下。
 
 ## Citation
 
