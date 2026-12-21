@@ -1,10 +1,10 @@
 <div align="center">
   <h1>FAV · 目标导航仿真</h1>
   <p><strong>让机器人记住它见过的物体，判断何时值得换个角度再看。</strong></p>
-  <p>Habitat · HM3Dv2 · ROS 2 Jazzy · Q8-C2-semantic-v2</p>
+  <p>Habitat · HM3Dv2 · ROS 2 Jazzy</p>
 </div>
 
-[Tracer Mini 实机](https://github.com/yezhengran/FAV/tree/tracer-mini-migration) · **目标导航仿真** · [早期核验实验](https://github.com/yezhengran/FAV/tree/objectnav-review-evidence-fix) · [版权与代码来源](NOTICE.md)
+[Tracer Mini 实机](https://github.com/yezhengran/FAV/tree/tracer-mini-migration) · **目标导航仿真** · [早期核验实验](https://github.com/yezhengran/FAV/tree/objectnav-review-evidence-fix)
 
 给定一个目标类别和一张空白地图，智能体从第一视角的 RGB-D 图像中发现候选物。它可以继续探索未知区域，也可以走到另一个位置看清同一个物体，再决定靠近哪个目标。本分支用于仿真评测，保留了 ApexNav 基线和 FAV 的可选实验配置。
 
@@ -58,19 +58,36 @@ flowchart TD
 
 ## HM3Dv2 验证结果
 
-固定种子 100，每回合最多 500 步。下表只比较相同的 **487 个回合**，目标为床、沙发和电视。SR 为成功率，SPL 衡量兼顾路径长度的成功率，FP 采用评测器的误报标签。
+HM3Dv2 验证集评测覆盖 6 类目标。FAV 在 1000 个回合中成功完成 772 个，**成功率 77.20%，平均每回合耗时 67.78 秒**。随机种子为 100，每回合最多 500 步。
 
-| 配置 | 成功数 | SR | SPL | SoftSPL | FP |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Q2 同步复查基准 | 369 | 75.77% | 39.73% | 41.79% | 59 |
-| semantic-v1 | 381 | 78.23% | 39.80% | 41.42% | 79 |
-| **Q8-C2-semantic-v2** | **385** | **79.06%** | **39.93%** | **41.30%** | **75** |
+| 目标 | 成功数 / 回合数 | SR | SPL | SoftSPL | FP | 平均每回合耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **全部** | 772/1000 | 77.20% | 37.58% | 39.56% | 155 | 67.78 秒 |
+| 床 | 150/165 | 90.91% | 49.65% | 49.01% | 14 | 46.41 秒 |
+| 椅子 | 168/195 | 86.15% | 38.75% | 40.17% | 19 | 51.36 秒 |
+| 沙发 | 151/187 | 80.75% | 40.40% | 41.89% | 25 | 57.96 秒 |
+| 盆栽 | 84/152 | 55.26% | 22.11% | 27.34% | 34 | 92.03 秒 |
+| 马桶 | 135/166 | 81.33% | 43.48% | 44.95% | 27 | 57.08 秒 |
+| 电视 | 84/135 | 62.22% | 27.38% | 31.05% | 36 | 117.08 秒 |
 
-与 v1 相比，床多成功 7 例，沙发持平，电视少成功 3 例。总体净增 4 例，SoftSPL 略有下降。各模块的独立收益仍需分别做消融实验。
+SR 表示成功率，SPL 按路径长度加权，SoftSPL 进一步计入未到达时的距离改善。FP 为评测器标记的误报回合数。
 
-**混合结果为 772/1000（77.20%）。** 其中 385 例成功来自本次 487 例重测，另外 387 例成功来自沿用 v1 的椅子、盆栽和马桶共 513 例。v2 实际重测范围为上述三类 487 例。
+耗时按每个回合（episode）的 `elapsed_seconds` 计算。总体均值包含全部 1000 个回合，成功和失败均计入。计时从环境重置前开始，覆盖导航、模型调用和回合末的视频处理，不含进程启动和批次间等待。
 
-[逐类结果与失败案例](docs/experiments/2026-11-17-qwen-semantic-v2-triclass487.zh-CN.md) · [完整比较与结果来源](docs/EXPERIMENT_SUMMARY.zh-CN.md)
+<details>
+<summary>查看相同 1000 个回合上的版本对照</summary>
+
+| 配置 | 成功数 / 回合数 | SR | SPL | SoftSPL | FP | 平均每回合耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q2 同步复查基准 | 757/1000 | 75.70% | 37.55% | 39.84% | 111 | 67.88 秒 |
+| semantic-v1 | 768/1000 | 76.80% | 37.52% | 39.62% | 159 | 67.01 秒 |
+| **FAV** | 772/1000 | 77.20% | 37.58% | 39.56% | 155 | 67.78 秒 |
+
+不同批次的模型服务延迟和运行负载会影响耗时。
+
+</details>
+
+各类别的配置、候选编号规则与评测记录见[实验总结](docs/EXPERIMENT_SUMMARY.zh-CN.md)。
 
 ## 复现入口
 
@@ -81,7 +98,7 @@ cd FAV-sim
 
 1. 按 [Docker 指南](docker/README.md) 准备 ROS 2 Jazzy、Habitat、数据与模型。仿真分支沿用 `docker/apexnav` 和容器内路径 `/workspace/ApexNav`，请确认挂载的是刚克隆的目录。
 2. 在配置好的容器项目根目录运行 `python tests/run.py unit` 可检查离线逻辑。[测试说明](tests/README.md) 另列出 C++ 与 ROS 集成测试。
-3. 默认批处理配置为基线。要检查最终方案的参数，请先将 `QWEN_LEDGER` 设为本地已有的预算账本路径，文件需位于当前仓库内。下方命令只生成单例运行配置，不启动评测、不调用云端模型。
+3. 默认批处理配置为基线。要检查 `Q8-C2-semantic-v2` 的参数，请先将 `QWEN_LEDGER` 设为本地已有的预算账本路径，文件需位于当前仓库内。下方命令只生成单例运行配置，不启动评测、不调用云端模型。
 
 ```bash
 python docker/run_batch.py hm3dv2 \
@@ -309,26 +326,3 @@ python habitat_vel_control.py
 </p>
 
 </details>
-
-## 代码来源、版权与引用
-
-FAV 基于 Robotics-STAR Lab 的 [ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav) 和 romaster93 的 [ROS 2 Jazzy 社区移植版](https://github.com/romaster93/ApexNav_ROS2_wrapper) 开发。FAV 新增代码和文档 © 2026 yezhengran 及相应贡献者。原作者与第三方保留各自作品的权利。
-
-项目沿用 [GNU GPLv3](LICENSE)。**随附的 [LKH 求解器](src/planner/utils/lkh_mtsp_solver/LKH/README.txt) 另有研究用途说明**。引用、修改或再分发前请查阅 [代码来源、第三方许可与免责声明](NOTICE.md)。
-
-如使用本分支的实验结果，请标注 [FAV](https://github.com/yezhengran/FAV) 和对应提交 SHA。ApexNav 的[项目主页](https://robotics-star.com/ApexNav)、[论文](https://ieeexplore.ieee.org/document/11150727)、[预印本](https://arxiv.org/abs/2504.14478)及[盆栽导航演示](assets/video_plant.gif)均来自上游。原论文引用如下。
-
-## Citation
-
-```bibtex
-@ARTICLE{zhang2025apexnav,
-  author={Zhang, Mingjie and Du, Yuheng and Wu, Chengkai and Zhou, Jinni and Qi, Zhenchao and Ma, Jun and Zhou, Boyu},
-  journal={IEEE Robotics and Automation Letters},
-  title={ApexNAV: An Adaptive Exploration Strategy for Zero-Shot Object Navigation With Target-Centric Semantic Fusion},
-  year={2025},
-  volume={10},
-  number={11},
-  pages={11530-11537},
-  keywords={Semantics;Navigation;Training;Robustness;Detectors;Noise measurement;Geometry;Three-dimensional displays;Object recognition;Faces;Search and rescue robots;vision-based navigation;autonomous agents},
-  doi={10.1109/LRA.2025.3606388}}
-```
