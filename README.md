@@ -6,7 +6,8 @@
 
 ## 运行入口
 
-- [Tracer Mini 实机导航](real_world_test_example/NAVIGATION_SESSION.zh-CN.md)使用 RGB-D 定位、建图和目标识别，前方 150° 雷达负责近场避障。
+- [Tracer Mini 实机导航](real_world_test_example/NAVIGATION_SESSION.zh-CN.md)支持纯 RGB-D 定位、建图、目标识别和避障。
+- [第 035 轮实机记录](docs/experiments/2026-12-21-tracer-plant-035.zh-CN.md)记录了机器人从空白地图开始，自主选择前沿、寻找盆栽并驶向观测点的全过程。停车时 RGB-D 估算车头距目标约 56 厘米，现场确认到达。本轮未启用雷达。
 - [录像与地图](real_world_test_example/RECORDING.zh-CN.md)说明如何从存档导出带 FAV 标识的同步回放，包含彩色图、深度图、占据地图、规划路线和轨迹。
 - [Docker 环境](docker/README.md)提供开发、构建与验证命令。已有容器保留内部目录 `/workspace/ApexNav`，对应主机上的 `FAV` 目录。
 
